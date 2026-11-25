@@ -1,0 +1,902 @@
+/**
+ * `AcpSessionBinding` — one DSH session's bridge to one ACP CLI process.
+ *
+ * Responsibilities (the DSH half of the ACP execution plan's §3.5 contract):
+ *
+ * - **lazy process**: attaching never spawns a CLI. Settings can discover a
+ *   catalog before the first prompt opens the external session;
+ * - **single pump**: one `AcpClient.prompt()` iterator is pumped in the
+ *   background into a bounded stream queue. `stream()` calls only consume that
+ *   queue, so a turn split across several DSH steps (tool call → continuation)
+ *   keeps reading the same ACP prompt;
+ * - **control plane never blocks**: permissions are forwarded to
+ *   `ctx.approval.request()` immediately and tool updates resolve waiting
+ *   `acp_tool` executions directly — neither ever waits behind queued text;
+ * - **settlement guarantees**: prompt settlement, abort, process death, and
+ *   disposal reject outstanding tool waits and close the stream queue.
+ */
+import { randomUUID } from 'node:crypto'
+import type { Agent } from '@deepseek-ai/dsh-agent'
+import type { SessionId } from '@deepseek-ai/dsh-session/types'
+import type { StreamChunk, TokenUsage } from '@deepseek-ai/dsh-llm'
+import type { ToolCallId } from '@deepseek-ai/dsh-llm/brand'
+import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
+import type { ApprovalOutcome } from '@deepseek-ai/dsh-user-approval/types'
+import {
+  createAcpClient,
+  decideForApproval,
+  isAbortError,
+  isAcpError,
+} from './acp/index'
+import type { StdioAcpClient } from './acp/client'
+import type { AcpSessionOption } from './acp/interaction'
+import type {
+  AcpClient,
+  AcpEvent,
+  AcpLogger,
+  AcpPermissionOption,
+  AcpProcessSpawner,
+  AcpPromptBlock,
+  AcpToolUpdateStatus,
+  DshApprovalOutcome,
+} from './acp/types'
+import { AcpEventQueue } from './acp/event-queue'
+import type { ResolvedBackend } from './config'
+import { ACP_TOOL_NAME } from './tools'
+import type { AcpToolArguments, AcpToolResult } from './tools'
+import { askAcpQuestion } from './questions'
+import type { QuestionsFace } from './questions'
+import { BridgeError, toLlmFailure } from './errors'
+import type { AcpSessionRecord, AcpSessionStore } from './storage'
+
+/** Approval service face used by the binding (fail-closed when absent). */
+export interface ApprovalFace {
+  request(request: {
+    agent: Agent
+    toolName: string
+    callId?: ToolCallId
+    reason?: string
+    displayReason?: { en: string; [locale: string]: string }
+    signal?: AbortSignal
+  }): Promise<ApprovalOutcome>
+}
+
+export interface BindingOptions {
+  readonly sessionId: SessionId
+  readonly agent: Agent
+  readonly backend: ResolvedBackend
+  readonly cwd: string
+  readonly spawner: AcpProcessSpawner
+  readonly storage: AcpSessionStore
+  readonly approval: ApprovalFace | undefined
+  readonly questions?: QuestionsFace
+  readonly logger: AcpLogger
+  /** Number of bindings currently holding a live CLI process. */
+  readonly liveClientCount: () => number
+  readonly maxConcurrentSessions: number
+  /** Called whenever this binding starts or stops holding a live process. */
+  readonly onClientStateChange: () => void
+  readonly onImageCapability?: (supported: boolean) => void
+}
+
+interface PendingTool {
+  readonly resolve: (result: AcpToolResult) => void
+  readonly reject: (error: unknown) => void
+}
+
+interface ToolResult extends AcpToolResult {
+  readonly status: AcpToolUpdateStatus
+}
+
+/** One session's process, prompt pump, and pending tool table. */
+export class AcpSessionBinding {
+  readonly sessionId: SessionId
+  readonly agent: Agent
+  readonly backend: ResolvedBackend
+  readonly cwd: string
+  private readonly spawner: AcpProcessSpawner
+  private readonly storage: AcpSessionStore
+  private readonly approval: ApprovalFace | undefined
+  private readonly questions: QuestionsFace | undefined
+  private readonly logger: AcpLogger
+  private readonly liveClientCount: () => number
+  private readonly maxConcurrentSessions: number
+  private readonly onClientStateChange: () => void
+  private readonly onImageCapability: BindingOptions['onImageCapability']
+  private client: StdioAcpClient | undefined
+  private openingClient: Promise<StdioAcpClient> | undefined
+  private openingSession: Promise<StdioAcpClient> | undefined
+  private connectionAbort: AbortController | undefined
+  private sessionClient: StdioAcpClient | undefined
+  private discovery: Promise<readonly AcpSessionOption[] | undefined> | undefined
+  private diagnosticId: string | undefined
+  private closingClient: Promise<void> | undefined
+  private acpSessionId: string | undefined
+  private streamQueue: AcpEventQueue | undefined
+  private promptTurn: number | undefined
+  private pumpSignal: AbortSignal | undefined
+  private promptAbort: AbortController | undefined
+  private pumpTask: Promise<void> | undefined
+  private promptSettled = true
+  private promptEndedNormally = false
+  private readonly pendingTools = new Map<string, PendingTool>()
+  private readonly toolResults = new Map<string, ToolResult>()
+  private idleTimer: ReturnType<typeof setTimeout> | undefined
+  private recycleTimer: ReturnType<typeof setTimeout> | undefined
+  private disposed = false
+  private cancelled = false
+
+  constructor(options: BindingOptions) {
+    this.sessionId = options.sessionId
+    this.agent = options.agent
+    this.backend = options.backend
+    this.cwd = options.cwd
+    this.spawner = options.spawner
+    this.storage = options.storage
+    this.approval = options.approval
+    this.questions = options.questions
+    this.logger = options.logger
+    this.liveClientCount = options.liveClientCount
+    this.maxConcurrentSessions = options.maxConcurrentSessions
+    this.onClientStateChange = options.onClientStateChange
+    this.onImageCapability = options.onImageCapability
+    const record = this.storage.get(String(this.sessionId))
+    if (record?.backend === options.backend.id && record.cwd === options.cwd) {
+      this.acpSessionId = record.acpSessionId
+    }
+  }
+
+  /** Whether a prompt is currently open (steering is unsupported in v1). */
+  get promptOpen(): boolean {
+    return !this.promptSettled
+  }
+
+  /** The backend can finish while its last updates still await presentation. */
+  continuesPrompt(turn?: number): boolean {
+    return this.streamQueue !== undefined && (turn === undefined || turn === this.promptTurn)
+  }
+
+  get contextUsage() {
+    return this.client?.connected === true ? this.client.contextUsage : undefined
+  }
+
+  get paused(): boolean {
+    return this.storage.get(String(this.sessionId))?.paused === true
+  }
+
+  async setPaused(paused: boolean): Promise<void> {
+    const id = String(this.sessionId)
+    const now = Date.now()
+    const existing = this.storage.get(id)
+    await this.storage.put(id, {
+      backend: this.backend.id,
+      cwd: this.cwd,
+      createdAt: existing?.createdAt ?? now,
+      lastUsedAt: existing?.lastUsedAt ?? now,
+      ...(this.acpSessionId === undefined ? {} : { acpSessionId: this.acpSessionId }),
+      paused,
+    })
+  }
+
+  /** Whether this binding currently owns a connected CLI process. */
+  get hasLiveClient(): boolean {
+    return this.client?.connected === true || this.openingClient !== undefined || this.closingClient !== undefined
+  }
+
+  get confirmedOptions(): readonly AcpSessionOption[] | undefined {
+    return this.sessionClient?.connected === true ? this.sessionClient.options : undefined
+  }
+
+  /** Current ACP session id, when one exists. */
+  get acpSessionIdValue(): string | undefined {
+    return this.acpSessionId
+  }
+
+  /** Exposed for diagnostics/tests. */
+  get clientProcessId(): number | undefined {
+    const candidate = this.client as unknown as { processId?: number } | undefined
+    return candidate?.processId
+  }
+
+  // ------------------------------------------------------------------ prompt
+
+  /**
+   * Start (or continue) the ACP prompt that backs the next `consume()` call.
+   * @param text user text for this turn (deterministic function of the DSH log).
+   * @param signal DSH turn cancellation.
+   */
+  async ensurePrompt(text: string | readonly AcpPromptBlock[], signal: AbortSignal, turn?: number): Promise<void> {
+    if (this.disposed) throw new BridgeError('ACP_DISPOSED', 'The ACP bridge plugin is unloaded')
+    if (this.paused) throw new BridgeError('ACP_PAUSED', 'Resume the ACP session before sending a prompt')
+    if (!this.promptSettled && this.pumpSignal?.aborted !== true) {
+      throw new BridgeError(
+        'ACP_STEERING_UNSUPPORTED',
+        'An ACP prompt is still open; steering another user message into the same ACP turn is not supported in v1',
+      )
+    }
+    if (this.pumpTask !== undefined) await waitFor(this.pumpTask, signal)
+    signal.throwIfAborted()
+    if (this.recycleTimer !== undefined) {
+      this.clearRecycleTimer()
+      await this.shutdownClient()
+    }
+    const client = await this.ensureClient(signal)
+    signal.throwIfAborted()
+    if (this.paused) throw new BridgeError('ACP_PAUSED', 'Resume the ACP session before sending a prompt')
+    if (!this.promptSettled) throw new BridgeError('ACP_STEERING_UNSUPPORTED', 'An ACP prompt is still open')
+    this.clearIdleTimer()
+    this.clearRecycleTimer()
+    this.toolResults.clear()
+    this.promptSettled = false
+    this.promptEndedNormally = false
+    this.cancelled = false
+    const queue = new AcpEventQueue({ label: this.backend.label })
+    this.streamQueue = queue
+    this.promptTurn = turn
+    const controller = new AbortController()
+    this.promptAbort = controller
+
+    const sessionId = this.requireAcpSessionId()
+    this.pumpSignal = AbortSignal.any([signal, controller.signal])
+    this.pumpTask = this.pump(client, sessionId, text, this.pumpSignal, queue)
+    this.pumpTask.catch(() => { /* failures are pushed into the queue */ })
+    void this.persistUsage()
+  }
+
+  /** Consume stream chunks for the current step. One consumer at a time. */
+  async *consume(signal: AbortSignal): AsyncGenerator<StreamChunk> {
+    const queue = this.streamQueue
+    if (queue === undefined) {
+      yield { type: 'finish', reason: { kind: 'error', failure: { code: 'ACP_NO_BINDING', message: 'No active ACP prompt' } } }
+      return
+    }
+    let index = 0
+    let open: { index: number; type: 'text' | 'reasoning'; text: string } | undefined
+    const closeOpen = (): StreamChunk | undefined => {
+      if (open === undefined) return undefined
+      const block = open.type === 'text'
+        ? { type: 'text' as const, text: open.text }
+        : { type: 'reasoning' as const, text: open.text }
+      const chunk: StreamChunk = { type: 'block-end', index: open.index, block }
+      open = undefined
+      return chunk
+    }
+
+    try {
+      while (true) {
+        let event: AcpEvent
+        try {
+          event = await queue.next(signal)
+        } catch (error) {
+          const closed = closeOpen()
+          if (closed !== undefined) yield closed
+          if (signal.aborted || isAbortError(error)) {
+            yield { type: 'finish', reason: { kind: 'aborted', failure: { code: 'ABORTED', message: 'ACP prompt cancelled' } } }
+            return
+          }
+          if (isAcpError(error) && error.code === 'ACP_CLOSED') {
+            // The pump settled without a terminal event (e.g. binding disposal).
+            yield { type: 'finish', reason: { kind: 'aborted', failure: { code: 'ACP_CLOSED', message: 'ACP connection closed' } } }
+            return
+          }
+          yield { type: 'finish', reason: { kind: 'error', failure: toLlmFailure(error) } }
+          return
+        }
+
+        switch (event.type) {
+          case 'text':
+          case 'thought': {
+            const kind = event.type === 'text' ? 'text' : 'reasoning'
+            if (open !== undefined && open.type !== kind) {
+              const closed = closeOpen()
+              if (closed !== undefined) yield closed
+            }
+            if (open === undefined) {
+              open = { index: index++, type: kind, text: '' }
+              yield { type: 'block-start', index: open.index, blockType: kind }
+            }
+            open.text += event.text
+            yield kind === 'text'
+              ? { type: 'text-delta', index: open.index, text: event.text }
+              : { type: 'reasoning-delta', index: open.index, text: event.text }
+            break
+          }
+          case 'usage': {
+            const usage = toTokenUsage(event)
+            if (usage !== undefined) yield { type: 'usage', usage }
+            break
+          }
+          case 'plan': {
+            this.logger.debug?.(`ACP plan update recorded (${String(event.entries.length)} entries)`)
+            break
+          }
+          case 'tool-start': {
+            const closed = closeOpen()
+            if (closed !== undefined) yield closed
+            const args: AcpToolArguments = {
+              title: event.title,
+              ...event.kind === undefined ? {} : { kind: event.kind },
+              ...event.rawInput === undefined ? {} : { input: typeof event.rawInput === 'string' ? event.rawInput : undefined },
+            }
+            const argumentsJson = JSON.stringify(args)
+            const callIndex = index++
+            yield { type: 'block-start', index: callIndex, blockType: 'tool-call' }
+            yield {
+              type: 'tool-call-delta',
+              index: callIndex,
+              id: event.callId as unknown as ToolCallId,
+              name: ACP_TOOL_NAME,
+              argumentsDelta: argumentsJson,
+            }
+            yield {
+              type: 'block-end',
+              index: callIndex,
+              block: {
+                type: 'tool-call',
+                id: event.callId as unknown as ToolCallId,
+                name: ACP_TOOL_NAME,
+                arguments: argumentsJson,
+              },
+            }
+            yield { type: 'finish', reason: { kind: 'tool-calls' } }
+            return
+          }
+          case 'done': {
+            const closed = closeOpen()
+            if (closed !== undefined) yield closed
+            if (event.stopReason === 'cancelled') {
+              yield { type: 'finish', reason: { kind: 'aborted', failure: { code: 'ABORTED', message: 'ACP prompt cancelled' } } }
+              return
+            }
+            if (event.stopReason === 'refusal') {
+              yield { type: 'finish', reason: { kind: 'error', failure: { code: 'ACP_REFUSAL', message: `${this.backend.label} refused to continue this request` } } }
+              return
+            }
+            if (event.stopReason === 'max_tokens') {
+              yield { type: 'finish', reason: { kind: 'max-tokens' } }
+              return
+            }
+            yield { type: 'finish', reason: { kind: 'stop' } }
+            return
+          }
+          case 'error': {
+            const closed = closeOpen()
+            if (closed !== undefined) yield closed
+            yield { type: 'finish', reason: { kind: 'error', failure: { code: event.code, message: event.message } } }
+            return
+          }
+          case 'permission':
+          case 'tool-update':
+            // Handled by the pump before reaching the queue.
+            break
+        }
+      }
+    } finally {
+      // A step that ended in `tool-calls` keeps the pump/queue alive; anything
+      // else means this prompt is fully consumed.
+      if (signal.aborted) this.markPromptSettled()
+    }
+  }
+
+  // -------------------------------------------------------------------- tools
+
+  /**
+   * Wait for one mirrored ACP tool call to settle.
+   * A settled result may already be cached (ACP sent the update before DSH
+   * dispatched the tool), which returns immediately.
+   */
+  async completeTool(input: {
+    readonly agent: Agent
+    readonly callId: string
+    readonly args: AcpToolArguments
+    readonly exec: ToolRunContext
+  }): Promise<AcpToolResult> {
+    if (input.agent.session.id !== this.sessionId) {
+      throw new BridgeError('ACP_NO_BINDING', 'acp_tool execution belongs to a different session')
+    }
+    const cached = this.toolResults.get(input.callId)
+    if (cached !== undefined) {
+      this.toolResults.delete(input.callId)
+      this.maybeConclude(input.exec)
+      if (cached.status === 'failed' || cached.status === 'cancelled') {
+        throw new BridgeError('ACP_TOOL_FAILED', cached.text === '' ? 'ACP tool failed' : cached.text)
+      }
+      return { text: cached.text, ...(cached.details === undefined ? {} : { details: cached.details }) }
+    }
+
+    if (this.promptSettled) {
+      throw new BridgeError('ACP_TOOL_FAILED', 'ACP prompt settled before the tool returned a result')
+    }
+    input.exec.signal.throwIfAborted()
+    const result = await new Promise<AcpToolResult>((resolve, reject) => {
+      const onAbort = (): void => {
+        this.pendingTools.delete(input.callId)
+        cleanup()
+        reject(new BridgeError('ACP_TOOL_FAILED', 'acp_tool execution was cancelled'))
+      }
+      const cleanup = (): void => {
+        input.exec.signal.removeEventListener('abort', onAbort)
+      }
+      input.exec.signal.addEventListener('abort', onAbort, { once: true })
+      this.pendingTools.set(input.callId, {
+        resolve: value => { cleanup(); resolve(value) },
+        reject: error => { cleanup(); reject(error) },
+      })
+    })
+    this.maybeConclude(input.exec)
+    return result
+  }
+
+  /** Abort the active prompt and wait for the pump to stop; process may survive. */
+  async cancel(reason = 'ACP prompt cancelled'): Promise<void> {
+    this.cancelled = true
+    this.promptAbort?.abort(new Error(reason))
+    this.settlePendingTools(new BridgeError('ACP_TOOL_FAILED', reason))
+    const pump = this.pumpTask
+    if (pump !== undefined) {
+      await Promise.race([pump.catch(() => {}), sleep(2_000)])
+    }
+  }
+
+  /** Close the CLI process but keep storage mapping and the binding (archive/idle). */
+  async shutdownClient(): Promise<void> {
+    if (this.closingClient !== undefined) return this.closingClient
+    const closing = this.closeClient()
+    this.closingClient = closing
+    try { await closing }
+    finally {
+      if (this.closingClient === closing) this.closingClient = undefined
+    }
+  }
+
+  private async closeClient(): Promise<void> {
+    this.cancelled = true
+    this.promptAbort?.abort(new Error('ACP process recycled'))
+    this.settlePendingTools(new BridgeError('ACP_TOOL_FAILED', 'ACP process closed'))
+    const pump = this.pumpTask
+    const client = this.client
+    const opening = this.openingClient
+    const creating = this.openingSession
+    this.connectionAbort?.abort()
+    this.connectionAbort = undefined
+    this.client = undefined
+    this.sessionClient = undefined
+    this.discovery = undefined
+    this.streamQueue?.close()
+    this.streamQueue = undefined
+    this.promptTurn = undefined
+    if (pump !== undefined) await Promise.race([pump.catch(() => {}), sleep(2_000)])
+    if (client !== undefined) {
+      try {
+        await client.close()
+      } catch (error) {
+        this.logger.debug?.(`ACP: error closing client: ${errorMessage(error)}`)
+      }
+    }
+    await Promise.allSettled([opening, creating])
+    this.markPromptSettled()
+    this.onClientStateChange()
+  }
+
+  /** Full disposal: cancel, close process, reject waiters. Idempotent. */
+  async dispose(): Promise<void> {
+    if (this.disposed) return
+    this.disposed = true
+    this.clearIdleTimer()
+    this.clearRecycleTimer()
+    await this.shutdownClient()
+  }
+
+  // ------------------------------------------------------------------ internals
+
+  async ensureClient(signal: AbortSignal): Promise<StdioAcpClient> {
+    const client = await this.ensureConnection(signal)
+    signal.throwIfAborted()
+    this.assertAvailable()
+    if (this.sessionClient === client) return client
+    const lifetime = this.connectionSignal(client)
+    if (this.openingSession === undefined) {
+      const opening = this.openSession(client, lifetime).finally(() => {
+        if (this.openingSession === opening) this.openingSession = undefined
+      })
+      this.openingSession = opening
+    }
+    return waitFor(this.openingSession, signal)
+  }
+
+  async loadOptions(signal: AbortSignal): Promise<{ options: readonly AcpSessionOption[]; confirmed: boolean }> {
+    const confirmed = this.confirmedOptions
+    if (confirmed !== undefined) return { options: confirmed, confirmed: true }
+    const client = await this.ensureConnection(signal)
+    if (this.acpSessionId === undefined && this.openingSession === undefined) {
+      if (this.discovery === undefined) {
+        const lifetime = this.connectionSignal(client)
+        this.discovery = client.discoverOptions(lifetime).catch(error => {
+          if (this.client === client) {
+            this.discovery = undefined
+            if (isAcpError(error)) error.diagnosticId ??= this.diagnosticId
+          }
+          throw error
+        })
+      }
+      const options = await waitFor(this.discovery, signal)
+      if (options !== undefined) {
+        const live = this.confirmedOptions
+        return { options: live ?? options, confirmed: live !== undefined }
+      }
+    }
+    return { options: (await this.ensureClient(signal)).options, confirmed: true }
+  }
+
+  private assertAvailable(): void {
+    if (this.disposed) throw new BridgeError('ACP_DISPOSED', 'The ACP session was closed')
+    if (this.paused) throw new BridgeError('ACP_PAUSED', 'Resume the ACP session before loading live settings')
+  }
+
+  private connectionSignal(client: StdioAcpClient): AbortSignal {
+    if (client !== this.client || this.connectionAbort === undefined) {
+      throw new BridgeError('ACP_DISPOSED', 'The ACP connection was closed')
+    }
+    return this.connectionAbort.signal
+  }
+
+  private async ensureConnection(signal: AbortSignal): Promise<StdioAcpClient> {
+    if (this.closingClient !== undefined) await waitFor(this.closingClient, signal)
+    signal.throwIfAborted()
+    this.assertAvailable()
+    if (this.openingClient !== undefined) return waitFor(this.openingClient, signal)
+    if (this.client?.connected === true) return this.client
+    const lifetime = new AbortController()
+    this.connectionAbort = lifetime
+    this.discovery = undefined
+    this.sessionClient = undefined
+    const opening = this.openConnection(lifetime.signal).finally(() => {
+      if (this.openingClient === opening) this.openingClient = undefined
+    })
+    this.openingClient = opening
+    return waitFor(opening, signal)
+  }
+
+  private async openConnection(signal: AbortSignal): Promise<StdioAcpClient> {
+    if (this.client !== undefined) {
+      // A dead client cannot be reused: close and recreate.
+      await this.client.close().catch(() => {})
+      signal.throwIfAborted()
+      this.client = undefined
+      this.onClientStateChange()
+    }
+    if (this.liveClientCount() >= this.maxConcurrentSessions) {
+      throw new BridgeError(
+        'ACP_SESSION_LIMIT',
+        `The ACP bridge is already running ${String(this.maxConcurrentSessions)} CLI processes; close another ACP session or raise maxConcurrentSessions`,
+      )
+    }
+    const questions = this.questions
+    const diagnosticId = randomUUID().slice(0, 8)
+    this.diagnosticId = diagnosticId
+    const client = createAcpClient({
+      backend: {
+        id: this.backend.id,
+        label: this.backend.label,
+        command: this.backend.command,
+        args: this.backend.args,
+        ...Object.keys(this.backend.env).length === 0 ? {} : { env: this.backend.env },
+        ...this.backend.authMethodId === undefined ? {} : { authMethodId: this.backend.authMethodId },
+        ...this.backend.authHint === undefined ? {} : { authHint: this.backend.authHint },
+        ...this.backend.startupTimeoutMs === undefined ? {} : { startupTimeoutMs: this.backend.startupTimeoutMs },
+        ...this.backend.sessionSetupTimeoutMs === undefined ? {} : { sessionSetupTimeoutMs: this.backend.sessionSetupTimeoutMs },
+        ...this.backend.promptTimeoutMs === undefined ? {} : { promptTimeoutMs: this.backend.promptTimeoutMs },
+        ...this.backend.cancelGraceMs === undefined ? {} : { cancelGraceMs: this.backend.cancelGraceMs },
+        resume: this.backend.resume,
+        resumeStrategy: this.backend.resumeStrategy,
+      },
+      cwd: this.cwd,
+      spawner: this.spawner,
+      logger: this.logger,
+      traceSetup: (phase, elapsed, error) => {
+        const outcome = error === undefined ? 'ok' : isAcpError(error) ? error.code : 'failed'
+        this.logger.debug?.(`ACP setup ${diagnosticId} backend=${this.backend.id} phase=${phase} elapsedMs=${elapsed} outcome=${outcome}`)
+      },
+      ...(questions === undefined ? {} : {
+        askQuestion: (question, signal) => askAcpQuestion(questions, this.agent, this.backend.label, question, signal, error => {
+          const code = typeof error === 'object' && error !== null && 'code' in error ? String(error.code) : 'UNKNOWN'
+          if (code !== 'ASK_CANCELLED') this.logger.warn(`ACP: question surface declined the request (${code})`)
+        }),
+      }),
+    })
+    this.client = client
+    this.onClientStateChange()
+    try {
+      const capabilities = await client.initialize(signal)
+      this.onImageCapability?.(capabilities.promptCapabilities?.image === true)
+      signal.throwIfAborted()
+      this.assertAvailable()
+      this.scheduleIdleRecycle()
+      return client
+    } catch (error) {
+      if (isAcpError(error)) error.diagnosticId ??= diagnosticId
+      await client.close().catch(() => {})
+      if (this.client === client) this.client = undefined
+      this.onClientStateChange()
+      throw error
+    }
+  }
+
+  private async openSession(client: StdioAcpClient, signal: AbortSignal): Promise<StdioAcpClient> {
+    const diagnosticId = this.diagnosticId
+    this.clearIdleTimer()
+    try {
+      const record = this.storage.get(String(this.sessionId))
+      if (this.backend.resume === 'auto' && record?.acpSessionId !== undefined && this.acpSessionId !== undefined) {
+        try {
+          const info = await client.resumeSession({ sessionId: this.acpSessionId, cwd: this.cwd, signal })
+          this.logger.debug?.(`ACP: resumed ${this.backend.label} session ${info.acpSessionId}`)
+        } catch (error) {
+          if (!isAcpError(error) || error.code !== 'ACP_RESUME_UNAVAILABLE') throw error
+          this.logger.warn(
+            `ACP: ${this.backend.label} could not resume the previous CLI context (${error.message}); `
+            + 'starting a new ACP session — the CLI will not remember earlier turns',
+          )
+          await this.createSession(client, signal)
+        }
+      } else {
+        await this.createSession(client, signal)
+      }
+      signal.throwIfAborted()
+      this.assertAvailable()
+      this.connectionSignal(client)
+      this.sessionClient = client
+      this.scheduleIdleRecycle()
+      return client
+    } catch (error) {
+      if (isAcpError(error)) error.diagnosticId ??= diagnosticId
+      await client.close().catch(() => {})
+      if (this.client === client) this.client = undefined
+      this.onClientStateChange()
+      throw error
+    }
+  }
+
+  private async createSession(client: AcpClient, signal: AbortSignal): Promise<void> {
+    const info = await client.newSession({ cwd: this.cwd, signal })
+    this.acpSessionId = info.acpSessionId
+    const now = Date.now()
+    const existing = this.storage.get(String(this.sessionId))
+    const record: AcpSessionRecord = {
+      backend: this.backend.id,
+      acpSessionId: info.acpSessionId,
+      cwd: this.cwd,
+      createdAt: existing?.createdAt ?? now,
+      lastUsedAt: now,
+      ...(existing?.paused === undefined ? {} : { paused: existing.paused }),
+    }
+    await this.storage.put(String(this.sessionId), record)
+  }
+
+  private async pump(
+    client: AcpClient,
+    sessionId: string,
+    text: string | readonly AcpPromptBlock[],
+    signal: AbortSignal,
+    queue: AcpEventQueue,
+  ): Promise<void> {
+    try {
+      for await (const event of client.prompt({ sessionId, text, signal })) {
+        switch (event.type) {
+          case 'permission':
+            void this.handlePermission(client, event, signal)
+            break
+          case 'tool-update':
+            this.handleToolUpdate(event)
+            break
+          default:
+            queue.push(event)
+            if (event.type === 'done') {
+              if (event.stopReason === 'cancelled') this.scheduleCancelRecycle()
+              this.markPromptSettled(event.stopReason === 'end_turn')
+            } else if (event.type === 'error') {
+              this.markPromptSettled()
+            }
+            break
+        }
+      }
+    } catch (error) {
+      if (isAbortError(error) || signal.aborted) {
+        queue.close()
+        this.markPromptSettled()
+        this.scheduleCancelRecycle()
+        return
+      }
+      queue.push({ type: 'error', code: isAcpError(error) ? error.code : 'ACP_ERROR', message: errorMessage(error) })
+      queue.close()
+      this.markPromptSettled()
+      return
+    }
+    this.markPromptSettled()
+  }
+
+  private handleToolUpdate(event: Extract<AcpEvent, { type: 'tool-update' }>): void {
+    if (event.status !== 'completed' && event.status !== 'failed' && event.status !== 'cancelled') return
+    const result = { text: event.text ?? '', ...(event.details === undefined ? {} : { details: event.details }) }
+    this.toolResults.set(event.callId, { status: event.status, ...result })
+    const pending = this.pendingTools.get(event.callId)
+    if (pending === undefined) return
+    this.pendingTools.delete(event.callId)
+    if (event.status === 'completed') {
+      this.toolResults.delete(event.callId)
+      pending.resolve(result)
+      return
+    }
+    if (event.status === 'cancelled') {
+      this.toolResults.delete(event.callId)
+      pending.reject(new BridgeError('ACP_TOOL_FAILED', 'ACP tool was cancelled'))
+      return
+    }
+    if (event.status === 'failed') {
+      this.toolResults.delete(event.callId)
+      pending.reject(new BridgeError('ACP_TOOL_FAILED', event.text === undefined || event.text === '' ? 'ACP tool failed' : event.text))
+    }
+  }
+
+  private async handlePermission(
+    client: AcpClient,
+    event: Extract<AcpEvent, { type: 'permission' }>,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const requestSignal = AbortSignal.any([signal, event.signal])
+    if (requestSignal.aborted) return
+    let outcome: DshApprovalOutcome
+    if (this.approval === undefined) {
+      outcome = 'unavailable'
+      this.logger.warn('ACP: no approval service is available; denying the permission request (fail-closed)')
+    } else {
+      try {
+        outcome = await this.approval.request({
+          agent: this.agent,
+          toolName: event.title,
+          ...event.callId === undefined ? {} : { callId: event.callId as unknown as ToolCallId },
+          reason: event.description ?? event.title,
+          displayReason: { en: event.description ?? event.title, zh: event.description ?? event.title },
+          signal: requestSignal,
+        })
+      } catch (error) {
+        if (!requestSignal.aborted) {
+          this.logger.warn(`ACP: approval.request failed; denying the permission request (fail-closed): ${errorMessage(error)}`)
+        }
+        outcome = 'unavailable'
+      }
+    }
+    if (requestSignal.aborted) return
+    const decision = decideForApproval(outcome, event.options as readonly AcpPermissionOption[], message => this.logger.warn(`ACP: ${message}`))
+    client.respondPermission(event.requestId, decision)
+    if (outcome === 'cancelled') {
+      this.cancelled = true
+      this.promptAbort?.abort(new Error('ACP permission cancelled by the user'))
+    }
+  }
+
+  private maybeConclude(exec: ToolRunContext): void {
+    if (!this.promptEndedNormally) return
+    if (this.pendingTools.size > 0) return
+    const queue = this.streamQueue
+    if (queue !== undefined && queue.hasPendingVisible()) return
+    try {
+      exec.concludeTurn()
+      this.logger.debug?.('ACP: concluded the turn after the final mirrored tool settled')
+    } catch (error) {
+      this.logger.debug?.(`ACP: concludeTurn rejected: ${errorMessage(error)}`)
+    }
+  }
+
+  private markPromptSettled(endedNormally = false): void {
+    if (this.promptSettled) return
+    this.promptSettled = true
+    this.promptEndedNormally = endedNormally
+    this.streamQueue?.close()
+    this.settlePendingTools(new BridgeError('ACP_TOOL_FAILED', 'ACP prompt settled before the tool returned a result'))
+    this.scheduleIdleRecycle()
+  }
+
+  private settlePendingTools(error: unknown): void {
+    const pending = [...this.pendingTools.values()]
+    this.pendingTools.clear()
+    for (const entry of pending) entry.reject(error)
+  }
+
+  /**
+   * Recycle the CLI shortly after a cancelled prompt.
+   *
+   * Some real adapters (observed with `codex-acp 2.10.0`) can accept a new
+   * `session/prompt` after `session/cancel` but never answer it, wedging the
+   * turn until the prompt timeout. Recycling the process keeps the next turn
+   * healthy; the ACP session id stays in storage, so a backend with resume
+   * support restores the CLI context on reconnect.
+   */
+  private scheduleCancelRecycle(): void {
+    this.clearRecycleTimer()
+    if (this.disposed) return
+    this.recycleTimer = setTimeout(() => {
+      this.recycleTimer = undefined
+      if (this.disposed || !this.promptSettled) return
+      this.logger.debug?.(`ACP: recycling ${this.backend.label} after a cancelled prompt`)
+      void this.shutdownClient()
+    }, 250)
+    this.recycleTimer.unref?.()
+  }
+
+  private clearRecycleTimer(): void {
+    if (this.recycleTimer !== undefined) {
+      clearTimeout(this.recycleTimer)
+      this.recycleTimer = undefined
+    }
+  }
+
+  private scheduleIdleRecycle(): void {
+    this.clearIdleTimer()
+    if (this.disposed) return
+    const idleMs = this.backend.idleTimeoutMs
+    if (!Number.isFinite(idleMs) || idleMs <= 0) return
+    this.idleTimer = setTimeout(() => {
+      this.idleTimer = undefined
+      if (this.disposed || !this.promptSettled) return
+      this.logger.debug?.(`ACP: recycling idle ${this.backend.label} process after ${String(idleMs)}ms`)
+      void this.shutdownClient()
+    }, idleMs)
+    this.idleTimer.unref?.()
+  }
+
+  private clearIdleTimer(): void {
+    if (this.idleTimer !== undefined) {
+      clearTimeout(this.idleTimer)
+      this.idleTimer = undefined
+    }
+  }
+
+  private requireAcpSessionId(): string {
+    if (this.acpSessionId === undefined || this.acpSessionId === '') {
+      throw new BridgeError('ACP_NO_SESSION', 'ACP session has not been created yet')
+    }
+    return this.acpSessionId
+  }
+
+  private async persistUsage(): Promise<void> {
+    const existing = this.storage.get(String(this.sessionId))
+    if (existing === undefined) return
+    await this.storage.put(String(this.sessionId), { ...existing, lastUsedAt: Date.now() })
+  }
+}
+
+function toTokenUsage(event: Extract<AcpEvent, { type: 'usage' }>): TokenUsage | undefined {
+  const inputTokens = event.inputTokens ?? 0
+  const outputTokens = event.outputTokens ?? 0
+  if (inputTokens === 0 && outputTokens === 0 && event.totalTokens === undefined) return undefined
+  return {
+    inputTokens,
+    outputTokens,
+    ...event.totalTokens === undefined ? {} : { totalTokens: event.totalTokens },
+  }
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
+
+/** Cancel a consumer's wait without aborting the shared connection. */
+function waitFor<T>(pending: Promise<T>, signal: AbortSignal): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const abort = () => reject(signal.reason)
+    signal.addEventListener('abort', abort, { once: true })
+    void pending.then(
+      value => { signal.removeEventListener('abort', abort); resolve(value) },
+      error => { signal.removeEventListener('abort', abort); reject(error) },
+    )
+    if (signal.aborted) abort()
+  })
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms)
+    timer.unref?.()
+  })
+}

@@ -1,0 +1,397 @@
+/**
+ * Layer 3 unit tests for the browser half: slot registration, projection
+ * mapping, locale dictionaries, and the built artifacts' purity (no ACP SDK, no
+ * bundled React).
+ */
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
+import { existsSync, readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import vm from 'node:vm'
+
+interface Element {
+  type: string
+  props: Record<string, unknown>
+  children: unknown[]
+}
+
+function createElement(type: unknown, props?: Record<string, unknown> | null, ...children: unknown[]): Element {
+  return { type: String(type), props: props ?? {}, children }
+}
+
+const fakeReact = { createElement, useSyncExternalStore: <T>(_subscribe: unknown, read: () => T) => read() }
+
+interface Registration {
+  id: string
+  factory: (requireFn: (id: string) => unknown) => Record<string, unknown>
+}
+
+const registrations: Registration[] = []
+
+beforeAll(async () => {
+  ;(globalThis as { window?: unknown }).window = {
+    __ModuleLoader__: {
+      load: (registration: Registration) => { registrations.push(registration) },
+    },
+  }
+  await import('../../src/client/index')
+})
+
+afterAll(() => {
+  delete (globalThis as { window?: unknown }).window
+})
+
+function loadModule(): { name: string; inject: readonly string[]; apply: (ctx: never) => void } {
+  const registration = registrations[0]
+  if (registration === undefined) throw new Error('client bundle did not register through __ModuleLoader__')
+  return registration.factory((id: string) => {
+    if (id === 'react') return fakeReact
+    throw new Error(`unexpected require: ${id}`)
+  }) as never
+}
+
+interface SlotRegistration {
+  options: Record<string, unknown>
+  component: (props: Record<string, unknown>) => Element | null
+}
+
+function fakeContext() {
+  const slots: Record<string, SlotRegistration[]> = {}
+  const injected: string[] = []
+  const locales: Array<{ namespace: string; dictionaries: Record<string, Record<string, string>> }> = []
+  const effects: string[] = []
+  const ctx = {
+    slots: {
+      inject: (name: string, register: () => unknown) => {
+        injected.push(name)
+        register()
+        return () => {}
+      },
+      register: (options: Record<string, unknown>, component: SlotRegistration['component']) => {
+        const name = String(options['name'])
+        slots[name] ??= []
+        slots[name].push({ options, component })
+        return () => {}
+      },
+    },
+    locale: {
+      register: (namespace: string, dictionaries: Record<string, Record<string, string>>) => {
+        locales.push({ namespace, dictionaries })
+        return () => {}
+      },
+    },
+    effect: (body: () => () => void, label?: string) => {
+      effects.push(label ?? '')
+      return body()
+    },
+  }
+  return { ctx, slots, injected, locales, effects }
+}
+
+function props(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  const state = {
+    byId: {
+      sess_1: { projectionValues: { acp: { backend: 'codex', label: 'Codex CLI', icon: 'codex' } } },
+      sess_plain: { projectionValues: {} },
+    },
+  }
+  return {
+    sessionId: 'sess_1',
+    useSessions: (selector: (value: unknown) => unknown) => selector(state),
+    t: (key: string, params?: Record<string, string>) => `${key}:${params?.['label'] ?? ''}`,
+    ...overrides,
+  }
+}
+
+describe('client bundle registration', () => {
+  it('registers exactly one lazy factory through window.__ModuleLoader__', () => {
+    expect(registrations).toHaveLength(1)
+    expect(registrations[0]?.id).toBe('@local/dsh-acp-bridge')
+    expect(typeof registrations[0]?.factory).toBe('function')
+  })
+
+  it('returns a cordis client plugin shape and requires react from the host', () => {
+    const plugin = loadModule()
+    expect(plugin.name).toBe('@local/dsh-acp-bridge')
+    expect(plugin.inject).toEqual(['slots', 'locale'])
+    expect(registrations[0]?.factory(() => fakeReact)).toBeDefined()
+    const failing = registrations[0]?.factory(() => { throw new Error('missing: react') }) as { apply(ctx: never): void }
+    const { ctx } = fakeContext()
+    expect(() => failing.apply(ctx as never)).toThrow(/missing: react/)
+  })
+})
+
+describe('sidebar slots', () => {
+  it('registers the trailing icon and hover label with stable ids and order', () => {
+    const { ctx, slots, injected } = fakeContext()
+    loadModule().apply(ctx as never)
+    expect(injected).toEqual(['sidebar.session.row.trailing', 'sidebar.session.row.hover', 'tool.call.toolview'])
+    expect(slots['tool.call.toolview']?.[0]?.options).toMatchObject({ key: 'acp_tool' })
+    expect(slots['sidebar.session.row.trailing']?.[0]?.options).toMatchObject({
+      name: 'sidebar.session.row.trailing',
+      id: 'acp-backend-icon',
+      order: 20,
+      locale: 'acpBridge',
+    })
+    expect(slots['sidebar.session.row.hover']?.[0]?.options).toMatchObject({
+      name: 'sidebar.session.row.hover',
+      id: 'acp-backend-hover',
+      order: 20,
+      locale: 'acpBridge',
+    })
+  })
+
+  it('renders distinct 16px badges with accessible names per backend', () => {
+    const { ctx, slots } = fakeContext()
+    loadModule().apply(ctx as never)
+    const component = slots['sidebar.session.row.trailing']?.[0]?.component
+    const images = new Set()
+    for (const acp of [
+      { backend: 'codex', icon: 'codex', label: 'Codex CLI' },
+      { backend: 'claude-code', icon: 'claude', label: 'Claude Code' },
+      { backend: 'antigravity', icon: 'antigravity', label: 'Antigravity' },
+      { backend: 'custom', icon: 'generic', label: 'Custom' },
+    ]) {
+      const icon = component?.(props({ useSessions: () => acp }))
+      expect(icon?.type).toBe(acp.icon === 'generic' ? 'svg' : 'span')
+      expect(icon?.props).toMatchObject({
+        role: 'img', 'aria-label': `acpIconTitle:${acp.label}`, 'data-acp-backend': acp.backend,
+      })
+      if (icon?.type === 'span') {
+        const [light, dark] = icon.children as Element[]
+        expect(light?.props).toMatchObject({ className: 'acp-provider-icon-light', width: 16, height: 16 })
+        expect(dark?.props).toMatchObject({ className: 'acp-provider-icon-dark', width: 16, height: 16 })
+        expect(light?.props['src']).not.toBe(dark?.props['src'])
+        images.add(light?.props['src'])
+      }
+    }
+    expect(images.size).toBe(3)
+  })
+
+  it('uses the same badge in the hover card alongside a localized text label', () => {
+    const { ctx, slots } = fakeContext()
+    loadModule().apply(ctx as never)
+    const rowBadge = slots['sidebar.session.row.trailing']?.[0]?.component(props())
+    const hover = slots['sidebar.session.row.hover']?.[0]?.component(props())
+    const hoverBadge = hover?.children[0] as Element
+    expect(hover?.type).toBe('span')
+    expect(hoverBadge.props['aria-hidden']).toBe(true)
+    expect(hoverBadge.children).toEqual(rowBadge?.children)
+    expect(hover?.children[1]).toBe('acpHoverLabel:Codex CLI')
+  })
+
+  it('renders nothing for ordinary sessions or missing projections', () => {
+    const { ctx, slots } = fakeContext()
+    loadModule().apply(ctx as never)
+    const icon = slots['sidebar.session.row.trailing']?.[0]?.component
+    const hover = slots['sidebar.session.row.hover']?.[0]?.component
+    expect(icon?.(props({ sessionId: 'sess_plain' }))).toBeNull()
+    expect(hover?.(props({ sessionId: 'sess_plain' }))).toBeNull()
+    expect(icon?.({ sessionId: 'unknown', useSessions: () => null })).toBeNull()
+  })
+
+  it('falls back to the generic glyph for unknown icon keys', () => {
+    const { ctx, slots } = fakeContext()
+    loadModule().apply(ctx as never)
+    const icon = slots['sidebar.session.row.trailing']?.[0]?.component
+    const render = (key: string) => icon?.(props({ useSessions: () => ({ backend: 'custom', label: 'Custom', icon: key }) }))
+    const generic = render('generic')
+    expect(generic?.children).toHaveLength(1)
+    expect(generic?.children[0]).toMatchObject({ type: 'path', props: { stroke: 'currentColor' } })
+    expect(render('nope')).toEqual(generic)
+    expect(render('constructor')).toEqual(generic)
+  })
+})
+
+describe('native ACP tool views', () => {
+  it('uses the registered host rows for tool output and question details', () => {
+    const { ctx, slots } = fakeContext()
+    const slot = 'tool.call.toolview'
+    const revealPanel = vi.fn()
+    Object.assign(ctx.slots, {
+      entries: () => [
+        { options: { key: 'get_goal' }, locale: 'conversation', component: 'native-detail' },
+        { options: { key: 'ask_user_question' }, locale: 'conversation', component: 'native-question',
+          inject: () => ({ revealPanel }) },
+      ],
+    })
+    Object.assign(ctx.locale, { bind: () => (key: string) => `native:${key}` })
+    loadModule().apply(ctx as never)
+    const view = slots[slot]?.[0]?.component
+    const useDisclosure = () => ({ expanded: false, toggle: () => {} })
+    const tool = view?.(props({ callId: 'call_1', useDisclosure, block: {
+      kind: 'tool-result', call: { argsRaw: '{"title":"Initial title"}' },
+      content: [{ type: 'text', text: 'result' }],
+      meta: { acp: { title: 'Actual ACP title', rawInput: '{"file":"index.ts"}' } },
+    } }))
+    expect(tool).toMatchObject({ type: 'native-detail', props: {
+      callId: 'call_1', useDisclosure,
+      block: { call: { argsRaw: '{"file":"index.ts"}' }, content: [{ type: 'text', text: 'result' }] },
+    } })
+    const toolT = tool?.props.t as (key: string) => string
+    expect(toolT('tool.title.generic')).toBe('Actual ACP title')
+    expect(toolT('row.output')).toBe('native:row.output')
+    const input = JSON.stringify({
+      message: 'Which path?', requestedSchema: { properties: {
+        path: { type: 'string', title: 'Path', description: 'Pick a path', oneOf: [
+          { const: 'fast', title: 'Fast', description: 'Fast path' },
+          { const: 'None of the above', title: 'None of the above', description: 'Provide a different answer in the note field.' },
+        ] },
+        note: { type: 'string', title: 'Additional answer or note', _meta: { codex: { questionId: 'path', role: 'user_note' } } },
+      } },
+    })
+    const question = view?.(props({ callId: 'question_1', block: {
+      argsRaw: JSON.stringify({ title: 'Choose a path', kind: 'question', input }),
+    } }))
+    expect(question).toMatchObject({ type: 'native-question', props: { callId: 'question_1', revealPanel, toolName: 'ask_user_question' } })
+    const questionT = question?.props.t as (key: string) => string
+    expect(questionT('ask.rowTitle')).toBe('Choose a path')
+    expect(questionT('ask.waiting')).toBe('Which path?')
+    const displayed = JSON.parse((question?.props.block as { argsRaw: string }).argsRaw).questions
+    expect(displayed).toHaveLength(1)
+    expect(displayed[0]).toMatchObject({ id: 'path', question: 'Which path?', options: [{ label: 'Fast', description: 'Fast path' }] })
+
+    const antigravityInput = JSON.stringify({
+      message: 'The agent has 2 questions.', requestedSchema: { properties: {
+        q1: { type: 'string', title: 'Pick one', oneOf: [{ const: '1', title: 'One' }] },
+        q1_other: { type: 'string', title: 'Other', description: 'Optional free-form answer to: Pick one' },
+        q2: { type: 'array', title: 'Pick several', items: { anyOf: [{ const: '2', title: 'Two' }] } },
+        q2_other: { type: 'string', title: 'Other', description: 'Optional free-form answer to: Pick several' },
+      } },
+    })
+    const antigravity = view?.(props({ callId: 'question_2', block: {
+      argsRaw: JSON.stringify({ title: 'Antigravity question', kind: 'question', input: antigravityInput }),
+    } }))
+    const shown = JSON.parse((antigravity?.props.block as { argsRaw: string }).argsRaw).questions
+    expect(shown).toMatchObject([
+      { id: 'q1', multi_select: false, options: [{ label: 'One' }] },
+      { id: 'q2', multi_select: true, options: [{ label: 'Two' }] },
+    ])
+  })
+})
+
+describe('locale dictionaries', () => {
+  it('registers both baseline locales under the acpBridge namespace', () => {
+    const { ctx, locales, effects } = fakeContext()
+    loadModule().apply(ctx as never)
+    expect(effects[0]).toContain('locale')
+    expect(locales).toHaveLength(1)
+    expect(locales[0]?.namespace).toBe('acpBridge')
+    expect(Object.keys(locales[0]?.dictionaries ?? {}).sort()).toEqual(['en', 'zh'])
+  })
+
+  it('keeps en/zh key sets and placeholders identical', () => {
+    const { ctx, locales } = fakeContext()
+    loadModule().apply(ctx as never)
+    const en = locales[0]?.dictionaries['en'] ?? {}
+    const zh = locales[0]?.dictionaries['zh'] ?? {}
+    expect(Object.keys(en).sort()).toEqual(Object.keys(zh).sort())
+    for (const key of Object.keys(en)) {
+      const placeholders = (value: string): string[] => [...value.matchAll(/\{(\w+)\}/g)].map(match => match[1] ?? '')
+      expect(placeholders(zh[key] ?? '').sort(), `placeholder mismatch for ${key}`).toEqual(placeholders(en[key] ?? '').sort())
+    }
+    expect(en['acpIconTitle']).toContain('{label}')
+    expect(en['acpHoverLabel']).toContain('{label}')
+  })
+
+  it('declares the plugin detail document that exists on disk', () => {
+    const en = JSON.parse(readFileSync(join(process.cwd(), 'locale/en.json'), 'utf8')) as { meta?: { detail?: string } }
+    expect(en.meta?.detail).toBe('docs/DETAIL.md')
+    expect(existsSync(join(process.cwd(), String(en.meta?.detail)))).toBe(true)
+  })
+})
+
+describe('built artifacts', () => {
+  it('host bundle contains no @agentclientprotocol/sdk and externalizes DSH packages', async () => {
+    const { build } = await import('esbuild')
+    const result = await build({
+      entryPoints: [join(process.cwd(), 'src/index.ts')],
+      bundle: true,
+      platform: 'node',
+      format: 'esm',
+      target: 'node22',
+      write: false,
+      external: ['@deepseek-ai/*'],
+      logLevel: 'silent',
+    })
+    const text = result.outputFiles[0]?.text ?? ''
+    expect(text).not.toContain('@agentclientprotocol/sdk')
+    expect(text).toContain('acp_tool')
+    // The only bare imports left must be DSH packages (external), never ACP SDK.
+    const imports = [...text.matchAll(/(?:^|\n)import\s+(?:[^'"]*from\s+)?['"]([^'"]+)['"]/g)].map(match => match[1] ?? '')
+    for (const specifier of imports) {
+      const allowed = specifier.startsWith('@deepseek-ai/') || specifier.startsWith('node:')
+      expect(allowed, `unexpected external import ${specifier}`).toBe(true)
+    }
+  })
+
+  it('client bundle is an IIFE that registers via __ModuleLoader__ and bundles no React', async () => {
+    const { build } = await import('esbuild')
+    const result = await build({
+      entryPoints: [join(process.cwd(), 'src/client/index.ts')],
+      bundle: true,
+      platform: 'browser',
+      format: 'iife',
+      target: 'es2022',
+      write: false,
+      logLevel: 'silent',
+    })
+    const text = result.outputFiles[0]?.text ?? ''
+    expect(text).toContain('__ModuleLoader__')
+    expect(text).toContain('.load(')
+    expect(text).not.toContain('@agentclientprotocol/sdk')
+    expect(text).not.toContain('react-dom')
+    expect(text).not.toContain('react.production')
+    // React is requested from the host module table at factory time.
+    expect(text).toContain('"react"')
+  })
+
+  it('executes the built client bundle in a browser-like context and registers the factory', async () => {
+    const { build } = await import('esbuild')
+    const result = await build({
+      entryPoints: [join(process.cwd(), 'src/client/index.ts')],
+      bundle: true,
+      platform: 'browser',
+      format: 'iife',
+      target: 'es2022',
+      write: false,
+      logLevel: 'silent',
+    })
+    const text = result.outputFiles[0]?.text ?? ''
+    const loaded: unknown[] = []
+    const context = {
+      window: { __ModuleLoader__: { load: (registration: unknown) => loaded.push(registration) } },
+      globalThis: undefined as unknown,
+      console,
+      setTimeout,
+      clearTimeout,
+      URL,
+    }
+    context.globalThis = context
+    vm.runInNewContext(text, context)
+    expect(loaded).toHaveLength(1)
+    const registration = loaded[0] as Registration
+    expect(registration.id).toBe('@local/dsh-acp-bridge')
+    const module = registration.factory((id: string) => {
+      if (id === 'react') return fakeReact
+      throw new Error(id)
+    })
+    expect(module['name']).toBe('@local/dsh-acp-bridge')
+  })
+
+  it('does not ship a second copy of React in the client bundle', async () => {
+    const { build } = await import('esbuild')
+    const result = await build({
+      entryPoints: [join(process.cwd(), 'src/client/index.ts')],
+      bundle: true,
+      platform: 'browser',
+      format: 'iife',
+      target: 'es2022',
+      write: false,
+      logLevel: 'silent',
+    })
+    const text = result.outputFiles[0]?.text ?? ''
+    expect(text.length).toBeLessThan(200_000)
+    expect(text).not.toContain('ReactCurrentDispatcher')
+    expect(text).not.toContain('__SECRET_INTERNALS_DO_NOT_USE')
+  })
+})

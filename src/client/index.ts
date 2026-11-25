@@ -1,0 +1,247 @@
+/**
+ * Browser half of `@local/dsh-acp-bridge`.
+ *
+ * Loaded through the host module table as a lazy-CJS bundle: executing the
+ * script only calls `window.__ModuleLoader__.load({ id, factory })`; the factory
+ * receives the module-table `require` and returns this module's exports (a
+ * cordis client plugin: `{ name, inject, apply }`).
+ *
+ * React comes from the host baseline (`require('react')`) — this bundle never
+ * ships its own copy. The icon reads the `acp` session projection from the
+ * session list store and renders a 16px backend badge inside the standard
+ * sidebar row slots.
+ */
+import en from '../../locale/en.json'
+import zh from '../../locale/zh.json'
+import icons from './assets/provider-icons.json'
+import { createToolCard } from './tool-card'
+import { registerComposerControls } from './composer'
+import type { ComposerContext, NativeSlotEntry } from './composer'
+
+export const PLUGIN_ID = '@local/dsh-acp-bridge'
+export const LOCALE_NAMESPACE = 'acpBridge'
+export const TRAILING_SLOT = 'sidebar.session.row.trailing'
+export const HOVER_SLOT = 'sidebar.session.row.hover'
+
+const TOOL_VIEW_SLOT = 'tool.call.toolview'
+const ICON_THEME_STYLES = `
+  .acp-provider-icon { width: 16px; height: 16px; flex: none; display: inline-block; color: #536278; }
+  .acp-provider-icon > img { width: 100%; height: 100%; object-fit: contain; display: block; }
+  .acp-provider-icon > .acp-provider-icon-dark { display: none; }
+  body[data-ds-dark-theme] .acp-provider-icon { color: #a0aec4; }
+  body[data-ds-dark-theme] .acp-provider-icon > .acp-provider-icon-light { display: none; }
+  body[data-ds-dark-theme] .acp-provider-icon > .acp-provider-icon-dark { display: block; }
+`
+
+/** ACP backend identity read from `projectionValues.acp`. */
+export interface AcpProjectionValue {
+  backend?: string
+  label?: string
+  icon?: string
+}
+
+interface ReactLike {
+  createElement(type: unknown, props?: Record<string, unknown> | null, ...children: unknown[]): unknown
+  useSyncExternalStore<T>(subscribe: (notify: () => void) => () => void, getSnapshot: () => T): T
+}
+
+interface TranslateSeat {
+  (key: string, params?: Record<string, string | number>): string
+}
+
+export interface SlotProps extends Record<string, unknown> {
+  sessionId: string
+  useSessions?: <T>(selector: (state: SessionListStateLike) => T) => T
+  t?: TranslateSeat
+}
+
+interface SessionListStateLike {
+  byId?: Record<string, { projectionValues?: { acp?: AcpProjectionValue | null } }>
+}
+
+/** Minimal slots/locale faces used by a client plugin. */
+export interface ClientContextLike {
+  slots: {
+    inject(name: string, register: () => unknown): unknown
+    register(options: Record<string, unknown>, component: (props: SlotProps) => unknown): () => void
+    entries?(key: string): readonly NativeSlotEntry[]
+    subscribe?(key: string, notify: () => void): () => void
+  }
+  locale: {
+    register(namespace: string, dictionaries: Record<string, Record<string, string>>): () => void
+    bind?(namespace: string): TranslateSeat
+  }
+  effect?(body: () => () => void, label?: string): unknown
+  inject?(services: readonly string[], apply: (ctx: ClientContextLike & ComposerContext) => void): void
+}
+
+function pickStrings(source: Record<string, unknown>): Record<string, string> {
+  const output: Record<string, string> = {}
+  for (const [key, value] of Object.entries(source)) {
+    if (typeof value === 'string') output[key] = value
+  }
+  return output
+}
+
+/** Locale dictionaries embedded at build time from `locale/*.json`. */
+export const DICTIONARIES: Readonly<Record<string, Record<string, string>>> = Object.freeze({
+  en: pickStrings(en as Record<string, unknown>),
+  zh: pickStrings(zh as Record<string, unknown>),
+})
+
+function interpolate(template: string, params: Record<string, string | number> | undefined): string {
+  if (params === undefined) return template
+  return template.replace(/\{(\w+)\}/g, (_match, name: string) => String(params[name] ?? `{${name}}`))
+}
+
+/** Read the ACP identity for one row without binding the Session. */
+export function readAcpProjection(props: SlotProps): AcpProjectionValue | undefined {
+  const info = props.useSessions?.((state: SessionListStateLike) => state.byId?.[props.sessionId]?.projectionValues?.acp)
+  return info ?? undefined
+}
+
+/** Build the React components bound to the host React instance. */
+export function createComponents(React: ReactLike): {
+  AcpSessionIcon: (props: SlotProps) => unknown
+  AcpBackendHover: (props: SlotProps) => unknown
+} {
+  function renderBadge(info: AcpProjectionValue, title?: string): unknown {
+    const key = info.icon === 'agy' ? 'antigravity' : info.icon
+    const sources = key !== undefined && Object.hasOwn(icons, key) ? icons[key as keyof typeof icons] : undefined
+    const accessibility = title === undefined ? { 'aria-hidden': true } : { role: 'img', 'aria-label': title }
+    if (sources !== undefined) {
+      return React.createElement('span', {
+        className: 'acp-provider-icon',
+        ...accessibility,
+        'data-acp-backend': info.backend ?? 'generic',
+      },
+        React.createElement('img', { src: sources.light, alt: '', width: 16, height: 16, className: 'acp-provider-icon-light' }),
+        React.createElement('img', { src: sources.dark, alt: '', width: 16, height: 16, className: 'acp-provider-icon-dark' }),
+      )
+    }
+    return React.createElement(
+      'svg',
+      {
+        viewBox: '0 0 16 16',
+        width: 16,
+        height: 16,
+        className: 'acp-provider-icon',
+        focusable: 'false',
+        ...accessibility,
+        'data-acp-backend': info.backend ?? 'generic',
+      },
+      React.createElement('path', {
+        d: 'M6.2 4.1v2.7m3.6-2.7v2.7M5.2 6.8h5.6v1.4a2.8 2.8 0 0 1-5.6 0zm2.8 4.2v1.7',
+        fill: 'none',
+        stroke: 'currentColor',
+        strokeWidth: 1.5,
+        strokeLinecap: 'round',
+        strokeLinejoin: 'round',
+      }),
+    )
+  }
+
+  function AcpSessionIcon(props: SlotProps): unknown {
+    const info = readAcpProjection(props)
+    if (info === undefined) return null
+    const label = info.label ?? info.backend ?? 'ACP'
+    const template = DICTIONARIES['en']?.['acpIconTitle'] ?? 'ACP · {label}'
+    const title = typeof props.t === 'function' ? props.t('acpIconTitle', { label }) : interpolate(template, { label })
+    return renderBadge(info, title)
+  }
+
+  function AcpBackendHover(props: SlotProps): unknown {
+    const info = readAcpProjection(props)
+    if (info === undefined) return null
+    const label = info.label ?? info.backend ?? 'ACP'
+    const text = typeof props.t === 'function' ? props.t('acpHoverLabel', { label }) : label
+    return React.createElement(
+      'span',
+      {
+        style: { display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12, lineHeight: '16px', overflowWrap: 'anywhere' },
+      },
+      renderBadge(info),
+      text,
+    )
+  }
+
+  return { AcpSessionIcon, AcpBackendHover }
+}
+
+/** Register the locale dictionaries and both sidebar slots. */
+export function createApply(requireFn: (id: string) => unknown): (ctx: ClientContextLike) => void {
+  return function apply(ctx: ClientContextLike): void {
+    const React = requireFn('react') as ReactLike
+    const { AcpSessionIcon, AcpBackendHover } = createComponents(React)
+    const registerLocale = (): (() => void) => ctx.locale.register(LOCALE_NAMESPACE, DICTIONARIES)
+    if (typeof ctx.effect === 'function') ctx.effect(registerLocale, 'acp-bridge: locale')
+    else registerLocale()
+    if (typeof document !== 'undefined') {
+      const installStyles = (): (() => void) => {
+        const style = document.createElement('style')
+        style.textContent = ICON_THEME_STYLES
+        document.head.append(style)
+        return () => style.remove()
+      }
+      if (typeof ctx.effect === 'function') ctx.effect(installStyles, 'acp-bridge: icon themes')
+      else installStyles()
+    }
+
+    ctx.slots.inject(TRAILING_SLOT, () => ctx.slots.register({
+      name: TRAILING_SLOT,
+      id: 'acp-backend-icon',
+      order: 20,
+      locale: LOCALE_NAMESPACE,
+    }, AcpSessionIcon))
+
+    ctx.slots.inject(HOVER_SLOT, () => ctx.slots.register({
+      name: HOVER_SLOT,
+      id: 'acp-backend-hover',
+      order: 20,
+      locale: LOCALE_NAMESPACE,
+    }, AcpBackendHover))
+
+    ctx.slots.inject(TOOL_VIEW_SLOT, () => ctx.slots.register({
+      name: TOOL_VIEW_SLOT,
+      key: 'acp_tool',
+      locale: LOCALE_NAMESPACE,
+    }, createToolCard(React, ctx)))
+
+    ctx.inject?.(['sessions', 'conversation', 'remote', 'modelDirectories'], child => {
+      void registerComposerControls(child, React, LOCALE_NAMESPACE).catch(error => {
+        console.error('ACP: could not attach the native model and permission selectors', error)
+      })
+    })
+  }
+}
+
+/** Module exports returned to the Cordis client loader. */
+export interface ClientPluginModule extends Record<string, unknown> {
+  name: string
+  inject: readonly string[]
+  apply(ctx: ClientContextLike): void
+}
+
+/** Build the client plugin module for a given host `require`. */
+export function createClientModule(requireFn: (id: string) => unknown): ClientPluginModule {
+  return {
+    name: PLUGIN_ID,
+    inject: ['slots', 'locale'],
+    apply: createApply(requireFn),
+  }
+}
+
+interface ModuleLoaderLike {
+  load(registration: { id: string; factory: (requireFn: (id: string) => unknown) => Record<string, unknown> }): void
+}
+
+/** Submit this bundle's factory to the host module loader. */
+export function registerClientModule(loader: ModuleLoaderLike): void {
+  loader.load({
+    id: PLUGIN_ID,
+    factory: requireFn => createClientModule(requireFn),
+  })
+}
+
+const globalLoader = (globalThis as { window?: { __ModuleLoader__?: ModuleLoaderLike } }).window?.__ModuleLoader__
+if (globalLoader !== undefined) registerClientModule(globalLoader)

@@ -1,0 +1,23 @@
+{
+  "title": "ACP 桥接",
+  "description": "把外部 ACP agent CLI（Codex、Claude Code、Antigravity）作为普通 DSH 会话使用，并在侧边栏按后端显示图标。",
+  "meta": {
+    "detail": "docs/DETAIL.md"
+  },
+  "acpIconTitle": "ACP · {label}",
+  "acpHoverLabel": "后端 · {label}",
+  "acpUnavailable": "ACP 后端不可用",
+  "acpToolTitle": "ACP 操作",
+  "acpQuestionAnswered": "已回答",
+  "acpQuestionDeclined": "已拒答",
+  "acpQuestionClosed": "已关闭",
+  "acpQuestionPending": "等待回答",
+  "acpComposerLoadingPermissions": "正在加载权限模式…",
+  "acpComposerPermissionsUnavailable": "ACP 后端未提供权限模式",
+  "acpComposerPermissionsError": "无法加载 ACP 权限模式",
+  "acpComposerSettingsError": "无法加载 ACP 模型和权限模式",
+  "acpComposerAuthRequired": "请先登录 ACP 后端，然后重试",
+  "acpComposerBackendDefault": "后端默认",
+  "acpComposerPaused": "ACP 会话已暂停",
+  "acpComposerRetry": "重试"
+}

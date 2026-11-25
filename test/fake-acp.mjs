@@ -1,0 +1,710 @@
+#!/usr/bin/env node
+/**
+ * Zero-dependency fake ACP v1 agent used by the contract and integration tests.
+ *
+ * It speaks NDJSON JSON-RPC 2.0 on stdio and implements the T1–T16 scenario
+ * catalogue from `docs/acp-execution-plan.md` §10.2.
+ *
+ * Driving:
+ * - `FAKE_ACP_MODE=<scenario>` selects the scenario for every prompt when the
+ *   prompt text carries no `/scenario <name>` directive;
+ * - a prompt whose text starts with `/scenario <name>` runs that scenario for
+ *   this turn only, so one session can walk through several scenarios;
+ * - `FAKE_ACP_CAPS=<json>` merges into `agentCapabilities`;
+ * - `FAKE_ACP_STARTUP_DELAY_MS=<n>` delays the initialize response;
+ * - `FAKE_ACP_NOISE_LINES=<n>` prints non-JSON stdout noise before the handshake.
+ *
+ * Server-side observations are written to **stderr** as `FAKE_ACP:EVENT:<name>`
+ * lines, which clients surface through their redacted stderr tail (used by
+ * tests that need to prove, e.g., that a pending permission was answered
+ * `cancelled`).
+ */
+import readline from 'node:readline'
+import { unlinkSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+
+const MODE = process.env.FAKE_ACP_MODE ?? 'text-and-thought'
+const STARTUP_DELAY_MS = Number(process.env.FAKE_ACP_STARTUP_DELAY_MS ?? 0)
+const NOISE_LINES = Number(process.env.FAKE_ACP_NOISE_LINES ?? (MODE === 'startup-noise' ? 2 : MODE === 'startup-noise-excess' ? 6 : 0))
+const CAPS_RAW = process.env.FAKE_ACP_CAPS
+
+// Optional liveness markers: the integration runner cannot inspect the process
+// table from inside its sandbox, so this server proves its own life with a
+// heartbeat file (`FAKE_ACP_STATE_DIR/alive-<pid>.json`).
+const STATE_DIR = process.env.FAKE_ACP_STATE_DIR
+const aliveFile = STATE_DIR === undefined || STATE_DIR === ''
+  ? undefined
+  : join(STATE_DIR, `alive-${String(process.pid)}.json`)
+let heartbeatTimer
+
+function beat() {
+  if (aliveFile === undefined) return
+  try {
+    writeFileSync(aliveFile, `${JSON.stringify({ pid: process.pid, hb: Date.now() })}\n`)
+  } catch {
+    /* state dir disappeared */
+  }
+}
+
+function stopBeat() {
+  if (heartbeatTimer !== undefined) clearInterval(heartbeatTimer)
+  heartbeatTimer = undefined
+  if (aliveFile !== undefined) {
+    try {
+      unlinkSync(aliveFile)
+    } catch {
+      /* already gone */
+    }
+  }
+}
+
+const state = {
+  sessionId: null,
+  promptCount: 0,
+  cancelled: false,
+  activePrompt: null,
+  cancelResolvers: [],
+  permissionSeq: 0,
+  reverseSeq: 0,
+  model: 'small',
+  mode: 'ask',
+  effort: 'low',
+  exiting: false,
+}
+
+const pendingReverse = new Map()
+let nextRequestId = 1
+
+function emitLine(text) {
+  try {
+    process.stdout.write(text)
+  } catch {
+    /* client went away */
+  }
+}
+
+process.stdout.on('error', () => {})
+
+function send(message) {
+  emitLine(`${JSON.stringify(message)}\n`)
+}
+
+function marker(name) {
+  try {
+    process.stderr.write(`FAKE_ACP:EVENT:${name}\n`)
+  } catch {
+    /* client went away */
+  }
+}
+
+function respond(id, result) {
+  send({ jsonrpc: '2.0', id, result })
+}
+
+function respondError(id, code, message, data) {
+  send({ jsonrpc: '2.0', id, error: { code, message, ...(data === undefined ? {} : { data }) } })
+}
+
+function sendUpdate(update) {
+  send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: state.sessionId, update } })
+}
+
+function delay(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms))
+}
+
+function isCancelled() {
+  return state.cancelled
+}
+
+function waitCancelled() {
+  if (state.cancelled) return Promise.resolve()
+  return new Promise(resolve => state.cancelResolvers.push(resolve))
+}
+
+function requestPermission(options, toolCall) {
+  const id = `perm_${++state.permissionSeq}`
+  return new Promise((resolve, reject) => {
+    pendingReverse.set(id, {
+      // Scenarios consume the inner ACP outcome (`{ outcome, optionId? }`).
+      resolve: (result) => resolve(result?.outcome ?? result),
+      reject,
+      kind: 'permission',
+      options,
+    })
+    send({
+      jsonrpc: '2.0',
+      id,
+      method: 'session/request_permission',
+      params: { sessionId: state.sessionId, toolCall, options },
+    })
+  })
+}
+
+function requestReverse(method, params) {
+  const id = `rev_${++state.reverseSeq}`
+  return new Promise((resolve, reject) => {
+    pendingReverse.set(id, {
+      resolve: (value) => {
+        if (value !== null && typeof value === 'object' && '__error' in value) {
+          const error = new Error(value.__error?.message ?? 'reverse request failed')
+          error.code = value.__error?.code
+          reject(error)
+          return
+        }
+        resolve(value)
+      },
+      reject,
+      kind: 'reverse',
+    })
+    send({ jsonrpc: '2.0', id, method, params })
+  })
+}
+
+function text(content) {
+  sendUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: content } })
+}
+
+function thought(content) {
+  sendUpdate({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: content } })
+}
+
+function toolCall(id, title, extra = {}) {
+  sendUpdate({ sessionUpdate: 'tool_call', toolCallId: id, title, kind: 'execute', status: 'pending', ...extra })
+}
+
+function toolUpdate(id, status, extra = {}) {
+  sendUpdate({ sessionUpdate: 'tool_call_update', toolCallId: id, status, ...extra })
+}
+
+function toolContentText(value) {
+  return [{ type: 'content', content: { type: 'text', text: value } }]
+}
+
+function defaultCaps() {
+  return {
+    loadSession: true,
+    sessionCapabilities: { resume: {}, close: {}, list: {} },
+    promptCapabilities: { image: false, audio: false, embeddedContext: false },
+  }
+}
+
+function mergeCaps(base) {
+  if (CAPS_RAW === undefined || CAPS_RAW === '') return base
+  try {
+    return { ...base, ...JSON.parse(CAPS_RAW) }
+  } catch {
+    return base
+  }
+}
+
+const effortOptions = {
+  small: [{ value: 'low', name: 'Low' }, { value: 'high', name: 'High' }],
+  large: [{ value: 'medium', name: 'Medium' }, { value: 'xhigh', name: 'Extra high' }],
+}
+
+function configOptions() {
+  return [
+    { id: 'model', name: 'Model', category: 'model', type: 'select', currentValue: state.model,
+      options: [{ value: 'small', name: 'Small' }, { value: 'large', name: 'Large' }] },
+    { id: 'mode', name: 'Permission mode', category: 'mode', type: 'select', currentValue: state.mode,
+      options: [{ value: 'ask', name: 'Ask' }, { value: 'review', name: 'Review only' }] },
+    { id: 'reasoning_effort', name: 'Reasoning effort', category: 'thought_level', type: 'select',
+      currentValue: state.effort, options: effortOptions[state.model] },
+  ]
+}
+
+function scenarioName(textValue) {
+  const match = /^\/scenario\s+([a-z0-9-]+)/i.exec(textValue ?? '')
+  return match ? match[1] : MODE
+}
+
+const scenarios = {
+  async 'reasoning-context'(h) {
+    const size = state.model === 'small' ? 100_000 : 200_000
+    sendUpdate({ sessionUpdate: 'usage_update', used: size / 4, size })
+    h.text(`model=${state.model} effort=${state.effort}`)
+    await h.delay(1500)
+    sendUpdate({ sessionUpdate: 'usage_update', used: size / 2, size })
+    h.finish('end_turn', { inputTokens: 12, outputTokens: 34, totalTokens: 46 })
+  },
+  async 'attachments'(h) {
+    const summary = h.prompt.map(block => block.type + (block.type === 'resource' ? `=${block.resource.text}` : ''))
+    h.text(summary.join(','))
+    h.finish('end_turn')
+  },
+  async 'interrupt-wait'(h) {
+    h.text('waiting for interrupt')
+    await h.waitCancelled()
+    h.finish('cancelled')
+  },
+  async 'slow-progress'(h) {
+    for (let index = 0; index < 9; index += 1) {
+      h.text(`progress-${index} `)
+      await h.delay(60)
+    }
+    h.finish('end_turn')
+  },
+  async 'question'(h) {
+    const answer = await requestReverse('elicitation/create', {
+      sessionId: state.sessionId, mode: 'form', message: 'Which approach should I use?',
+      requestedSchema: {
+        type: 'object', required: ['approach'],
+        properties: {
+          approach: { type: 'string', title: 'Approach', oneOf: [
+            { const: 'review', title: 'review', description: 'Review the changes' },
+            { const: 'edit', title: 'edit', description: 'Edit the files' },
+            { const: 'None of the above', title: 'None of the above', description: 'Provide a different answer in the note field.' },
+          ] },
+          approach_note: { type: 'string', title: 'Additional answer or note', _meta: { codex: { questionId: 'approach', role: 'user_note' } } },
+        },
+      },
+    })
+    h.text(`answer=${answer.action}:${answer.content?.approach ?? ''}`)
+    h.finish(isCancelled() ? 'cancelled' : 'end_turn')
+  },
+  async 'withdrawn-question'(h) {
+    requestReverse('elicitation/create', {
+      sessionId: state.sessionId, mode: 'form', message: 'Question to withdraw',
+      requestedSchema: { type: 'object', properties: {} },
+    })
+    const requestId = `rev_${state.reverseSeq}`
+    await h.delay(25)
+    h.send({ jsonrpc: '2.0', method: '$/cancel_request', params: { requestId } })
+    await h.waitCancelled()
+    h.finish('cancelled')
+  },
+  async 'antigravity-question'(h) {
+    const choices = [{ const: '1', title: '(Recommended) A' }, { const: '2', title: 'B' }]
+    const answer = await requestReverse('elicitation/create', {
+      sessionId: state.sessionId, mode: 'form', message: 'The agent has 2 questions.',
+      requestedSchema: {
+        type: 'object', properties: {
+          q1: { type: 'string', title: 'Pick one', oneOf: choices },
+          q1_other: { type: 'string', title: 'Other', description: 'Optional free-form answer to: Pick one' },
+          q2: { type: 'array', title: 'Pick several', items: { anyOf: choices } },
+          q2_other: { type: 'string', title: 'Other', description: 'Optional free-form answer to: Pick several' },
+        },
+      },
+    })
+    const content = answer.content ?? {}
+    h.text(answer.action === 'accept' && !Object.hasOwn(content, 'q1') && content.q1_other === 'Custom choice'
+      && Array.isArray(content.q2) && content.q2.join(',') === '1,2' && content.q2_other === 'Additional detail'
+      ? 'Antigravity answers received' : 'Unexpected Antigravity answer')
+    h.finish('end_turn')
+  },
+  async 'late-title'(h) {
+    h.toolUpdate('late_title', 'pending')
+    h.toolUpdate('late_title', 'in_progress', { title: 'Check project settings', rawInput: { name: 'workspace' } })
+    h.toolUpdate('late_title', 'completed', { content: toolContentText('Settings checked') })
+    h.finish('end_turn')
+  },
+  async 'text-and-thought'(h) {
+    h.thought('I should think about this.')
+    h.thought(' A little more thought.')
+    h.text('Hello')
+    h.text(' from')
+    h.text(' fake ACP.')
+    h.finish('end_turn', { inputTokens: 12, outputTokens: 34, totalTokens: 46 })
+  },
+
+  async 'tool-single'(h) {
+    h.toolCall('call_1', 'Read file')
+    h.toolUpdate('call_1', 'in_progress')
+    h.toolUpdate('call_1', 'completed', { content: toolContentText('file content') })
+    h.text('done reading')
+    h.finish('end_turn')
+  },
+
+  async 'tool-repeat-boundary'(h) {
+    const exactInput = h.prompt.length === 1 && h.prompt[0].text === '/scenario tool-repeat-boundary'
+    for (let i = 0; i < 3; i += 1) {
+      const id = `repeated_${i}`
+      h.toolCall(id, 'Read same input', { rawInput: { file: 'example.txt' } })
+      h.toolUpdate(id, 'completed', { content: toolContentText('same result') })
+      await h.delay(30)
+    }
+    h.text(exactInput ? 'completed on original input' : 'unexpected host context')
+    h.finish('end_turn')
+  },
+
+  async 'tool-immediate-done'(h) {
+    h.toolCall('call_instant', 'Instant tool', {
+      status: 'completed',
+      content: toolContentText('immediate result'),
+    })
+    h.text('instant done')
+    h.finish('end_turn')
+  },
+
+  async 'tool-upsert-only'(h) {
+    h.toolUpdate('call_up', 'in_progress', { title: 'Upsert tool' })
+    h.toolUpdate('call_up', 'completed', { content: toolContentText('upsert result') })
+    h.text('upsert done')
+    h.finish('end_turn')
+  },
+
+  async 'tool-multi-serial'(h) {
+    h.toolCall('call_a', 'First tool')
+    h.toolUpdate('call_a', 'completed', { content: toolContentText('first result') })
+    h.toolCall('call_b', 'Second tool')
+    h.toolUpdate('call_b', 'completed', { content: toolContentText('second result') })
+    h.text('both tools done')
+    h.finish('end_turn')
+  },
+
+  async 'tool-diff-and-large'(h) {
+    h.toolCall('call_big', 'Large tool', { rawInput: { blob: 'x'.repeat(32 * 1024) } })
+    h.toolUpdate('call_big', 'completed', {
+      content: [
+        { type: 'diff', path: 'src/example.ts', oldText: 'const a = 1\n', newText: 'const a = 2\n' },
+        { type: 'content', content: { type: 'text', text: 'y'.repeat(128 * 1024) } },
+      ],
+    })
+    h.finish('end_turn')
+  },
+
+  async 'tool-failed-and-unclosed'(h) {
+    h.toolCall('call_fail', 'Failing tool')
+    h.toolUpdate('call_fail', 'failed', { content: toolContentText('boom') })
+    h.toolCall('call_open', 'Unclosed tool')
+    h.toolUpdate('call_open', 'in_progress', { content: toolContentText('still going') })
+    h.text('final text')
+    h.finish('end_turn')
+  },
+
+  async 'perm-allow-reject'(h) {
+    h.toolCall('call_perm', 'Needs permission')
+    const outcome = await h.permission(
+      [
+        { optionId: 'allow_1', name: 'Allow once', kind: 'allow_once' },
+        { optionId: 'allow_always_1', name: 'Always allow', kind: 'allow_always' },
+        { optionId: 'reject_1', name: 'Reject', kind: 'reject_once' },
+      ],
+      { toolCallId: 'call_perm', title: 'Needs permission' },
+    )
+    const chosen = outcome?.outcome === 'selected' ? outcome.optionId : 'cancelled'
+    h.marker(`perm-option:${chosen}`)
+    h.toolUpdate('call_perm', 'completed', { content: toolContentText(`permission:${chosen}`) })
+    h.text(`permission:${chosen}`)
+    h.finish('end_turn')
+  },
+
+  async 'perm-only-allow-always'(h) {
+    h.toolCall('call_always', 'Only always')
+    const outcome = await h.permission(
+      [{ optionId: 'always_1', name: 'Always allow', kind: 'allow_always' }],
+      { toolCallId: 'call_always', title: 'Only always' },
+    )
+    const chosen = outcome?.outcome === 'selected' ? outcome.optionId : 'cancelled'
+    h.marker(`perm-option:${chosen}`)
+    h.text(`permission:${chosen}`)
+    h.finish('end_turn')
+  },
+
+  async 'perm-before-tool'(h) {
+    const outcome = await h.permission(
+      [
+        { optionId: 'allow_1', name: 'Allow once', kind: 'allow_once' },
+        { optionId: 'reject_1', name: 'Reject', kind: 'reject_once' },
+      ],
+      { toolCallId: 'early_call', title: 'Early permission' },
+    )
+    const chosen = outcome?.outcome === 'selected' ? outcome.optionId : 'cancelled'
+    h.marker(`perm-option:${chosen}`)
+    h.toolCall('early_call', 'Early permission')
+    h.toolUpdate('early_call', 'completed', { content: toolContentText('early result') })
+    h.text(`permission:${chosen}`)
+    h.finish('end_turn')
+  },
+
+  async 'cancel-with-pending-perm'(h) {
+    h.toolCall('call_cancel', 'Cancel me')
+    const permission = h.permission(
+      [
+        { optionId: 'allow_1', name: 'Allow once', kind: 'allow_once' },
+        { optionId: 'reject_1', name: 'Reject', kind: 'reject_once' },
+      ],
+      { toolCallId: 'call_cancel', title: 'Cancel me' },
+    )
+    let permOutcome
+    permission.then(value => { permOutcome = value }).catch(() => {})
+    for (let index = 0; index < 40; index += 1) {
+      if (isCancelled()) break
+      h.text(`tick${index} `)
+      await delay(50)
+    }
+    await Promise.race([permission, delay(1000)]).catch(() => {})
+    if (permOutcome !== undefined) h.marker(`perm-outcome:${permOutcome?.outcome === 'selected' ? permOutcome.optionId : 'cancelled'}`)
+    h.marker('cancelled')
+    h.finish('cancelled')
+  },
+
+  async 'cancel-hang-kill'(h) {
+    h.text('hanging forever ')
+    for (let index = 0; index < 600; index += 1) {
+      if (isCancelled()) {
+        h.marker('cancel-ignored')
+        // Deliberately never settle the prompt.
+        await delay(60_000)
+        return
+      }
+      await delay(50)
+    }
+    h.finish('end_turn')
+  },
+
+  async 'resume-and-load'(h) {
+    h.text('resumed context')
+    h.finish('end_turn')
+  },
+
+  async 'bad-json'(h) {
+    h.text('before bad json')
+    await delay(10)
+    emitLine('this line is not JSON at all\n')
+    await delay(200)
+    h.finish('end_turn')
+  },
+
+  async 'line-too-large'(h) {
+    h.text('before huge line')
+    await delay(10)
+    emitLine(`${'z'.repeat(9 * 1024 * 1024)}\n`)
+    await delay(200)
+    h.finish('end_turn')
+  },
+
+  async 'crash-mid-prompt'(h) {
+    h.text('about to crash')
+    await delay(20)
+    process.stderr.write('fatal: invalid API key sk-abcdefghijklmnopqrstuvwxyz012345\n')
+    process.exit(137)
+  },
+
+  async 'unadvertised-rpc-and-flood'(h) {
+    h.toolCall('call_flood', 'Flood tool')
+    let fsCode = 'none'
+    try {
+      await requestReverse('fs/read_text_file', { sessionId: state.sessionId, path: '/etc/hosts', line: 1, limit: 1 })
+      fsCode = 'unexpected-success'
+    } catch (error) {
+      fsCode = String(error?.code ?? error)
+    }
+    h.marker(`fs-response:${fsCode}`)
+    for (let index = 0; index < 2000; index += 1) h.text('a')
+    h.toolUpdate('call_flood', 'completed', { content: toolContentText('flood result') })
+    h.text(' flood done')
+    h.finish('end_turn')
+  },
+}
+
+async function runPrompt(promptId, textValue, prompt) {
+  const name = scenarioName(textValue)
+  const scenario = scenarios[name]
+  state.cancelled = false
+  let finished = false
+  const finishResult = { stopReason: 'end_turn' }
+
+  const finish = (stopReason, usage) => {
+    if (finished) return
+    finished = true
+    respond(promptId, { stopReason, ...(usage === undefined ? {} : { usage }) })
+    state.activePrompt = null
+  }
+
+  const helper = {
+    prompt,
+    text,
+    thought,
+    toolCall,
+    toolUpdate,
+    marker,
+    finish,
+    isCancelled,
+    waitCancelled,
+    delay,
+    permission: requestPermission,
+    // Escape hatch for a scenario that wants to crash the whole process.
+    send,
+  }
+
+  helper.permission = (options, toolCallInfo) => {
+    const promise = requestPermission(options, toolCallInfo)
+    promise.catch(() => {})
+    return promise
+  }
+
+  if (scenario === undefined) {
+    text(`unknown scenario ${name}`)
+    finish('end_turn')
+    return
+  }
+  try {
+    await scenario(helper)
+  } catch (error) {
+    marker(`scenario-error:${String(error?.message ?? error)}`)
+  }
+  // Scenarios that only recorded a finish still need their PromptResponse.
+  if (!finished) finish(finishResult.stopReason)
+}
+
+function handleNotification(method, params) {
+  if (method === 'session/cancel') {
+    state.cancelled = true
+    marker('cancel-notification')
+    const resolvers = state.cancelResolvers.splice(0)
+    for (const resolve of resolvers) resolve()
+    return
+  }
+}
+
+function handleReverseResponse(message) {
+  const entry = pendingReverse.get(message.id)
+  if (entry === undefined) return false
+  pendingReverse.delete(message.id)
+  if ('error' in message) entry.resolve({ __error: message.error })
+  else entry.resolve(message.result)
+  return true
+}
+
+async function handleRequest(id, method, params) {
+  switch (method) {
+    case 'initialize': {
+      if (MODE === 'startup-timeout') return
+      if (STARTUP_DELAY_MS > 0) await delay(STARTUP_DELAY_MS)
+      const caps = mergeCaps(defaultCaps())
+      if (MODE === 'load-only') {
+        delete caps.sessionCapabilities.resume
+        caps.loadSession = true
+      }
+      respond(id, {
+        protocolVersion: 1,
+        agentInfo: MODE.startsWith('catalog-')
+          ? { name: '@agentclientprotocol/codex-acp', title: 'Fake Codex ACP', version: '2.12.0' }
+          : { name: 'fake-acp', title: 'Fake ACP', version: '0.0.0' },
+        agentCapabilities: caps,
+        authMethods: MODE === 'auth-required' ? [{ id: 'oauth-personal', name: 'OAuth personal', description: 'Sign in' }] : [],
+      })
+      return
+    }
+    case 'session/options': {
+      if (MODE === 'catalog-unsupported') return respondError(id, -32601, 'Method not found')
+      if (MODE === 'catalog-new-error') return respondError(id, -32601, 'Method not found')
+      if (MODE === 'catalog-auth-error') return respondError(id, -32000, 'Authentication required')
+      if (MODE === 'catalog-success') return respond(id, { configOptions: configOptions() })
+      return respondError(id, -32601, 'Method not found')
+    }
+    case 'session/new': {
+      if (MODE === 'catalog-new-error') {
+        process.stderr.write('[UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental\n')
+        await delay(10)
+        return respondError(id, -32603, 'Internal error')
+      }
+      if (MODE === 'auth-required') {
+        respondError(id, -32000, 'Authentication required')
+        return
+      }
+      state.sessionId = `sess_fake_${++state.promptCount}`
+      respond(id, { sessionId: state.sessionId, configOptions: configOptions() })
+      return
+    }
+    case 'session/set_config_option':
+      if (params?.configId === 'model' && ['small', 'large'].includes(params.value)) {
+        state.model = params.value
+        if (!effortOptions[state.model].some(option => option.value === state.effort)) {
+          state.effort = effortOptions[state.model][0].value
+        }
+      }
+      else if (params?.configId === 'mode' && ['ask', 'review'].includes(params.value)) state.mode = params.value
+      else if (params?.configId === 'reasoning_effort' && effortOptions[state.model].some(option => option.value === params.value)) {
+        state.effort = params.value
+      }
+      else return respondError(id, -32602, 'Unknown option')
+      respond(id, { configOptions: configOptions() })
+      return
+    case 'session/resume': {
+      if (MODE === 'resume-404') {
+        respondError(id, -32002, 'Resource not found')
+        return
+      }
+      if (MODE === 'load-only') {
+        respondError(id, -32601, 'Method not found')
+        return
+      }
+      state.sessionId = params?.sessionId ?? state.sessionId
+      respond(id, { configOptions: configOptions() })
+      return
+    }
+    case 'session/load': {
+      state.sessionId = params?.sessionId ?? state.sessionId
+      for (let index = 0; index < 5; index += 1) {
+        sendUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `replayed-${index} ` } })
+      }
+      respond(id, {})
+      return
+    }
+    case 'session/close':
+      respond(id, {})
+      return
+    case 'session/prompt': {
+      state.promptCount += 1
+      state.activePrompt = { id }
+      state.sessionId = params?.sessionId ?? state.sessionId
+      const prompt = Array.isArray(params?.prompt) ? params.prompt : []
+      const textValue = prompt.filter(part => part?.type === 'text').map(part => part.text).join('')
+      void runPrompt(id, textValue, prompt)
+      return
+    }
+    default:
+      respondError(id, -32601, `Method not found: ${method}`)
+  }
+}
+
+function start() {
+  beat()
+  if (aliveFile !== undefined) heartbeatTimer = setInterval(beat, 100)
+  if (NOISE_LINES > 0) {
+    for (let index = 0; index < NOISE_LINES; index += 1) emitLine(`fake-acp startup noise ${index}\n`)
+  }
+  const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity })
+  rl.on('line', line => {
+    const trimmed = line.trim()
+    if (trimmed === '') return
+    let message
+    try {
+      message = JSON.parse(trimmed)
+    } catch {
+      marker('client-sent-bad-json')
+      return
+    }
+    if (typeof message?.method === 'string') {
+      if (message.id === undefined || message.id === null) {
+        handleNotification(message.method, message.params)
+        return
+      }
+      void handleRequest(message.id, message.method, message.params)
+      return
+    }
+    if (!handleReverseResponse(message)) marker('unknown-reply')
+  })
+  rl.on('close', () => {
+    if (!state.exiting) {
+      state.exiting = true
+      // Let a pending prompt cancellation settle before exiting when possible.
+      setTimeout(() => { stopBeat(); process.exit(0) }, 10).unref?.()
+    }
+  })
+}
+
+process.on('exit', () => { stopBeat() })
+process.on('SIGTERM', () => {
+  stopBeat()
+  process.exit(143)
+})
+process.on('SIGINT', () => {
+  stopBeat()
+  process.exit(130)
+})
+
+start()

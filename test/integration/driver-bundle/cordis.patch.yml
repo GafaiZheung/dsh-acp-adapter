@@ -1,0 +1,3 @@
+- insert:
+    - id: itest-acp-driver
+      name: '@local/dsh-test-acp-driver'

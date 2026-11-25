@@ -1,0 +1,93 @@
+{
+  "generatedAt": "2026-11-24T03:35:01.929Z",
+  "host": {
+    "node": "v22.23.1",
+    "platform": "darwin",
+    "arch": "arm64"
+  },
+  "results": [
+    {
+      "backend": "hermes",
+      "label": "Hermes ACP adapter",
+      "note": "Third-party real ACP v1 server installed on this machine.",
+      "startedAt": "2026-11-24T03:35:00.478Z",
+      "steps": [
+        {
+          "step": "S0 binary/version",
+          "status": "PASS",
+          "detail": "/Users/gafai/.local/bin/hermes-acp :: 0.19.0"
+        },
+        {
+          "step": "S1 initialize",
+          "status": "PASS",
+          "detail": {
+            "protocolVersion": "1",
+            "capabilities": {
+              "resume": true,
+              "permissions": true
+            },
+            "agentInfo": {
+              "name": "hermes-agent",
+              "version": "0.19.0"
+            },
+            "authMethods": [
+              "deepseek",
+              "hermes-setup"
+            ]
+          }
+        },
+        {
+          "step": "S2 session/new",
+          "status": "FAIL",
+          "detail": {
+            "error": "Hermes ACP adapter returned error (-32603): Internal error (stderr: 2026-11-24 11:35:01 [INFO] acp_adapter.entry: Loaded env from /Users/gafai/.hermes/.env\n2026-11-24 11:35:01 [INFO] acp_adapter.entry: Starting hermes-agent ACP adapter\n2026-11-24 11:35:01 [INFO] acp_adapter.server: ACP client connected\n2026-11-24 11:35:01 [INFO] acp_adapter.server: Initialize from dsh-acp-bridge (protocol v1)\n2026-11-24 11:35:01 [INFO] run_agent: Loaded environment variables from /Users/gafai/.hermes/.env)",
+            "code": "ACP_AGENT_ERROR",
+            "stderrTail": "2026-11-24 11:35:01 [INFO] acp_adapter.entry: Loaded env from /Users/gafai/.hermes/.env\n2026-11-24 11:35:01 [INFO] acp_adapter.entry: Starting hermes-agent ACP adapter\n2026-11-24 11:35:01 [INFO] acp_adapter.server: ACP client connected\n2026-11-24 11:35:01 [INFO] acp_adapter.server: Initialize from dsh-acp-bridge (protocol v1)\n2026-11-24 11:35:01 [INFO] run_agent: Loaded environment variables from /Users/gafai/.hermes/.env"
+          }
+        },
+        {
+          "step": "S6 resume",
+          "status": "SKIP",
+          "detail": "no ACP session was created"
+        },
+        {
+          "step": "S7 close",
+          "status": "PASS",
+          "detail": {
+            "pid": 93271
+          }
+        }
+      ],
+      "version": {
+        "ok": true,
+        "executable": "/Users/gafai/.local/bin/hermes-acp",
+        "version": "0.19.0",
+        "elapsedMs": 545
+      },
+      "handshake": {
+        "protocolVersion": "1",
+        "capabilities": {
+          "resume": true,
+          "permissions": true
+        },
+        "authMethods": [
+          {
+            "id": "deepseek",
+            "name": "deepseek runtime credentials",
+            "description": "Authenticate Hermes using the currently configured deepseek runtime credentials."
+          },
+          {
+            "id": "hermes-setup",
+            "name": "Configure Hermes provider",
+            "description": "Open Hermes' interactive model/provider setup in a terminal. Use this when Hermes has not been configured on this machine yet."
+          }
+        ],
+        "agentInfo": {
+          "name": "hermes-agent",
+          "version": "0.19.0"
+        }
+      },
+      "status": "FAIL"
+    }
+  ]
+}

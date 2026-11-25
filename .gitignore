@@ -1,0 +1,6 @@
+node_modules/
+.pnpm-store/
+/index.js
+/client.js
+.DS_Store
+*.tsbuildinfo

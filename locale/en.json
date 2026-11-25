@@ -1,0 +1,23 @@
+{
+  "title": "ACP Bridge",
+  "description": "Use external ACP agent CLIs (Codex, Claude Code, Antigravity) as normal DSH sessions, with a per-backend sidebar icon.",
+  "meta": {
+    "detail": "docs/DETAIL.md"
+  },
+  "acpIconTitle": "ACP · {label}",
+  "acpHoverLabel": "Backend · {label}",
+  "acpUnavailable": "ACP backend unavailable",
+  "acpToolTitle": "ACP operation",
+  "acpQuestionAnswered": "Answered",
+  "acpQuestionDeclined": "Declined",
+  "acpQuestionClosed": "Closed",
+  "acpQuestionPending": "Waiting for an answer",
+  "acpComposerLoadingPermissions": "Loading permission modes…",
+  "acpComposerPermissionsUnavailable": "ACP permission modes unavailable",
+  "acpComposerPermissionsError": "Could not load ACP permission modes",
+  "acpComposerSettingsError": "Could not load ACP model and permission settings",
+  "acpComposerAuthRequired": "Sign in to the ACP backend, then retry",
+  "acpComposerBackendDefault": "Backend default",
+  "acpComposerPaused": "ACP session paused",
+  "acpComposerRetry": "Retry"
+}

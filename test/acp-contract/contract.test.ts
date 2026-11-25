@@ -1,0 +1,539 @@
+/**
+ * Layer 2 — process-level ACP contract tests.
+ *
+ * Each test drives the real `StdioAcpClient` against `test/fake-acp.mjs` over
+ * real pipes, covering the T1–T16 scenario catalogue from
+ * `docs/acp-execution-plan.md` §10.2. Two system-level assertions run across the
+ * suite:
+ *
+ * - **no orphan processes** — after `close()`, `kill(pid, 0)` reports `ESRCH`;
+ * - **wire conformance** — every outbound request/notification's `params` is
+ *   validated against `@agentclientprotocol/sdk`'s `schema.json` (the SDK is a
+ *   devDependency only; it never enters the plugin runtime).
+ */
+import { afterEach, describe, expect, it } from 'vitest'
+import { AcpError, type AcpEvent, type StdioAcpClient } from '../../src/acp/index'
+import {
+  autoRespond,
+  consumePrompt,
+  createTestClient,
+  sleep,
+  waitForProcessExit,
+  type RecordingSpawner,
+  type TestClientOptions,
+} from '../helpers'
+import { assertOutboundParamsValid } from './schema-validator'
+
+interface Fixture {
+  client: StdioAcpClient
+  spawner: RecordingSpawner
+}
+
+const live: Fixture[] = []
+
+afterEach(async () => {
+  for (const fixture of live.splice(0)) {
+    const pid = fixture.client.processId
+    await fixture.client.close().catch(() => {})
+    if (pid !== undefined) {
+      const gone = await waitForProcessExit(pid, 4_000)
+      expect(gone, `process ${String(pid)} must exit after close()`).toBe(true)
+    }
+  }
+})
+
+async function open(env?: Readonly<Record<string, string>>, options: TestClientOptions = {}): Promise<{
+  client: StdioAcpClient
+  spawner: RecordingSpawner
+  initialize: Awaited<ReturnType<StdioAcpClient['initialize']>>
+  acpSessionId: string
+}> {
+  const { client, spawner } = createTestClient({ ...options, env })
+  live.push({ client, spawner })
+  const signal = new AbortController().signal
+  const initialize = await client.initialize(signal)
+  const session = await client.newSession({ cwd: process.cwd(), signal })
+  return { client, spawner, initialize, acpSessionId: session.acpSessionId }
+}
+
+async function openUnstarted(env: Readonly<Record<string, string>>, startupTimeoutMs: number): Promise<Fixture & { startupTimeoutMs: number }> {
+  const { client, spawner } = createTestClient({ env, startupTimeoutMs })
+  live.push({ client, spawner })
+  return { client, spawner, startupTimeoutMs }
+}
+
+function promptText(events: AcpEvent[]): string {
+  return events.filter((event): event is Extract<AcpEvent, { type: 'text' }> => event.type === 'text')
+    .map(event => event.text)
+    .join('')
+}
+
+describe('ACP interactive sessions', () => {
+  it('advertises forms and mirrors a question even when the answer outlasts the timeout', async () => {
+    const fixture = createTestClient({
+      promptTimeoutMs: 250,
+      askQuestion: async (question) => {
+        expect(question.message).toBe('Which approach should I use?')
+        await sleep(400)
+        return { action: 'accept', content: { approach: 'review' } }
+      },
+    })
+    live.push(fixture)
+    const signal = new AbortController().signal
+    await fixture.client.initialize(signal)
+    const { acpSessionId } = await fixture.client.newSession({ cwd: process.cwd(), signal })
+    const events = await consumePrompt(fixture.client, acpSessionId, { text: '/scenario question' })
+    expect(promptText(events)).toContain('answer=accept:review')
+    expect(events).toContainEqual(expect.objectContaining({
+      type: 'tool-start', kind: 'question', title: 'Question from Fake ACP',
+      rawInput: expect.stringContaining('Which approach should I use?'),
+    }))
+    assertOutboundParamsValid(fixture.spawner.messages, ['initialize', 'session/new', 'session/prompt'])
+  })
+
+  it('applies confirmed settings, sends ordered image and resource blocks, and carries late tool titles', async () => {
+    const { client, spawner, acpSessionId, initialize } = await open({
+      FAKE_ACP_MODE: 'config', FAKE_ACP_CAPS: '{"promptCapabilities":{"image":true,"embeddedContext":true}}',
+    })
+    const signal = new AbortController().signal
+    expect(initialize.promptCapabilities).toEqual({ image: true, embeddedContext: true })
+    expect(client.options[0]?.currentValue).toBe('small')
+    await client.setOption('model', 'large', signal)
+    expect(client.options[0]?.currentValue).toBe('large')
+    const blocks = [
+      { type: 'text', text: '/scenario late-title' },
+      { type: 'image', mimeType: 'image/png', data: 'aW1hZ2U=' },
+      { type: 'resource', resource: { uri: 'attachment:///test', text: 'test' } },
+    ] as const
+    const events = []
+    for await (const event of client.prompt({ sessionId: acpSessionId, text: blocks, signal })) events.push(event)
+    expect(events).toContainEqual(expect.objectContaining({
+      type: 'tool-update', status: 'completed',
+      details: { title: 'Check project settings', rawInput: '{"name":"workspace"}' },
+    }))
+    expect(spawner.messages.map(message => message.raw)).toContainEqual(expect.objectContaining({
+      method: 'session/prompt', params: { sessionId: acpSessionId, prompt: blocks },
+    }))
+    assertOutboundParamsValid(spawner.messages, ['initialize', 'session/new', 'session/set_config_option', 'session/prompt'])
+  })
+})
+
+describe('ACP prompt inactivity', () => {
+  it('allows turns longer than the timeout while the backend sends updates', async () => {
+    const { client, acpSessionId } = await open(undefined, { promptTimeoutMs: 300 })
+    const events = await consumePrompt(client, acpSessionId, { text: '/scenario slow-progress' })
+    expect(promptText(events)).toContain('progress-8')
+    expect(events.at(-1)).toEqual({ type: 'done', stopReason: 'end_turn' })
+  })
+
+  it('excludes time waiting on permission', async () => {
+    const { client, acpSessionId } = await open(undefined, { promptTimeoutMs: 250 })
+    const events = await consumePrompt(client, acpSessionId, {
+      text: '/scenario perm-allow-reject',
+      onEvent: event => {
+        if (event.type === 'permission') {
+          void sleep(400).then(() => client.respondPermission(event.requestId, 'allow_1'))
+        }
+      },
+    })
+    expect(promptText(events)).toContain('permission:allow_1')
+    expect(events.at(-1)).toEqual({ type: 'done', stopReason: 'end_turn' })
+  })
+
+  it.each(['interrupt-wait', 'cancel-hang-kill'])('cancels and recycles %s after silence', async scenario => {
+    const { client, spawner, acpSessionId } = await open(undefined, { promptTimeoutMs: 200, cancelGraceMs: 150 })
+    const pid = client.processId!
+    const events = await consumePrompt(client, acpSessionId, { text: `/scenario ${scenario}` })
+    expect(events.at(-1)).toMatchObject({ type: 'error', code: 'ACP_TIMEOUT', message: expect.stringContaining('no updates for 200ms') })
+    expect(spawner.messages.filter(({ raw }) => raw.method === 'session/cancel')).toHaveLength(1)
+    expect(client.connected).toBe(false)
+    expect(await waitForProcessExit(pid)).toBe(true)
+  })
+
+  it('resumes the inactivity timer when the backend withdraws a question', async () => {
+    let closedQuestion = false
+    const { client, acpSessionId } = await open(undefined, {
+      promptTimeoutMs: 200,
+      askQuestion: (_, signal) => new Promise(resolve => {
+        signal.addEventListener('abort', () => {
+          closedQuestion = true
+          resolve({ action: 'cancel' })
+        }, { once: true })
+      }),
+    })
+    const events = await consumePrompt(client, acpSessionId, { text: '/scenario withdrawn-question' })
+    expect(closedQuestion).toBe(true)
+    expect(events.at(-1)).toMatchObject({ type: 'error', code: 'ACP_TIMEOUT' })
+  })
+})
+
+describe('T1 text-and-thought', () => {
+  it('streams thoughts, text, and PromptResponse usage', async () => {
+    const { client, spawner, acpSessionId } = await open({ FAKE_ACP_MODE: 'text-and-thought' })
+    const events = await consumePrompt(client, acpSessionId, { text: '/scenario text-and-thought' })
+    expect(events.some(event => event.type === 'thought')).toBe(true)
+    expect(promptText(events)).toContain('Hello from fake ACP.')
+    expect(events.find(event => event.type === 'usage')).toMatchObject({ type: 'usage', inputTokens: 12, outputTokens: 34 })
+    expect(events.at(-1)).toEqual({ type: 'done', stopReason: 'end_turn' })
+    assertOutboundParamsValid(spawner.messages, ['initialize', 'session/new', 'session/prompt'])
+  })
+
+  it('applies a model-specific reasoning effort and reads context usage separately', async () => {
+    const { client, spawner, acpSessionId } = await open({ FAKE_ACP_MODE: 'reasoning-context' })
+    const signal = new AbortController().signal
+    const effort = client.options.find(option => option.category === 'thought_level')!
+    await client.selectOption(effort, 'high', signal)
+    const events = await consumePrompt(client, acpSessionId, { text: '/scenario reasoning-context' })
+    expect(promptText(events)).toBe('model=small effort=high')
+    expect(client.contextUsage).toEqual({ used: 50_000, size: 100_000 })
+    expect(events.filter(event => event.type === 'usage')).toEqual([
+      { type: 'usage', inputTokens: 12, outputTokens: 34, totalTokens: 46 },
+    ])
+    await client.setOption('model', 'large', signal)
+    expect(client.contextUsage).toBeUndefined()
+    expect(client.options.find(option => option.category === 'thought_level')).toMatchObject({
+      currentValue: 'medium', options: [{ value: 'medium' }, { value: 'xhigh' }],
+    })
+    assertOutboundParamsValid(spawner.messages, ['initialize', 'session/new', 'session/set_config_option', 'session/prompt'])
+  })
+})
+
+describe('T2 tool-single', () => {
+  it('emits tool-start, completed update, then continuation text', async () => {
+    const { client, spawner, acpSessionId } = await open()
+    const events = await consumePrompt(client, acpSessionId, { text: '/scenario tool-single' })
+    expect(events[0]).toMatchObject({ type: 'tool-start', callId: 'call_1', title: 'Read file' })
+    expect(events[1]).toMatchObject({ type: 'tool-update', callId: 'call_1', status: 'completed', text: 'file content' })
+    expect(promptText(events)).toContain('done reading')
+    expect(events.at(-1)).toMatchObject({ type: 'done' })
+    assertOutboundParamsValid(spawner.messages, ['initialize', 'session/new', 'session/prompt'])
+  })
+})
+
+describe('T3 tool-immediate-done', () => {
+  it('emits tool-start and an early completed update from a single tool_call', async () => {
+    const { client, acpSessionId } = await open()
+    const events = await consumePrompt(client, acpSessionId, { text: '/scenario tool-immediate-done' })
+    expect(events[0]).toMatchObject({ type: 'tool-start', callId: 'call_instant' })
+    expect(events[1]).toMatchObject({ type: 'tool-update', callId: 'call_instant', status: 'completed', text: 'immediate result' })
+    expect(promptText(events)).toContain('instant done')
+  })
+})
+
+describe('T4 tool-upsert-only', () => {
+  it('synthesizes tool-start for an update-first call', async () => {
+    const { client, acpSessionId } = await open()
+    const events = await consumePrompt(client, acpSessionId, { text: '/scenario tool-upsert-only' })
+    expect(events[0]).toMatchObject({ type: 'tool-start', callId: 'call_up', title: 'Upsert tool' })
+    expect(events[1]).toMatchObject({ type: 'tool-update', callId: 'call_up', status: 'completed', text: 'upsert result' })
+  })
+})
+
+describe('T5 tool-multi-serial', () => {
+  it('reports both tool cards in order plus the summary text', async () => {
+    const { client, acpSessionId } = await open()
+    const events = await consumePrompt(client, acpSessionId, { text: '/scenario tool-multi-serial' })
+    const starts = events.filter(event => event.type === 'tool-start')
+    expect(starts.map(event => (event as { callId: string }).callId)).toEqual(['call_a', 'call_b'])
+    expect(promptText(events)).toContain('both tools done')
+    expect(events.at(-1)).toMatchObject({ type: 'done' })
+  })
+})
+
+describe('T6 tool-diff-and-large', () => {
+  it('bounds raw input to 16 KiB and output text to 64 KiB with a diff header', async () => {
+    const { client, acpSessionId } = await open()
+    const events = await consumePrompt(client, acpSessionId, { text: '/scenario tool-diff-and-large' })
+    const start = events.find(event => event.type === 'tool-start')
+    expect(start).toBeDefined()
+    const rawInput = (start as { rawInput?: unknown }).rawInput
+    expect(typeof rawInput).toBe('string')
+    expect(Buffer.byteLength(String(rawInput), 'utf8')).toBeLessThanOrEqual(16 * 1024 + 64)
+    expect(String(rawInput)).toContain('[truncated:')
+    const update = events.find(event => event.type === 'tool-update')
+    expect(update).toBeDefined()
+    const text = (update as { text?: string }).text ?? ''
+    expect(text).toContain('--- src/example.ts')
+    expect(Buffer.byteLength(text, 'utf8')).toBeLessThanOrEqual(64 * 1024 + 64)
+  })
+})
+
+describe('T7 tool-failed-and-unclosed', () => {
+  it('reports failure and settles an unclosed call before done', async () => {
+    const { client, acpSessionId } = await open()
+    const events = await consumePrompt(client, acpSessionId, { text: '/scenario tool-failed-and-unclosed' })
+    expect(events.find(event => event.type === 'tool-update' && event.callId === 'call_fail'))
+      .toMatchObject({ status: 'failed', text: 'boom' })
+    const unclosed = events.filter(event => event.type === 'tool-update' && event.callId === 'call_open').at(-1)
+    expect(unclosed).toBeDefined()
+    expect((unclosed as { status: string }).status).toBe('completed')
+    expect(events.at(-1)).toMatchObject({ type: 'done' })
+  })
+})
+
+describe('T8 perm-allow-reject', () => {
+  it('selects allow_once for an allow and reject_once for a reject', async () => {
+    const { client, spawner, acpSessionId } = await open()
+    const allowEvents = await consumePrompt(client, acpSessionId, {
+      text: '/scenario perm-allow-reject',
+      onEvent: event => {
+        if (event.type !== 'permission') return
+        const allowOnce = event.options.find(option => option.kind === 'allow_once')
+        expect(allowOnce).toBeDefined()
+        client.respondPermission(event.requestId, { kind: 'selected', optionId: allowOnce!.optionId })
+      },
+    })
+    expect(promptText(allowEvents)).toContain('permission:allow_1')
+
+    const rejectEvents = await consumePrompt(client, acpSessionId, {
+      text: '/scenario perm-allow-reject',
+      onEvent: event => {
+        if (event.type !== 'permission') return
+        const rejectOnce = event.options.find(option => option.kind === 'reject_once')
+        expect(rejectOnce).toBeDefined()
+        client.respondPermission(event.requestId, { kind: 'selected', optionId: rejectOnce!.optionId })
+      },
+    })
+    expect(promptText(rejectEvents)).toContain('permission:reject_1')
+    assertOutboundParamsValid(spawner.messages, ['initialize', 'session/new', 'session/prompt'])
+  })
+})
+
+describe('T9 perm-only-allow-always', () => {
+  it('fails closed even when DSH allows and only allow_always is offered', async () => {
+    const { client, spawner, acpSessionId } = await open()
+    const events = await consumePrompt(client, acpSessionId, {
+      text: '/scenario perm-only-allow-always',
+      onEvent: event => {
+        if (event.type !== 'permission') return
+        // A DSH allow must never be silently promoted to a permanent allow.
+        const allowAlways = event.options.find(option => option.kind === 'allow_always')
+        expect(allowAlways).toBeDefined()
+        client.respondPermission(event.requestId, { kind: 'cancelled' })
+      },
+    })
+    expect(promptText(events)).toContain('permission:cancelled')
+    expect(client.stderrTail()).toContain('perm-option:cancelled')
+    assertOutboundParamsValid(spawner.messages, ['initialize', 'session/new', 'session/prompt'])
+    const responses = spawner.messages.filter(message => message.raw['result'] !== undefined)
+    for (const response of responses) {
+      const result = response.raw['result'] as { outcome?: { outcome?: string } }
+      if (result.outcome === undefined) continue
+      expect(result.outcome.outcome).toBe('cancelled')
+    }
+  })
+})
+
+describe('T10 perm-before-tool', () => {
+  it('delivers a permission request before any tool_call and links the call id', async () => {
+    const { client, acpSessionId } = await open()
+    let permissionCallId: string | undefined
+    const events = await consumePrompt(client, acpSessionId, {
+      text: '/scenario perm-before-tool',
+      onEvent: (event) => {
+        if (event.type !== 'permission') return
+        permissionCallId = event.callId
+        const allowOnce = event.options.find(option => option.kind === 'allow_once')
+        client.respondPermission(event.requestId, { kind: 'selected', optionId: allowOnce!.optionId })
+      },
+    })
+    expect(permissionCallId).toBe('early_call')
+    const firstTool = events.find(event => event.type === 'tool-start')
+    expect(firstTool).toMatchObject({ callId: 'early_call' })
+    expect(promptText(events)).toContain('permission:allow_1')
+  })
+})
+
+describe('T11 cancel-with-pending-perm', () => {
+  it('flushes the pending permission as cancelled and keeps the process reusable', async () => {
+    const { client, acpSessionId } = await open()
+    const controller = new AbortController()
+    const iterate = async (): Promise<void> => {
+      for await (const event of client.prompt({
+        sessionId: acpSessionId,
+        text: '/scenario cancel-with-pending-perm',
+        signal: controller.signal,
+      })) {
+        if (event.type === 'permission') controller.abort()
+        if (event.type === 'done' || event.type === 'error') return
+      }
+    }
+    await expect(iterate()).rejects.toMatchObject({ name: 'AbortError' })
+    await sleep(150)
+    expect(client.stderrTail()).toMatch(/perm-outcome:cancelled|cancel-notification/)
+    // The prompt settled within the cancel grace, so the CLI process survives.
+    expect(client.connected).toBe(true)
+    const followUp = await consumePrompt(client, acpSessionId, { text: '/scenario text-and-thought' })
+    expect(promptText(followUp)).toContain('Hello from fake ACP.')
+  })
+})
+
+describe('T12 cancel-hang-kill', () => {
+  it('kills a CLI that ignores session/cancel and exits promptly without orphans', async () => {
+    const { client, acpSessionId } = await open()
+    const pid = client.processId
+    expect(pid).toBeDefined()
+    const controller = new AbortController()
+    const start = Date.now()
+    const iterate = async (): Promise<void> => {
+      for await (const event of client.prompt({
+        sessionId: acpSessionId,
+        text: '/scenario cancel-hang-kill',
+        signal: controller.signal,
+      })) {
+        if (event.type === 'text') controller.abort()
+        if (event.type === 'done' || event.type === 'error') return
+      }
+    }
+    await expect(iterate()).rejects.toMatchObject({ name: 'AbortError' })
+    const elapsed = Date.now() - start
+    expect(elapsed).toBeLessThan(6_000)
+    const gone = await waitForProcessExit(pid!, 4_000)
+    expect(gone).toBe(true)
+    expect(client.stderrTail()).toMatch(/cancel-notification/)
+  })
+})
+
+describe('T13 resume-and-load', () => {
+  it('resumes with session/resume when advertised', async () => {
+    const { client, spawner } = await open({ FAKE_ACP_MODE: 'resume-ok' })
+    const info = await client.resumeSession({ sessionId: 'sess_old', cwd: process.cwd(), signal: new AbortController().signal })
+    expect(info.acpSessionId).toBe('sess_old')
+    expect(client.sessionCapabilities.resume).toBe(true)
+    assertOutboundParamsValid(spawner.messages, ['initialize', 'session/new', 'session/resume'])
+  })
+
+  it('maps -32002 to recoverable ACP_RESUME_UNAVAILABLE', async () => {
+    const { client } = await open({ FAKE_ACP_MODE: 'resume-404' })
+    await expect(client.resumeSession({ sessionId: 'sess_old', cwd: process.cwd(), signal: new AbortController().signal }))
+      .rejects.toMatchObject({ code: 'ACP_RESUME_UNAVAILABLE', recoverable: true })
+  })
+
+  it('falls back to session/load and suppresses replayed updates', async () => {
+    const { client, spawner } = await open({ FAKE_ACP_MODE: 'load-only' })
+    const info = await client.resumeSession({ sessionId: 'sess_old', cwd: process.cwd(), signal: new AbortController().signal })
+    expect(info.acpSessionId).toBe('sess_old')
+    expect(client.sessionCapabilities.load).toBe(true)
+    expect(client.sessionCapabilities.resume).toBe(true)
+    assertOutboundParamsValid(spawner.messages, ['initialize', 'session/new', 'session/load'])
+    // Replayed updates must not leak into the next prompt's event stream.
+    const events = await consumePrompt(client, 'sess_old', { text: '/scenario resume-and-load' })
+    expect(promptText(events)).toBe('resumed context')
+  })
+})
+
+describe('T14 auth-required', () => {
+  it('maps -32000 on session/new to ACP_AUTH_REQUIRED with a login hint', async () => {
+    const { client } = await open({ FAKE_ACP_MODE: 'auth-required' }).catch(error => ({ error })) as { error?: unknown; client?: StdioAcpClient }
+    // open() rejects; build the client manually to inspect the error.
+    if (client !== undefined) await client.close()
+    const manual = createTestClient({ env: { FAKE_ACP_MODE: 'auth-required' } })
+    live.push({ client: manual.client, spawner: manual.spawner })
+    const signal = new AbortController().signal
+    await manual.client.initialize(signal)
+    let caught: unknown
+    try {
+      await manual.client.newSession({ cwd: process.cwd(), signal })
+    } catch (error) {
+      caught = error
+    }
+    expect(caught).toBeInstanceOf(AcpError)
+    expect(caught).toMatchObject({ code: 'ACP_AUTH_REQUIRED' })
+    expect((caught as AcpError).message).toMatch(/authentication|login/i)
+  })
+})
+
+describe('T15 crash-and-protocol-fault', () => {
+  it('startup-noise: tolerates two non-JSON lines before the handshake', async () => {
+    const fixture = await open({ FAKE_ACP_MODE: 'startup-noise', FAKE_ACP_NOISE_LINES: '2' })
+    expect(fixture.initialize.protocolVersion).toBe('1')
+  })
+
+  it('startup-noise-excess: rejects too much non-JSON startup output', async () => {
+    const { client } = await openUnstarted({ FAKE_ACP_MODE: 'startup-noise', FAKE_ACP_NOISE_LINES: '6' }, 5_000)
+    await expect(client.initialize(new AbortController().signal)).rejects.toMatchObject({ code: 'ACP_PROTOCOL_ERROR' })
+  })
+
+  it('startup-timeout: reports ACP_START_TIMEOUT and reaps the process', async () => {
+    const { client } = await openUnstarted({ FAKE_ACP_MODE: 'startup-timeout' }, 700)
+    await expect(client.initialize(new AbortController().signal)).rejects.toMatchObject({ code: 'ACP_START_TIMEOUT' })
+  })
+
+  it('bad-json: reports ACP_PROTOCOL_ERROR on non-JSON runtime output', async () => {
+    const { client, acpSessionId } = await open({ FAKE_ACP_MODE: 'bad-json' })
+    const events = await consumePrompt(client, acpSessionId, { text: '/scenario bad-json' })
+    const terminal = events.at(-1)
+    expect(terminal).toMatchObject({ type: 'error', code: 'ACP_PROTOCOL_ERROR' })
+  })
+
+  it('line-too-large: reports ACP_LINE_TOO_LARGE', async () => {
+    const { client, acpSessionId } = await open({ FAKE_ACP_MODE: 'line-too-large' })
+    const events = await consumePrompt(client, acpSessionId, { text: '/scenario line-too-large' })
+    expect(events.at(-1)).toMatchObject({ type: 'error', code: 'ACP_LINE_TOO_LARGE' })
+  })
+
+  it('crash-mid-prompt: reports ACP_PROCESS_EXITED with a redacted stderr tail', async () => {
+    const { client, acpSessionId } = await open({ FAKE_ACP_MODE: 'crash-mid-prompt' })
+    const events = await consumePrompt(client, acpSessionId, { text: '/scenario crash-mid-prompt' })
+    expect(events.at(-1)).toMatchObject({ type: 'error', code: 'ACP_PROCESS_EXITED' })
+    const stderr = client.stderrTail()
+    expect(stderr).toContain('[REDACTED]')
+    expect(stderr).not.toContain('sk-abcdefghijklmnopqrstuvwxyz012345')
+  })
+})
+
+describe('T16 unadvertised-rpc-and-flood', () => {
+  it('answers fs/* with -32601 and delivers the control-plane tool update under a text flood', async () => {
+    const { client, acpSessionId } = await open({ FAKE_ACP_MODE: 'unadvertised-rpc-and-flood' })
+    const start = Date.now()
+    const events = await consumePrompt(client, acpSessionId, { text: '/scenario unadvertised-rpc-and-flood' })
+    const elapsed = Date.now() - start
+    expect(elapsed).toBeLessThan(10_000)
+    expect(client.stderrTail()).toContain('fs-response:-32601')
+    const toolUpdate = events.find(event => event.type === 'tool-update')
+    expect(toolUpdate).toMatchObject({ callId: 'call_flood', status: 'completed' })
+    const textEvents = events.filter(event => event.type === 'text')
+    // Consecutive deltas coalesce while the reader catches up; 2000 chars must
+    // never produce 2000 events (exact counts depend on scheduling).
+    expect(textEvents.length).toBeLessThan(200)
+    expect(promptText(events)).toContain('flood done')
+    expect(events.at(-1)).toMatchObject({ type: 'done' })
+    expect(events.some(event => event.type === 'error')).toBe(false)
+  })
+})
+
+describe('lifecycle', () => {
+  it('close() is idempotent and leaves no orphan process', async () => {
+    const { client } = await open()
+    const pid = client.processId
+    expect(pid).toBeDefined()
+    await Promise.all([client.close(), client.close(), client.close()])
+    expect(await waitForProcessExit(pid!, 4_000)).toBe(true)
+    await expect(client.initialize(new AbortController().signal)).rejects.toMatchObject({ code: 'ACP_CLOSED' })
+  })
+
+  it('rejects concurrent prompts with ACP_PROMPT_BUSY', async () => {
+    const { client, acpSessionId } = await open({ FAKE_ACP_MODE: 'cancel-hang-kill' })
+    const controller = new AbortController()
+    const first = consumePrompt(client, acpSessionId, { text: '/scenario cancel-hang-kill', signal: controller.signal }).catch(() => [])
+    await sleep(100)
+    await expect(client.prompt({ sessionId: acpSessionId, text: 'second', signal: new AbortController().signal }).next())
+      .rejects.toMatchObject({ code: 'ACP_PROMPT_BUSY' })
+    controller.abort()
+    await first
+  })
+
+  it('fails unsupported reverse methods immediately (defense in depth)', async () => {
+    const { client, acpSessionId } = await open()
+    // The fake server's T16 scenario already proves the -32601 path end to end.
+    const events = await consumePrompt(client, acpSessionId, { text: '/scenario unadvertised-rpc-and-flood' })
+    expect(events.at(-1)).toMatchObject({ type: 'done' })
+    expect(client.stderrTail()).toContain('fs-response:-32601')
+  })
+
+  it('rejects spawn of a missing executable with ACP_BINARY_NOT_FOUND', async () => {
+    const { client } = createTestClient({ command: '/nonexistent/dsh-acp-binary', args: [] })
+    live.push({ client, spawner: createTestClient().spawner })
+    await expect(client.initialize(new AbortController().signal)).rejects.toMatchObject({ code: 'ACP_BINARY_NOT_FOUND' })
+  })
+})

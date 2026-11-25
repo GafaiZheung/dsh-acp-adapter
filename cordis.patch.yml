@@ -1,0 +1,62 @@
+# Install this bridge as one bundle layer. Every backend is optional: a backend
+# whose CLI cannot be resolved still gets a preset (marked as unresolved) so it
+# is visible in the New Session picker; the first prompt then reports exactly
+# which command to install. Prefer absolute paths (`which codex-acp`) in Desktop
+# profiles, where the GUI process often inherits a narrower PATH than a shell.
+- insert:
+    - id: acp-bridge
+      name: '@local/dsh-acp-bridge'
+      config:
+        registerPresets: true
+        maxConcurrentSessions: 4
+        backends:
+          codex:
+            enabled: true
+            label: Codex CLI
+            # https://www.npmjs.com/package/@agentclientprotocol/codex-acp
+            command: codex-acp
+            args: []
+            env:
+              # Never try to open a browser from a background agent process.
+              NO_BROWSER: '1'
+              # Optional: reuse a specific local `codex` binary.
+              # CODEX_PATH: /Users/you/.local/bin/codex
+            icon: codex
+            startupTimeoutMs: 20000
+            promptTimeoutMs: 600000
+            idleTimeoutMs: 600000
+            resume: auto
+            resumeStrategy: resume-or-load-drop-replay
+            authHint: 'Run `codex login` in a terminal, or set CODEX_API_KEY / OPENAI_API_KEY in this backend env.'
+
+          claude-code:
+            enabled: true
+            label: Claude Code
+            # https://www.npmjs.com/package/@agentclientprotocol/claude-agent-acp
+            command: claude-agent-acp
+            args: []
+            env:
+              # Double-lock ACP v1 even if the adapter would negotiate v2.
+              CLAUDE_AGENT_ACP_PROTOCOL: 'v1'
+            icon: claude
+            startupTimeoutMs: 20000
+            promptTimeoutMs: 600000
+            idleTimeoutMs: 600000
+            resume: auto
+            resumeStrategy: resume-or-load-drop-replay
+            authHint: 'Run `claude login` in a terminal, or set ANTHROPIC_API_KEY in this backend env.'
+
+          antigravity:
+            enabled: true
+            label: Antigravity
+            # Antigravity CLI (`agy`). The npm packages do not provide it;
+            # install it from the official Antigravity distribution.
+            command: agy
+            args: ['acp']
+            icon: antigravity
+            startupTimeoutMs: 20000
+            promptTimeoutMs: 600000
+            idleTimeoutMs: 600000
+            resume: auto
+            resumeStrategy: resume-or-load-drop-replay
+            authHint: 'Run `agy` (or `agy acp --login`) once in a terminal, or set GEMINI_API_KEY in this backend env.'

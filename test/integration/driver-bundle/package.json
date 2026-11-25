@@ -1,0 +1,18 @@
+{
+  "name": "@local/dsh-test-acp-driver",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Test-only integration driver: creates a preset session, prompts the ACP bridge, and asserts DSH-side facts.",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "files": ["index.js", "cordis.patch.yml", "icon.svg"],
+  "dsh": {
+    "manifestVersion": 1,
+    "bundle": { "patch": "./cordis.patch.yml" }
+  }
+}

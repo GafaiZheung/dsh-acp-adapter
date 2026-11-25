@@ -1,0 +1,109 @@
+import { describe, expect, it } from 'vitest'
+import { resolveConfig } from '../../src/config'
+import { BridgeError } from '../../src/errors'
+
+describe('resolveConfig', () => {
+  it('materializes defaults and preset ids', () => {
+    const resolved = resolveConfig({ backends: { codex: { command: 'codex-acp' } } })
+    expect(resolved.registerPresets).toBe(true)
+    expect(resolved.maxConcurrentSessions).toBe(4)
+    expect(resolved.backends[0]).toMatchObject({
+      id: 'codex',
+      label: 'codex',
+      command: 'codex-acp',
+      args: [],
+      env: {},
+      icon: 'codex',
+      presetId: 'acp-codex',
+      idleTimeoutMs: 600_000,
+      resume: 'auto',
+      resumeStrategy: 'resume-or-load-drop-replay',
+    })
+  })
+
+  it('drops disabled backends and keeps explicit values', () => {
+    const resolved = resolveConfig({
+      backends: {
+        codex: { command: '/opt/codex-acp', enabled: false },
+        'claude-code': {
+          command: 'claude-agent-acp',
+          label: 'Claude Code',
+          args: ['--flag'],
+          env: { CLAUDE_AGENT_ACP_PROTOCOL: 'v1' },
+          icon: 'generic',
+          presetId: 'custom-claude',
+          startupTimeoutMs: 2_000,
+          promptTimeoutMs: 3_000,
+          resume: 'never',
+        },
+      },
+      registerPresets: false,
+      maxConcurrentSessions: 2,
+      debug: true,
+    })
+    expect(resolved.backends).toHaveLength(1)
+    expect(resolved.backends[0]).toMatchObject({
+      id: 'claude-code',
+      label: 'Claude Code',
+      args: ['--flag'],
+      icon: 'generic',
+      presetId: 'custom-claude',
+      resume: 'never',
+    })
+    expect(resolved.registerPresets).toBe(false)
+    expect(resolved.maxConcurrentSessions).toBe(2)
+    expect(resolved.debug).toBe(true)
+  })
+
+  it('uses the built-in Claude Code icon when none is configured', () => {
+    const resolved = resolveConfig({ backends: { 'claude-code': { command: 'claude-agent-acp' } } })
+    expect(resolved.backends[0]?.icon).toBe('claude')
+  })
+
+  it('accepts an explicit zero to disable the ACP prompt inactivity timeout', () => {
+    const config = { backends: { codex: { command: 'codex-acp', promptTimeoutMs: 0 } } }
+    expect(resolveConfig(config).backends[0]?.promptTimeoutMs).toBe(0)
+  })
+
+  it('rejects invalid backend ids', () => {
+    expect(() => resolveConfig({ backends: { 'Bad Id': { command: 'x' } } }))
+      .toThrowError(BridgeError)
+    try {
+      resolveConfig({ backends: { 'Bad Id': { command: 'x' } } })
+    } catch (error) {
+      expect(error).toMatchObject({ code: 'ACP_CONFIG_INVALID' })
+    }
+  })
+
+  it('rejects an empty command', () => {
+    expect(() => resolveConfig({ backends: { codex: { command: '  ' } } }))
+      .toThrowError(/non-empty command/)
+  })
+
+  it('rejects duplicate preset ids', () => {
+    expect(() => resolveConfig({
+      backends: {
+        codex: { command: 'codex-acp', presetId: 'dup' },
+        claude: { command: 'claude-agent-acp', presetId: 'dup' },
+      },
+    })).toThrowError(/duplicate preset id/)
+  })
+
+  it('rejects non-string args and env values', () => {
+    expect(() => resolveConfig({ backends: { codex: { command: 'x', args: [1 as never] } } }))
+      .toThrowError(/args must be strings/)
+    expect(() => resolveConfig({ backends: { codex: { command: 'x', env: { A: 1 as never } } } }))
+      .toThrowError(/env "A" must be a string/)
+  })
+
+  it('rejects non-positive timeouts and concurrency', () => {
+    expect(() => resolveConfig({ backends: { codex: { command: 'x', startupTimeoutMs: 0 } } }))
+      .toThrowError(/positive integer/)
+    expect(() => resolveConfig({ maxConcurrentSessions: 0 })).toThrowError(/maxConcurrentSessions/)
+  })
+
+  it('accepts an empty backend set (plugin still loads)', () => {
+    const resolved = resolveConfig({})
+    expect(resolved.backends).toEqual([])
+  })
+})

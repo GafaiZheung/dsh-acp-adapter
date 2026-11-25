@@ -1,0 +1,164 @@
+{
+  "generatedAt": "2026-11-24T03:35:00.138Z",
+  "host": {
+    "node": "v22.23.1",
+    "platform": "darwin",
+    "arch": "arm64"
+  },
+  "results": [
+    {
+      "backend": "dsh-acp",
+      "label": "DSH ACP server (loopback)",
+      "note": "Official @deepseek-ai/dsh-acp server; needs model credentials for prompts.",
+      "startedAt": "2026-11-24T03:34:58.908Z",
+      "steps": [
+        {
+          "step": "S0 binary/version",
+          "status": "PASS",
+          "detail": "/usr/local/bin/dsh :: 0.2.2-rc.5"
+        },
+        {
+          "step": "S1 initialize",
+          "status": "PASS",
+          "detail": {
+            "protocolVersion": "1",
+            "capabilities": {
+              "resume": true,
+              "permissions": true
+            },
+            "agentInfo": {
+              "name": "deepseek-harness-acp",
+              "version": "0.0.1"
+            },
+            "authMethods": []
+          }
+        },
+        {
+          "step": "S2 session/new",
+          "status": "PASS",
+          "detail": {
+            "acpSessionId": "21bd4c63-3ac2-410b-9fbe-7fc080564a1a"
+          }
+        },
+        {
+          "step": "S2 text prompt",
+          "status": "SKIP",
+          "detail": "loopback server needs model credentials for prompts; lifecycle covered instead"
+        },
+        {
+          "step": "S3 tool call",
+          "status": "SKIP",
+          "detail": "no prompt turn attempted"
+        },
+        {
+          "step": "S4 permission",
+          "status": "SKIP",
+          "detail": "no prompt turn attempted"
+        },
+        {
+          "step": "S5 cancel",
+          "status": "SKIP",
+          "detail": "no prompt turn attempted"
+        },
+        {
+          "step": "S6 resume",
+          "status": "PASS",
+          "detail": {
+            "acpSessionId": "21bd4c63-3ac2-410b-9fbe-7fc080564a1a",
+            "capabilities": {
+              "resume": true,
+              "close": true,
+              "load": false
+            }
+          }
+        },
+        {
+          "step": "S7 close",
+          "status": "PASS",
+          "detail": {
+            "pid": 93238,
+            "processGone": true
+          }
+        },
+        {
+          "step": "S8 two backends side by side",
+          "status": "SKIP",
+          "detail": "DSH-UI property verified by the Layer 3 composition (two backends → distinct acp projection icons); not duplicated per real CLI"
+        }
+      ],
+      "version": {
+        "ok": true,
+        "executable": "/usr/local/bin/dsh",
+        "version": "0.2.2-rc.5",
+        "elapsedMs": 158
+      },
+      "handshake": {
+        "protocolVersion": "1",
+        "capabilities": {
+          "resume": true,
+          "permissions": true
+        },
+        "authMethods": [],
+        "agentInfo": {
+          "name": "deepseek-harness-acp",
+          "version": "0.0.1"
+        }
+      },
+      "session": {
+        "acpSessionId": "21bd4c63-3ac2-410b-9fbe-7fc080564a1a",
+        "configOptions": [
+          {
+            "id": "model",
+            "name": "Model",
+            "category": "model",
+            "type": "select",
+            "currentValue": "[\"deepseek-official\",\"deepseek-v4-flash\"]",
+            "options": [
+              {
+                "group": "deepseek-official",
+                "name": "DeepSeek",
+                "options": [
+                  {
+                    "value": "[\"deepseek-official\",\"deepseek-v4-flash\"]",
+                    "name": "deepseek-v4-flash"
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "id": "reasoning_effort",
+            "name": "Reasoning effort",
+            "category": "thought_level",
+            "type": "select",
+            "currentValue": "high",
+            "options": [
+              {
+                "value": "off",
+                "name": "Off",
+                "description": "Use for simple tasks that do not need reasoning."
+              },
+              {
+                "value": "low",
+                "name": "Low",
+                "description": "Prefer for routine or latency-sensitive tasks."
+              },
+              {
+                "value": "high",
+                "name": "High",
+                "description": "The default balance for most tasks."
+              },
+              {
+                "value": "max",
+                "name": "Max",
+                "description": "Reserve for the hardest quality-first tasks."
+              }
+            ]
+          }
+        ]
+      },
+      "status": "PASS",
+      "elapsedMs": 1230
+    }
+  ]
+}

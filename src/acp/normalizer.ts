@@ -1,0 +1,184 @@
+/**
+ * ACP `session/update` → normalized `AcpEvent` translation.
+ *
+ * Handles every ACP v1 `sessionUpdate` variant. The forward-compatibility rule is
+ * load-bearing: an unknown discriminator is logged and ignored, never raised as a
+ * protocol error, because backends keep adding non-breaking update kinds.
+ *
+ * `session/load` replay suppression: while a load request is in flight the agent
+ * replays the whole conversation as ordinary `session/update` notifications. Those
+ * must not be ingested (the DSH session log already owns the transcript). Live
+ * context-occupancy metadata can still be retained during load.
+ *
+ * `usage_update` deliberately does NOT map to a DSH `usage` chunk: ACP's
+ * `{ used, size }` is context-window occupancy, not this call's token delta.
+ * Usage is emitted only from `PromptResponse.usage` (see client.ts).
+ */
+import type { AcpContextUsage, AcpEvent, AcpLogger } from './types'
+import { parseWith, sessionUpdateEnvelopeSchema } from './wire-schema'
+import type { SessionUpdate } from './wire-schema'
+import type { ToolCallTracker } from './tool-tracker'
+
+export interface NormalizerOptions {
+  readonly logger?: AcpLogger
+  readonly emit: (event: AcpEvent) => void
+  /** Tracker for the active prompt; replaced per prompt. */
+  tracker: ToolCallTracker
+  readonly label?: string
+  readonly onConfigOptions?: (options: readonly unknown[]) => void
+  readonly onMode?: (mode: string) => void
+  readonly onContextUsage?: (sessionId: string, usage: AcpContextUsage) => void
+}
+
+type UpdateRecord = SessionUpdate & Record<string, unknown>
+
+/** Translates one ACP session's updates into normalized events. */
+export class AcpNormalizer {
+  private readonly logger: AcpLogger | undefined
+  private readonly emitEvent: (event: AcpEvent) => void
+  private readonly label: string
+  private tracker: ToolCallTracker
+  private suppressing = false
+  private lastPlan: readonly unknown[] | undefined
+  private configOptions: unknown
+  private currentMode: string | undefined
+
+  constructor(private readonly options: NormalizerOptions) {
+    this.logger = options.logger
+    this.emitEvent = options.emit
+    this.tracker = options.tracker
+    this.label = options.label ?? 'ACP'
+  }
+
+  /** Swap the tracker when a new prompt starts. */
+  setTracker(tracker: ToolCallTracker): void {
+    this.tracker = tracker
+  }
+
+  /** Drop (`true`) or resume (`false`) updates while `session/load` replays history. */
+  setReplaySuppression(suppressing: boolean): void {
+    this.suppressing = suppressing
+  }
+
+  get isSuppressing(): boolean {
+    return this.suppressing
+  }
+
+  /** Most recent ACP plan (v1 records it for diagnostics; no session event is faked). */
+  get lastPlanEntries(): readonly unknown[] | undefined {
+    return this.lastPlan
+  }
+
+  /** Most recent ACP config options (v2 composer integration). */
+  get lastConfigOptions(): unknown {
+    return this.configOptions
+  }
+
+  /** Current ACP mode id, when the backend reports one. */
+  get currentModeId(): string | undefined {
+    return this.currentMode
+  }
+
+  /** Handle an update and return its validated session ID. */
+  handleUpdate(params: unknown): string {
+    const envelope = parseWith(sessionUpdateEnvelopeSchema, params, this.label)
+    if (envelope.update.sessionUpdate === 'usage_update') {
+      const { used, size } = envelope.update
+      if (typeof used === 'number' && Number.isSafeInteger(used) && used >= 0
+        && typeof size === 'number' && Number.isSafeInteger(size) && size > 0) {
+        this.options.onContextUsage?.(envelope.sessionId, { used, size })
+      }
+    } else if (this.suppressing) {
+      this.logger?.debug(`${this.label}: suppressed replayed update ${envelope.update.sessionUpdate}`)
+    } else {
+      this.dispatch(envelope.update as UpdateRecord)
+    }
+    return envelope.sessionId
+  }
+
+  private dispatch(update: UpdateRecord): void {
+    switch (update.sessionUpdate) {
+      case 'agent_message_chunk': {
+        const text = extractContentText(update['content'])
+        if (text !== '') this.emitEvent({ type: 'text', text })
+        return
+      }
+      case 'agent_thought_chunk': {
+        const text = extractContentText(update['content'])
+        if (text !== '') this.emitEvent({ type: 'thought', text })
+        return
+      }
+      case 'tool_call':
+        this.tracker.handleToolCall(update)
+        return
+      case 'tool_call_update':
+        this.tracker.handleToolCallUpdate(update)
+        return
+      case 'plan': {
+        const entries = Array.isArray(update['entries']) ? update['entries'] as readonly unknown[] : []
+        this.lastPlan = entries
+        this.emitEvent({ type: 'plan', entries })
+        return
+      }
+      case 'config_option_update':
+        this.configOptions = update['configOptions'] ?? update['configOption'] ?? update
+        if (Array.isArray(this.configOptions)) this.options.onConfigOptions?.(this.configOptions)
+        this.logger?.debug(`${this.label}: recorded config option update`)
+        return
+      case 'current_mode_update': {
+        const mode = typeof update['currentModeId'] === 'string' ? update['currentModeId'] : undefined
+        this.currentMode = mode
+        if (mode !== undefined) this.options.onMode?.(mode)
+        this.logger?.debug(`${this.label}: current mode is now ${mode ?? 'unknown'}`)
+        return
+      }
+      case 'user_message_chunk':
+      case 'available_commands_update':
+      case 'session_info_update':
+      case 'plan_update':
+      case 'plan_removed':
+      case 'compaction_update':
+      case 'compaction_summary_chunk':
+        this.logger?.debug(`${this.label}: ignored update ${String(update.sessionUpdate)}`)
+        return
+      default:
+        this.logger?.debug(`${this.label}: unknown session update ${String(update.sessionUpdate)} ignored`)
+        return
+    }
+  }
+}
+
+/** Extract display text from one ACP `ContentBlock`. */
+export function extractContentText(content: unknown): string {
+  if (content === undefined || content === null) return ''
+  if (typeof content === 'string') return content
+  if (Array.isArray(content)) {
+    return content.map(extractContentText).filter(text => text !== '').join('')
+  }
+  if (typeof content !== 'object') return ''
+  const record = content as Record<string, unknown>
+  const type = typeof record['type'] === 'string' ? record['type'] : undefined
+  switch (type) {
+    case 'text':
+      return typeof record['text'] === 'string' ? record['text'] : ''
+    case 'resource_link': {
+      const name = typeof record['name'] === 'string' ? record['name'] : typeof record['title'] === 'string' ? record['title'] : 'resource'
+      const uri = typeof record['uri'] === 'string' ? record['uri'] : ''
+      return `[resource: ${name} (${uri})]`
+    }
+    case 'resource': {
+      const resource = typeof record['resource'] === 'object' && record['resource'] !== null
+        ? record['resource'] as Record<string, unknown>
+        : {}
+      if (typeof resource['text'] === 'string') return resource['text']
+      const uri = typeof resource['uri'] === 'string' ? resource['uri'] : ''
+      return `[binary resource: ${uri}]`
+    }
+    case 'image':
+      return '[image content omitted in v1]'
+    case 'audio':
+      return '[audio content omitted in v1]'
+    default:
+      return ''
+  }
+}

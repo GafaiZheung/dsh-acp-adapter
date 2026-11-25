@@ -1,0 +1,1036 @@
+/**
+ * `StdioAcpClient` — the ACP v1 client that DSH consumes.
+ *
+ * One instance owns exactly one agent CLI process and one ACP session (v1
+ * "one DSH session = one CLI process"). It implements the `AcpClient` contract
+ * from `docs/dsh-acp-wiring.md` §3.3 plus the §3.1 revision: `respondPermission`
+ * accepts ACP v1's `{ outcome: 'cancelled' }`, and `cancel()`/`close()` flush
+ * every pending permission request as cancelled (ACP v1 MUST).
+ *
+ * Internals: transport (stdio + teardown ladder) → JSON-RPC peer → normalizer /
+ * tool tracker / permission gate → one bounded event queue per prompt. The
+ * permission and tool-update planes are pushed through the queue's control
+ * channel, so they are never stuck behind a text backlog.
+ */
+import { AcpEventQueue } from './event-queue'
+import { AcpError, createAbortError, isAbortError, isAcpError, mapJsonRpcError, measureSetup, redactSecrets } from './errors'
+import type { AcpSetupTrace, RpcErrorPhase } from './errors'
+import { InvalidParamsError, JsonRpcPeer, JsonRpcRemoteError, MethodNotSupportedError } from './jsonrpc'
+import { MAX_QUESTION_BYTES, questionSchema, sessionOptions, validateQuestionAnswer } from './interaction'
+import type { AcpQuestion, AcpQuestionDecision, AcpSessionOption } from './interaction'
+import { AcpNormalizer } from './normalizer'
+import { PermissionGate } from './permission-gate'
+import { boundedRawInput, ToolCallTracker, truncateUtf8 } from './tool-tracker'
+import { AcpTransport } from './transport'
+import type {
+  AcpClient,
+  AcpContextUsage,
+  AcpEvent,
+  AcpInitializeResult,
+  AcpLogger,
+  AcpPermissionDecision,
+  AcpPermissionOption,
+  AcpProcessSpawner,
+  AcpPromptBlock,
+  AcpSessionInfo,
+  BackendSpec,
+} from './types'
+import {
+  initializeResultSchema,
+  newSessionResultSchema,
+  parseWith,
+  promptResultSchema,
+  requestPermissionParamsSchema,
+  resumeSessionResultSchema,
+} from './wire-schema'
+import type { JsonRpcId, RequestPermissionParams } from './wire-schema'
+
+export interface AcpTimeoutBudget {
+  resolveTimeoutMs: number
+  startupTimeoutMs: number
+  sessionSetupTimeoutMs: number
+  promptTimeoutMs: number
+  cancelGraceMs: number
+  closeRpcGraceMs: number
+  eofExitGraceMs: number
+  terminateWaitMs: number
+}
+
+/** Default timing budget; every value is overridable per backend. */
+export const ACP_TIMEOUT_DEFAULTS: Readonly<AcpTimeoutBudget> = Object.freeze({
+  resolveTimeoutMs: 5_000,
+  startupTimeoutMs: 20_000,
+  sessionSetupTimeoutMs: 20_000,
+  promptTimeoutMs: 600_000,
+  cancelGraceMs: 3_000,
+  closeRpcGraceMs: 1_500,
+  eofExitGraceMs: 1_500,
+  terminateWaitMs: 6_500,
+})
+
+export const ACP_CLIENT_INFO = Object.freeze({
+  name: 'dsh-acp-bridge',
+  title: 'DeepSeek Harness ACP Bridge',
+  version: '0.1.0',
+})
+
+export interface CreateAcpClientOptions {
+  readonly backend: BackendSpec
+  /** Absolute working directory for the agent CLI (required for spawning). */
+  readonly cwd: string
+  readonly spawner: AcpProcessSpawner
+  readonly logger?: AcpLogger
+  readonly traceSetup?: AcpSetupTrace
+  /** Override the advertised client identity (diagnostics/tests). */
+  readonly clientInfo?: { readonly name: string; readonly title?: string; readonly version: string }
+  readonly askQuestion?: (question: AcpQuestion, signal: AbortSignal) => Promise<AcpQuestionDecision>
+}
+
+interface PromptContext {
+  readonly sessionId: string
+  readonly seq: number
+  readonly queue: AcpEventQueue
+  readonly tracker: ToolCallTracker
+  readonly interactions: AbortController
+  readonly waitingForInput: Map<JsonRpcId, AbortController>
+  settled: boolean
+  readonly settledPromise: Promise<void>
+  readonly markSettled: () => void
+  cancelling: boolean
+  cancelPromise: Promise<void> | undefined
+  abortListener: (() => void) | undefined
+  idleTimer: ReturnType<typeof setTimeout> | undefined
+  timeoutError: AcpError | undefined
+}
+
+interface Capabilities {
+  readonly resume: boolean
+  readonly close: boolean
+  readonly load: boolean
+}
+
+type ClientState = 'new' | 'starting' | 'ready' | 'closing' | 'closed'
+
+/** One ACP agent process and session. */
+export class StdioAcpClient implements AcpClient {
+  private readonly backend: BackendSpec
+  private readonly cwd: string
+  private readonly spawner: AcpProcessSpawner
+  private readonly logger: AcpLogger | undefined
+  private readonly traceSetup: AcpSetupTrace | undefined
+  private readonly label: string
+  private readonly clientInfo: { readonly name: string; readonly title?: string; readonly version: string }
+  private readonly timeouts: AcpTimeoutBudget
+  private readonly permissionGate: PermissionGate
+  private readonly normalizer: AcpNormalizer
+  private readonly askQuestion: CreateAcpClientOptions['askQuestion']
+  private sessionConfig: { options: readonly unknown[]; modes?: unknown; models?: unknown } = { options: [] }
+  private reportedContext?: { sessionId: string; usage: AcpContextUsage }
+  private state: ClientState = 'new'
+  private transport: AcpTransport | undefined
+  private peer: JsonRpcPeer | undefined
+  private initializeResult: AcpInitializeResult | undefined
+  private capabilities: Capabilities = { resume: false, close: false, load: false }
+  /** Whether the agent advertises `session/resume` directly (load is a separate fallback). */
+  private directResume = false
+  private sessionId: string | undefined
+  private activePrompt: PromptContext | undefined
+  private promptSeq = 0
+  private startPromise: Promise<void> | undefined
+  private closePromise: Promise<void> | undefined
+
+  constructor(options: CreateAcpClientOptions) {
+    this.backend = options.backend
+    this.cwd = options.cwd
+    this.spawner = options.spawner
+    this.logger = options.logger
+    this.traceSetup = options.traceSetup
+    this.label = options.backend.label
+    this.clientInfo = options.clientInfo ?? ACP_CLIENT_INFO
+    this.askQuestion = options.askQuestion
+    this.timeouts = {
+      resolveTimeoutMs: options.backend.resolveTimeoutMs ?? ACP_TIMEOUT_DEFAULTS.resolveTimeoutMs,
+      startupTimeoutMs: options.backend.startupTimeoutMs ?? ACP_TIMEOUT_DEFAULTS.startupTimeoutMs,
+      sessionSetupTimeoutMs: options.backend.sessionSetupTimeoutMs ?? ACP_TIMEOUT_DEFAULTS.sessionSetupTimeoutMs,
+      promptTimeoutMs: options.backend.promptTimeoutMs ?? ACP_TIMEOUT_DEFAULTS.promptTimeoutMs,
+      cancelGraceMs: options.backend.cancelGraceMs ?? ACP_TIMEOUT_DEFAULTS.cancelGraceMs,
+      closeRpcGraceMs: options.backend.closeRpcGraceMs ?? ACP_TIMEOUT_DEFAULTS.closeRpcGraceMs,
+      eofExitGraceMs: options.backend.eofExitGraceMs ?? ACP_TIMEOUT_DEFAULTS.eofExitGraceMs,
+      terminateWaitMs: options.backend.terminateWaitMs ?? ACP_TIMEOUT_DEFAULTS.terminateWaitMs,
+    }
+    this.permissionGate = new PermissionGate(this.logger)
+    this.normalizer = new AcpNormalizer({
+      logger: this.logger,
+      label: this.label,
+      emit: event => this.publish(event),
+      tracker: this.makeDetachedTracker(),
+      onConfigOptions: configOptions => this.updateSessionConfig({ configOptions }),
+      onContextUsage: (sessionId, usage) => {
+        if (this.sessionId === undefined || this.sessionId === sessionId) this.reportedContext = { sessionId, usage }
+      },
+      onMode: mode => {
+        if (typeof this.sessionConfig.modes === 'object' && this.sessionConfig.modes !== null) {
+          this.sessionConfig.modes = { ...this.sessionConfig.modes, currentModeId: mode }
+        }
+      },
+    })
+  }
+
+  /** Whether a prompt is currently open (diagnostics/binding guard). */
+  get promptOpen(): boolean {
+    return this.activePrompt !== undefined && !this.activePrompt.settled
+  }
+
+  /** The active ACP session id, when one was created or resumed. */
+  get acpSessionId(): string | undefined {
+    return this.sessionId
+  }
+
+  /** The initialize result after a successful handshake. */
+  get handshake(): AcpInitializeResult | undefined {
+    return this.initializeResult
+  }
+
+  /** Capability facts derived from `initialize`. */
+  get sessionCapabilities(): Capabilities {
+    return this.capabilities
+  }
+
+  get connected(): boolean {
+    return this.state === 'ready'
+  }
+
+  /** Spawned CLI process id, when the spawner exposes one (diagnostics/tests). */
+  get processId(): number | undefined {
+    return this.transport?.processId
+  }
+
+  // ---------------------------------------------------------------- lifecycle
+
+  async initialize(signal: AbortSignal): Promise<AcpInitializeResult> {
+    await this.ensureStarted(signal)
+    // `ensureStarted` always populates the handshake before resolving.
+    const result = this.initializeResult
+    if (result === undefined) throw new AcpError('ACP_PROTOCOL_ERROR', `${this.label}: initialize produced no handshake`)
+    return result
+  }
+
+  async newSession(input: {
+    cwd: string
+    mcpServers?: readonly unknown[]
+    signal: AbortSignal
+  }): Promise<AcpSessionInfo> {
+    await this.ensureStarted(input.signal)
+    const peer = this.requirePeer()
+    let result: unknown
+    try {
+      result = await measureSetup('session/new', () => peer.request('session/new', {
+        cwd: input.cwd,
+        mcpServers: input.mcpServers ?? [],
+      }, {
+        timeoutMs: this.timeouts.sessionSetupTimeoutMs,
+        signal: input.signal,
+        timeoutCode: 'ACP_TIMEOUT',
+        label: 'session/new',
+      }), this.traceSetup)
+    } catch (error) {
+      throw this.mapRpcError(error, 'new')
+    }
+    const parsed = parseWith(newSessionResultSchema, result, `${this.label} session/new`)
+    this.sessionId = parsed.sessionId
+    this.updateSessionConfig(parsed)
+    this.logger?.debug(`${this.label}: created ACP session ${parsed.sessionId}`)
+    return {
+      acpSessionId: parsed.sessionId,
+      ...parsed.configOptions === undefined ? {} : { configOptions: parsed.configOptions },
+    }
+  }
+
+  async resumeSession(input: {
+    sessionId: string
+    cwd: string
+    signal: AbortSignal
+  }): Promise<AcpSessionInfo> {
+    await this.ensureStarted(input.signal)
+    if (this.backend.resume === 'never') {
+      throw new AcpError('ACP_RESUME_UNAVAILABLE', `${this.label}: resume is disabled by configuration`, { recoverable: true })
+    }
+    const peer = this.requirePeer()
+    if (this.directResume) {
+      try {
+        const result = await measureSetup('session/resume', () => peer.request('session/resume', {
+          sessionId: input.sessionId,
+          cwd: input.cwd,
+          mcpServers: [],
+        }, {
+          timeoutMs: this.timeouts.sessionSetupTimeoutMs,
+          signal: input.signal,
+          timeoutCode: 'ACP_TIMEOUT',
+          label: 'session/resume',
+        }), this.traceSetup)
+        const parsed = parseWith(resumeSessionResultSchema, result, `${this.label} session/resume`)
+        this.sessionId = input.sessionId
+        this.logger?.debug(`${this.label}: resumed ACP session ${input.sessionId}`)
+        this.updateSessionConfig(parsed)
+        return {
+          acpSessionId: input.sessionId,
+          ...parsed.configOptions === undefined ? {} : { configOptions: parsed.configOptions },
+        }
+      } catch (error) {
+        throw this.mapRpcError(error, 'resume')
+      }
+    }
+    if (this.capabilities.load) {
+      this.normalizer.setReplaySuppression(true)
+      try {
+        const result = await measureSetup('session/load', () => peer.request('session/load', {
+          sessionId: input.sessionId,
+          cwd: input.cwd,
+          mcpServers: [],
+        }, {
+          timeoutMs: this.timeouts.sessionSetupTimeoutMs,
+          signal: input.signal,
+          timeoutCode: 'ACP_TIMEOUT',
+          label: 'session/load',
+        }), this.traceSetup)
+        const parsed = parseWith(resumeSessionResultSchema, result, `${this.label} session/load`)
+        this.sessionId = input.sessionId
+        this.logger?.debug(`${this.label}: loaded ACP session ${input.sessionId} (replay suppressed)`)
+        this.updateSessionConfig(parsed)
+        return {
+          acpSessionId: input.sessionId,
+          ...parsed.configOptions === undefined ? {} : { configOptions: parsed.configOptions },
+        }
+      } catch (error) {
+        throw this.mapRpcError(error, 'load')
+      } finally {
+        this.normalizer.setReplaySuppression(false)
+      }
+    }
+    throw new AcpError(
+      'ACP_RESUME_UNAVAILABLE',
+      `${this.label}: this CLI advertises neither session/resume nor session/load; a new CLI context will be created`,
+      { recoverable: true },
+    )
+  }
+
+  // ------------------------------------------------------------------- prompt
+
+  async *prompt(input: {
+    sessionId: string
+    text: string | readonly AcpPromptBlock[]
+    signal: AbortSignal
+  }): AsyncGenerator<AcpEvent> {
+    await this.ensureStarted(input.signal)
+    if (input.signal.aborted) throw createAbortError(`${this.label}: prompt aborted`)
+    if (this.activePrompt !== undefined) {
+      throw new AcpError('ACP_PROMPT_BUSY', `${this.label}: the previous prompt has not settled yet`)
+    }
+    const peer = this.requirePeer()
+    const sessionId = input.sessionId === '' ? this.sessionId : input.sessionId
+    if (sessionId === undefined || sessionId === '') {
+      throw new AcpError('ACP_PROTOCOL_ERROR', `${this.label}: prompt called without a session id`)
+    }
+
+    const ctx = this.createPromptContext(sessionId, input.signal)
+    this.activePrompt = ctx
+    this.normalizer.setTracker(ctx.tracker)
+    this.refreshPromptTimeout(ctx)
+
+    const requestPromise = peer.request('session/prompt', {
+      sessionId,
+      prompt: typeof input.text === 'string' ? [{ type: 'text', text: input.text }] : input.text,
+    })
+    requestPromise.then(
+      result => this.settlePrompt(ctx, result),
+      error => this.failPrompt(ctx, error),
+    )
+
+    try {
+      while (true) {
+        let event: AcpEvent
+        try {
+          event = await ctx.queue.next(input.signal)
+        } catch (error) {
+          if (isAbortError(error)) {
+            await this.cancelPrompt(ctx)
+            throw createAbortError(`${this.label}: prompt aborted`)
+          }
+          if (isAcpError(error) && error.code === 'ACP_OUTPUT_OVERFLOW') {
+            await this.cancelPrompt(ctx)
+            throw error
+          }
+          throw error
+        }
+        yield event
+        if (event.type === 'done' || event.type === 'error') return
+      }
+    } finally {
+      if (ctx.abortListener !== undefined) input.signal.removeEventListener('abort', ctx.abortListener)
+      clearTimeout(ctx.idleTimer)
+      try {
+        if (!ctx.settled) await this.cancelPrompt(ctx)
+        // A CLI may acknowledge cancellation yet still wedge on the next prompt.
+        if (ctx.timeoutError !== undefined) await this.close()
+      } finally {
+        ctx.queue.close()
+        if (this.activePrompt === ctx) this.activePrompt = undefined
+      }
+    }
+  }
+
+  /** Cancel the active prompt; repeatable and safe after settlement. */
+  async cancel(sessionId: string): Promise<void> {
+    const ctx = this.activePrompt
+    if (ctx === undefined) {
+      // Best-effort: tell a possibly-detached CLI to stop, never throw.
+      try {
+        this.peer?.notify('session/cancel', { sessionId })
+      } catch {
+        /* peer gone */
+      }
+      return
+    }
+    await this.cancelPrompt(ctx)
+  }
+
+  respondPermission(requestId: string, decision: string | AcpPermissionDecision): void {
+    const normalized: AcpPermissionDecision = typeof decision === 'string'
+      ? { kind: 'selected', optionId: decision }
+      : decision
+    this.permissionGate.respond(requestId, normalized)
+  }
+
+  stderrTail(): string {
+    return this.transport?.stderrTail() ?? ''
+  }
+
+  /** Idempotent connection shutdown with the stdin-EOF-first teardown ladder. */
+  close(): Promise<void> {
+    if (this.closePromise !== undefined) return this.closePromise
+    this.closePromise = this.runClose()
+    return this.closePromise
+  }
+
+  // ------------------------------------------------------------------ internals
+
+  private async ensureStarted(signal: AbortSignal): Promise<void> {
+    if (this.state === 'closed' || this.state === 'closing') {
+      throw new AcpError('ACP_CLOSED', `${this.label}: connection is closed`)
+    }
+    if (this.startPromise !== undefined) {
+      await this.startPromise
+      return
+    }
+    this.state = 'starting'
+    this.startPromise = this.startConnection(signal)
+    try {
+      await this.startPromise
+    } catch (error) {
+      this.startPromise = undefined
+      this.state = 'closed'
+      await this.closeTransportQuietly()
+      throw error
+    }
+    this.state = 'ready'
+  }
+
+  private async startConnection(signal: AbortSignal): Promise<void> {
+    const transport = new AcpTransport({
+      spawner: this.spawner,
+      spec: {
+        label: this.label,
+        command: this.backend.command,
+        args: this.backend.args,
+        cwd: this.cwd,
+        ...this.backend.env === undefined ? {} : { env: this.backend.env },
+      },
+      timeouts: {
+        resolveTimeoutMs: this.timeouts.resolveTimeoutMs,
+        eofExitGraceMs: this.timeouts.eofExitGraceMs,
+        terminateWaitMs: this.timeouts.terminateWaitMs,
+      },
+      ...this.logger === undefined ? {} : { logger: this.logger },
+      onMessage: value => this.peer?.handleMessage(value),
+      traceSetup: this.traceSetup,
+      onFramingError: error => {
+        this.peer?.fail(error)
+        void this.close()
+      },
+      onExit: outcome => this.handleExit(outcome),
+    })
+    this.transport = transport
+
+    const peer = new JsonRpcPeer({
+      label: this.label,
+      ...this.logger === undefined ? {} : { logger: this.logger },
+      send: message => transport.send(message),
+      onRequest: (method, params, id) => this.handleReverseRequest(method, params, id),
+      onNotification: (method, params) => this.handleNotification(method, params),
+      onFailure: error => this.logger?.debug(`${this.label}: peer failed: ${error.message}`),
+    })
+    this.peer = peer
+
+    await transport.start(signal)
+
+    let result: unknown
+    try {
+      result = await measureSetup('initialize', () => peer.request('initialize', {
+        protocolVersion: 1,
+        clientCapabilities: {
+          fs: { readTextFile: false, writeTextFile: false },
+          terminal: false,
+          auth: { terminal: false },
+          ...(this.askQuestion === undefined ? {} : { elicitation: { form: {} } }),
+        },
+        clientInfo: this.clientInfo,
+      }, {
+        timeoutMs: this.timeouts.startupTimeoutMs,
+        signal,
+        timeoutCode: 'ACP_START_TIMEOUT',
+        label: 'initialize',
+      }), this.traceSetup)
+    } catch (error) {
+      if (isAcpError(error) && error.code === 'ACP_TIMEOUT') {
+        throw new AcpError('ACP_START_TIMEOUT', `${this.label}: initialize handshake timed out after ${String(this.timeouts.startupTimeoutMs)}ms`, { cause: error, phase: 'initialize' })
+      }
+      throw this.mapRpcError(error, 'initialize')
+    }
+
+    const parsed = parseWith(initializeResultSchema, result, `${this.label} initialize`)
+    if (parsed.protocolVersion !== 1) {
+      throw new AcpError(
+        'ACP_INCOMPATIBLE_PROTOCOL',
+        `${this.label}: agent speaks ACP protocol version ${String(parsed.protocolVersion)}; this bridge supports only version 1`,
+      )
+    }
+    transport.markProtocolReady()
+
+    const agentCapabilities = parsed.agentCapabilities ?? {}
+    const sessionCapabilities = agentCapabilities.sessionCapabilities ?? {}
+    const resumeCapability = supportsCapability(sessionCapabilities.resume)
+    const closeCapability = supportsCapability(sessionCapabilities.close)
+    const loadCapability = agentCapabilities.loadSession === true
+    const strategy = this.backend.resumeStrategy ?? 'resume-or-load-drop-replay'
+    this.directResume = resumeCapability
+    this.capabilities = {
+      resume: strategy === 'resume-only' ? resumeCapability : resumeCapability || loadCapability,
+      close: closeCapability,
+      load: strategy === 'resume-only' ? false : loadCapability,
+    }
+    this.initializeResult = {
+      protocolVersion: String(parsed.protocolVersion),
+      capabilities: {
+        resume: this.capabilities.resume,
+        permissions: true,
+      },
+      ...(agentCapabilities.promptCapabilities === undefined ? {} : { promptCapabilities: {
+        image: agentCapabilities.promptCapabilities['image'] === true,
+        embeddedContext: agentCapabilities.promptCapabilities['embeddedContext'] === true,
+      } }),
+      ...parsed.authMethods === undefined ? {} : { authMethods: parsed.authMethods.map(method => ({
+        id: method.id,
+        name: method.name ?? method.id,
+        ...method.description === undefined ? {} : { description: method.description },
+      })) },
+      ...parsed.agentInfo === undefined ? {} : { agentInfo: {
+        name: parsed.agentInfo.name,
+        version: parsed.agentInfo.version ?? 'unknown',
+        ...parsed.agentInfo.title === undefined ? {} : { title: parsed.agentInfo.title },
+      } },
+    }
+
+    if (this.backend.authMethodId !== undefined) {
+      const methodId = this.backend.authMethodId
+      const available = this.initializeResult.authMethods?.some(method => method.id === methodId) ?? false
+      if (!available) {
+        this.logger?.warn(`${this.label}: configured auth method "${methodId}" is not advertised by the agent`)
+      } else {
+        try {
+          await measureSetup('authenticate', () => peer.request('authenticate', { methodId }, {
+            timeoutMs: this.timeouts.sessionSetupTimeoutMs,
+            signal,
+            label: 'authenticate',
+          }), this.traceSetup)
+        } catch (error) {
+          throw this.mapRpcError(error, 'authenticate')
+        }
+      }
+    }
+  }
+
+  private createPromptContext(sessionId: string, signal: AbortSignal): PromptContext {
+    let markSettled: () => void = () => {}
+    const settledPromise = new Promise<void>((resolve) => {
+      markSettled = resolve
+    })
+    const queue = new AcpEventQueue({
+      label: this.label,
+      onHighWatermark: () => this.transport?.pauseStdout(),
+      onLowWatermark: () => this.transport?.resumeStdout(),
+    })
+    const ctx: PromptContext = {
+      sessionId,
+      seq: ++this.promptSeq,
+      queue,
+      tracker: new ToolCallTracker({
+        promptSeq: this.promptSeq,
+        ...this.logger === undefined ? {} : { logger: this.logger },
+        emit: event => this.publish(event),
+      }),
+      settled: false,
+      settledPromise,
+      markSettled,
+      cancelling: false,
+      interactions: new AbortController(),
+      cancelPromise: undefined,
+      abortListener: undefined,
+      idleTimer: undefined,
+      waitingForInput: new Map(),
+      timeoutError: undefined,
+    }
+    ctx.abortListener = () => this.beginPromptCancellation(ctx)
+    signal.addEventListener('abort', ctx.abortListener, { once: true })
+    return ctx
+  }
+
+  private refreshPromptTimeout(ctx: PromptContext): void {
+    const ms = this.timeouts.promptTimeoutMs
+    if (ctx.settled || ctx.cancelling || ctx.waitingForInput.size > 0 || ms === 0) {
+      clearTimeout(ctx.idleTimer)
+      ctx.idleTimer = undefined
+      return
+    }
+    if (ctx.idleTimer !== undefined) {
+      ctx.idleTimer.refresh()
+      return
+    }
+    ctx.idleTimer = setTimeout(() => {
+      ctx.timeoutError = new AcpError('ACP_TIMEOUT',
+        `${this.label}: session/prompt received no updates for ${String(ms)}ms; the ACP turn was cancelled`,
+        { recoverable: true })
+      this.logger?.warn(ctx.timeoutError.message)
+      void this.cancelPrompt(ctx).catch(error => this.logger?.warn(`${this.label}: timeout cleanup failed: ${errorMessage(error)}`))
+    }, ms)
+    ctx.idleTimer.unref?.()
+  }
+
+  private async waitForInput<T>(ctx: PromptContext, id: JsonRpcId, answer: (signal: AbortSignal) => Promise<T>): Promise<T> {
+    const request = new AbortController()
+    ctx.waitingForInput.get(id)?.abort()
+    ctx.waitingForInput.set(id, request)
+    this.refreshPromptTimeout(ctx)
+    try {
+      return await answer(AbortSignal.any([ctx.interactions.signal, request.signal]))
+    } finally {
+      if (ctx.waitingForInput.get(id) === request) ctx.waitingForInput.delete(id)
+      this.refreshPromptTimeout(ctx)
+    }
+  }
+
+  private publish(event: AcpEvent): void {
+    const ctx = this.activePrompt
+    if (ctx === undefined || ctx.settled) {
+      // Late notifications after settlement are dropped (spec §7.4).
+      this.logger?.debug(`${this.label}: dropping ${event.type} event after prompt settlement`)
+      return
+    }
+    try {
+      ctx.queue.push(event)
+    } catch (error) {
+      // Overflow already failed the queue; surface via the prompt iterator.
+      this.logger?.warn(`${this.label}: event queue rejected ${event.type}: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+
+  private settlePrompt(ctx: PromptContext, result: unknown): void {
+    if (ctx.settled) return
+    if (ctx.timeoutError !== undefined) {
+      this.failPrompt(ctx, ctx.timeoutError)
+      return
+    }
+    const tracker = ctx.tracker
+    try {
+      const parsed = parseWith(promptResultSchema, result, `${this.label} session/prompt`)
+      const cancelled = parsed.stopReason === 'cancelled'
+      // Settle mirrored tools BEFORE the prompt is marked settled so the final
+      // tool updates are still accepted by the queue.
+      tracker.settleAll(cancelled ? 'cancelled' : 'completed')
+      if (parsed.usage !== undefined) {
+        const inputTokens = numberOr(parsed.usage.inputTokens, 0)
+        const outputTokens = numberOr(parsed.usage.outputTokens, 0)
+        ctx.queue.push({
+          type: 'usage',
+          inputTokens,
+          outputTokens,
+          ...parsed.usage.totalTokens === undefined ? {} : { totalTokens: parsed.usage.totalTokens },
+        })
+      }
+      ctx.queue.push({ type: 'done', stopReason: parsed.stopReason })
+    } catch (error) {
+      const acpError = isAcpError(error) ? error : new AcpError('ACP_PROTOCOL_ERROR', `${this.label}: malformed prompt response: ${errorMessage(error)}`)
+      tracker.settleAll('failed', acpError.message)
+      ctx.queue.push({ type: 'error', code: acpError.code, message: acpError.message })
+    } finally {
+      this.finishPrompt(ctx)
+    }
+  }
+
+  private failPrompt(ctx: PromptContext, error: unknown): void {
+    if (ctx.settled) return
+    const acpError = ctx.timeoutError ?? this.mapRpcError(error, 'prompt')
+    try {
+      ctx.tracker.settleAll(isAbortError(error) ? 'cancelled' : 'failed', acpError.message)
+      ctx.queue.push({ type: 'error', code: acpError.code, message: acpError.message })
+    } finally {
+      this.finishPrompt(ctx)
+    }
+  }
+
+  private finishPrompt(ctx: PromptContext): void {
+    ctx.settled = true
+    this.refreshPromptTimeout(ctx)
+    ctx.interactions.abort()
+    this.permissionGate.cancelAll(ctx.sessionId)
+    ctx.queue.close()
+    ctx.markSettled()
+  }
+
+  private beginPromptCancellation(ctx: PromptContext): void {
+    if (ctx.cancelling || ctx.settled) return
+    ctx.cancelling = true
+    this.refreshPromptTimeout(ctx)
+    this.permissionGate.cancelAll(ctx.sessionId)
+    ctx.interactions.abort()
+    try {
+      this.peer?.notify('session/cancel', { sessionId: ctx.sessionId })
+    } catch {
+      /* peer already gone */
+    }
+  }
+
+  private async cancelPrompt(ctx: PromptContext): Promise<void> {
+    if (ctx.settled) return
+    if (ctx.cancelPromise !== undefined) {
+      await ctx.cancelPromise
+      return
+    }
+    ctx.cancelPromise = (async () => {
+      this.beginPromptCancellation(ctx)
+      const settled = await raceTimeout(ctx.settledPromise, this.timeouts.cancelGraceMs)
+      if (!settled && !ctx.settled) {
+        this.logger?.warn(`${this.label}: session/cancel did not settle within ${String(this.timeouts.cancelGraceMs)}ms; recycling the CLI process`)
+        await this.close()
+      }
+    })()
+    await ctx.cancelPromise
+  }
+
+  private async runClose(): Promise<void> {
+    if (this.state === 'closed') return
+    this.state = 'closing'
+    this.permissionGate.cancelAll()
+    const ctx = this.activePrompt
+    if (ctx !== undefined) this.beginPromptCancellation(ctx)
+    const peer = this.peer
+    if (peer !== undefined && !peer.closed && this.capabilities.close && this.sessionId !== undefined && this.transport?.isClosed !== true) {
+      try {
+        await peer.request('session/close', { sessionId: this.sessionId }, {
+          timeoutMs: this.timeouts.closeRpcGraceMs,
+          timeoutCode: 'ACP_TIMEOUT',
+          label: 'session/close',
+        })
+      } catch (error) {
+        this.logger?.debug(`${this.label}: best-effort session/close failed: ${errorMessage(error)}`)
+      }
+    }
+    peer?.fail(new AcpError('ACP_CLOSED', `${this.label}: connection closed`))
+    await this.transport?.shutdown()
+    this.state = 'closed'
+    if (ctx !== undefined && !ctx.settled) this.finishPrompt(ctx)
+    this.logger?.debug(`${this.label}: ACP connection closed`)
+  }
+
+  private async closeTransportQuietly(): Promise<void> {
+    try {
+      this.peer?.fail(new AcpError('ACP_CLOSED', `${this.label}: connection closed`))
+      await this.transport?.shutdown()
+    } catch (error) {
+      this.logger?.debug(`${this.label}: teardown after failure: ${errorMessage(error)}`)
+    }
+  }
+
+  private handleExit(outcome: { readonly exitCode: number | null; readonly signal: string | null; readonly unexpected: boolean }): void {
+    if (this.state === 'closing' || this.state === 'closed') return
+    if (!outcome.unexpected) return
+    const error = new AcpError(
+      'ACP_PROCESS_EXITED',
+      `${this.label}: agent process exited unexpectedly (code=${String(outcome.exitCode)}, signal=${String(outcome.signal)})${this.stderrTail() === '' ? '' : `; stderr: ${this.stderrTail()}`}`,
+    )
+    this.logger?.warn(error.message)
+    this.permissionGate.cancelAll()
+    this.activePrompt?.interactions.abort()
+    this.activePrompt?.tracker.settleAll('failed', error.message)
+    this.peer?.fail(error)
+    this.state = 'closed'
+  }
+
+  private handleNotification(method: string, params: unknown): void {
+    switch (method) {
+      case 'session/update': {
+        const sessionId = this.normalizer.handleUpdate(params)
+        const ctx = this.activePrompt
+        if (ctx?.sessionId === sessionId) this.refreshPromptTimeout(ctx)
+        return
+      }
+      case '$/cancel_request': {
+        if (typeof params !== 'object' || params === null || !('requestId' in params)) return
+        const { requestId } = params
+        if (typeof requestId === 'string' || typeof requestId === 'number') {
+          this.activePrompt?.waitingForInput.get(requestId)?.abort()
+        }
+        return
+      }
+      default:
+        this.logger?.debug(`${this.label}: ignoring unknown notification ${method}`)
+        return
+    }
+  }
+
+  private async handleReverseRequest(method: string, params: unknown, id: JsonRpcId): Promise<unknown> {
+    if (method === 'session/request_permission') {
+      return this.handlePermissionRequest(params, id)
+    }
+    if (method === 'elicitation/create' && this.askQuestion !== undefined) {
+      return this.handleQuestion(params, id, this.askQuestion)
+    }
+    throw new MethodNotSupportedError(method)
+  }
+
+  private async handleQuestion(params: unknown, id: JsonRpcId, ask: NonNullable<CreateAcpClientOptions['askQuestion']>): Promise<AcpQuestionDecision> {
+    const question = questionSchema.safeParse(params)
+    if (!question.success || Buffer.byteLength(JSON.stringify(question.data)) > MAX_QUESTION_BYTES) {
+      this.logger?.warn(`${this.label}: received an unsupported or invalid ACP question form`)
+      throw new InvalidParamsError('Unsupported or invalid ACP question form')
+    }
+    const ctx = this.activePrompt
+    if (ctx === undefined || ctx.sessionId !== question.data.sessionId || ctx.interactions.signal.aborted) {
+      this.logger?.debug(`${this.label}: ACP question did not belong to an active prompt`)
+      return { action: 'cancel' }
+    }
+    this.logger?.debug(`${this.label}: received ACP question for prompt ${String(ctx.seq)}`)
+    const callId = `acp_question_${ctx.seq}_${String(id)}`
+    ctx.tracker.handleToolCall({ toolCallId: callId, title: 'Question from ' + this.label, kind: 'question', rawInput: question.data })
+    let decision: AcpQuestionDecision
+    try {
+      decision = await this.waitForInput(ctx, id, async signal => {
+        const answer = await ask(question.data, signal)
+        return signal.aborted ? { action: 'cancel' } : answer
+      })
+      if (decision.action === 'accept') decision = validateQuestionAnswer(question.data, decision.content)
+    } catch {
+      decision = { action: 'cancel' }
+    }
+    if (ctx.interactions.signal.aborted) decision = { action: 'cancel' }
+    this.logger?.debug(`${this.label}: ACP question finished for prompt ${String(ctx.seq)} (${decision.action})`)
+    ctx.tracker.handleToolCallUpdate({ toolCallId: callId, status: 'completed', content: [{
+      type: 'content', content: { type: 'text', text: decision.action },
+    }] })
+    return decision
+  }
+
+  get options(): readonly AcpSessionOption[] {
+    return sessionOptions(this.sessionConfig.options, this.sessionConfig.modes, this.sessionConfig.models)
+  }
+
+  /** Read the Codex ACP catalog without creating or changing a session. */
+  async discoverOptions(signal: AbortSignal): Promise<readonly AcpSessionOption[] | undefined> {
+    const { agentInfo } = await this.initialize(signal)
+    const version = agentInfo?.version.match(/^2\.(\d+)\.\d+$/u)
+    if (agentInfo?.name !== '@agentclientprotocol/codex-acp' || version == null || Number(version[1]) < 12) return undefined
+    try {
+      const result = await measureSetup('session/options', () => this.requirePeer().request('session/options', {
+        cwd: this.cwd,
+        mcpServers: [],
+      }, { signal, timeoutMs: this.timeouts.sessionSetupTimeoutMs, label: 'session/options' }), this.traceSetup)
+      const parsed = parseWith(resumeSessionResultSchema, result, `${this.label} session/options`)
+      return sessionOptions(parsed.configOptions ?? [], parsed.modes, parsed.models)
+    } catch (error) {
+      if (error instanceof JsonRpcRemoteError && (error.code === -32601 || error.code === -32602)) return undefined
+      const failure = this.mapRpcError(error, 'options')
+      failure.phase ??= 'session/options'
+      throw failure
+    }
+  }
+
+  get contextUsage(): AcpContextUsage | undefined {
+    return this.reportedContext?.sessionId === this.sessionId ? this.reportedContext?.usage : undefined
+  }
+
+  async selectOption(option: AcpSessionOption, value: string, signal: AbortSignal): Promise<AcpSessionOption> {
+    await this.setOption(option.id, value, signal)
+    const updated = this.options.find(candidate => candidate.id === option.id)
+    if (updated?.currentValue !== value) {
+      throw new InvalidParamsError(`The backend kept ${option.name} at ${updated?.currentValue ?? 'its default'}`)
+    }
+    return updated
+  }
+
+  async setOption(id: string, value: string, signal: AbortSignal): Promise<void> {
+    const option = this.options.find(candidate => candidate.id === id)
+    const sessionId = this.sessionId
+    if (sessionId === undefined || option === undefined || option.mutable === false || !option.options.some(choice => choice.value === value)) {
+      throw new InvalidParamsError('The ACP option or value is unavailable')
+    }
+    const legacy = option.legacy === 'mode'
+    const result = await this.requirePeer().request(legacy ? 'session/set_mode' : 'session/set_config_option',
+      legacy ? { sessionId, modeId: value } : { sessionId, configId: id, value }, {
+        timeoutMs: this.timeouts.sessionSetupTimeoutMs,
+        signal,
+      })
+    if (legacy && typeof this.sessionConfig.modes === 'object' && this.sessionConfig.modes !== null) {
+      this.sessionConfig.modes = { ...this.sessionConfig.modes, currentModeId: value }
+    } else {
+      const parsed = parseWith(resumeSessionResultSchema, result, `${this.label} session/set_config_option`)
+      if (parsed.configOptions === undefined) throw new InvalidParamsError('The ACP agent did not confirm its settings')
+      this.updateSessionConfig(parsed)
+    }
+  }
+
+  private updateSessionConfig(session: { configOptions?: readonly unknown[]; modes?: unknown; models?: unknown }): void {
+    const previousModel = session.configOptions === undefined ? undefined : this.options.find(option => option.category === 'model')?.currentValue
+    this.sessionConfig = {
+      options: session.configOptions ?? this.sessionConfig.options,
+      modes: session.modes ?? this.sessionConfig.modes,
+      models: session.models ?? this.sessionConfig.models,
+    }
+    if (previousModel !== undefined && previousModel !== this.options.find(option => option.category === 'model')?.currentValue) {
+      this.reportedContext = undefined
+    }
+  }
+
+  private async handlePermissionRequest(params: unknown, id: JsonRpcId): Promise<unknown> {
+    const cancelledOutcome = { outcome: { outcome: 'cancelled' } }
+    const parsed = requestPermissionParamsSchema.safeParse(params)
+    if (!parsed.success) {
+      this.logger?.warn(`${this.label}: malformed session/request_permission; answering cancelled`)
+      return cancelledOutcome
+    }
+    const request = parsed.data satisfies RequestPermissionParams
+    const ctx = this.activePrompt
+    if (ctx === undefined || ctx.settled || ctx.cancelling || ctx.sessionId !== request.sessionId) {
+      this.logger?.warn(`${this.label}: permission request outside an active prompt; answering cancelled`)
+      return cancelledOutcome
+    }
+    const requestId = String(id)
+    const options: readonly AcpPermissionOption[] = request.options.map(option => ({
+      optionId: option.optionId,
+      kind: option.kind ?? 'unknown',
+      ...option.name === undefined ? {} : { name: option.name },
+    }))
+    const tracked = ctx.tracker.get(request.toolCall.toolCallId)
+    const title = request.toolCall.title ?? tracked?.title ?? 'ACP tool'
+    const details = boundedRawInput(request.toolCall.rawInput) ?? tracked?.rawInput
+    const decision = await this.waitForInput(ctx, id, async signal => {
+      const cancel = () => this.permissionGate.respond(requestId, { kind: 'cancelled' })
+      try {
+        return await new Promise<AcpPermissionDecision>((resolve) => {
+          this.permissionGate.register(requestId, request.sessionId, options, resolve)
+          signal.addEventListener('abort', cancel, { once: true })
+          try {
+            ctx.queue.push({
+              type: 'permission', requestId, callId: request.toolCall.toolCallId, title, options, signal,
+              ...(details === undefined ? {} : { description: truncateUtf8(redactSecrets(details), 2000) }),
+            })
+          } catch (error) {
+            this.logger?.warn(`${this.label}: could not queue permission request: ${errorMessage(error)}`)
+            cancel()
+          }
+        })
+      } finally {
+        signal.removeEventListener('abort', cancel)
+      }
+    })
+    if (decision.kind === 'selected') {
+      return { outcome: { outcome: 'selected', optionId: decision.optionId } }
+    }
+    return cancelledOutcome
+  }
+
+  private requirePeer(): JsonRpcPeer {
+    if (this.peer === undefined) throw new AcpError('ACP_CLOSED', `${this.label}: connection is not started`)
+    return this.peer
+  }
+
+  private mapRpcError(error: unknown, phase: RpcErrorPhase): AcpError {
+    if (isAcpError(error)) return error
+    if (isAbortError(error)) {
+      return new AcpError('ACP_AGENT_ERROR', `${this.label}: prompt aborted`, { recoverable: true, cause: error })
+    }
+    if (error instanceof JsonRpcRemoteError) {
+      const failure = mapJsonRpcError(
+        { code: error.code, message: error.message, data: error.data },
+        {
+          phase,
+          label: this.label,
+          ...this.backend.authHint === undefined ? {} : { authHint: this.backend.authHint },
+          ...this.initializeResult?.authMethods === undefined ? {} : { authMethods: this.initializeResult.authMethods },
+          ...this.stderrTail() === '' ? {} : { stderrTail: this.stderrTail() },
+        },
+      )
+      if (phase === 'initialize' || phase === 'authenticate') failure.phase = phase
+      if (phase === 'new' || phase === 'resume' || phase === 'load' || phase === 'options') failure.phase = `session/${phase}`
+      return failure
+    }
+    return new AcpError(
+      'ACP_AGENT_ERROR',
+      `${this.label}: ${errorMessage(error)}${this.stderrTail() === '' ? '' : `; stderr: ${this.stderrTail()}`}`,
+      { cause: error },
+    )
+  }
+
+  private makeDetachedTracker(): ToolCallTracker {
+    return new ToolCallTracker({ promptSeq: 0, emit: () => {} })
+  }
+}
+
+/** Create one client for a backend; the caller owns `close()`. */
+export function createAcpClient(options: CreateAcpClientOptions): StdioAcpClient {
+  return new StdioAcpClient(options)
+}
+
+function supportsCapability(value: unknown): boolean {
+  return value !== undefined && value !== null && value !== false
+}
+
+function numberOr(value: number | undefined, fallback: number): number {
+  return typeof value === 'number' && Number.isFinite(value) ? value : fallback
+}
+
+function errorMessage(error: unknown): string {
+  if (error instanceof Error) return error.message
+  if (typeof error === 'string') return error
+  try {
+    return JSON.stringify(error) ?? String(error)
+  } catch {
+    return String(error)
+  }
+}
+
+function raceTimeout(promise: Promise<void>, ms: number): Promise<boolean> {
+  return new Promise<boolean>((resolve) => {
+    let settled = false
+    const timer = setTimeout(() => {
+      if (settled) return
+      settled = true
+      resolve(false)
+    }, ms)
+    timer.unref?.()
+    void promise.then(() => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      resolve(true)
+    })
+  })
+}
