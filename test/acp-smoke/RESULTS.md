@@ -57,6 +57,7 @@ Layer 2 覆盖：T1 文本/思考、T2 工具、T3 立即完成工具、T4 updat
 | **claude-code** (`@agentclientprotocol/claude-agent-acp`) | 0.110.1 | protocol v1；`resume/close`；`agentInfo=Claude Agent 0.110.1`；`authMethods=[]` | ✅ | ✅ | ✅ | ❌ 上游 `402 insufficient balance`（账号余额不足） | ⏭ SKIP（上游不可用） | ⏭ SKIP | ⏭ SKIP | ❌ `-32002 Resource not found`（声明了 resume 但跨进程不可用） | ✅ pid 退出 |
 | **hermes** (`hermes-acp`) | 0.19.0 | protocol v1；`resume/close/loadSession`；`authMethods=[deepseek, hermes-setup]` | ✅ | ✅ | ❌ `-32603`：`Operation not permitted: /Users/gafai/.hermes/logs/agent.log` | ⏭ | ⏭ | ⏭ | ⏭ SKIP（无 session） | ✅ pid 退出 |
 | **antigravity** (`agy`) | 未安装 | – | ⏭ SKIP：`agy` 不在 PATH | – | – | – | – | – | – | – | – |
+| **opencode** (`opencode acp`) | 2.4.1（App 内置，PATH 未安装） | 尚未跑 | ⏭ SKIP：`opencode` 不在 PATH | – | – | – | – | – | – | – | – |
 
 S8（两个 backend 并列、侧边栏图标区分）属于 DSH-UI 属性，已由 Layer 3 的双 backend projection 断言覆盖，未对真实 CLI 重复执行。
 
@@ -64,6 +65,8 @@ S8（两个 backend 并列、侧边栏图标区分）属于 DSH-UI 属性，已�
 
 - **antigravity**：本机未安装 Antigravity CLI。后续：按官方文档安装 `agy`，执行 `agy acp --login`（或配置 `GEMINI_API_KEY`），然后运行
   `npx tsx test/acp-smoke/smoke.mjs antigravity --allow`。
+- **opencode**：本机只有 `/Applications/OpenCode.app/Contents/Resources/opencode-cli`（v2.4.1），`opencode` 尚未加入 PATH；本轮未跑 ACP smoke，由用户自行安装 CLI 并测试兼容性。命令：
+  `npx tsx test/acp-smoke/probe.mjs opencode --allow`（或设置 `ACP_SMOKE_OPENCODE_BIN` 指向实际二进制）。
 - **hermes**：`initialize` 正常，但 `session/new` 需要写 `~/.hermes/logs/agent.log`，被本会话的 workspace-write 文件沙箱拒绝（`EPERM`），因此返回 `-32603`。这不是协议不兼容。后续：在非沙箱环境（或给 `~/.hermes` 写权限）重跑同一命令即可。
 - **claude-code**：ACP 协议层全部正常（initialize/session/new），但账号余额不足导致模型调用返回 402；`resume` 声明了却返回 `-32002`。后续：为对应账号充值/换可用账号后重跑，或等待上游修复跨进程 resume。
 - **codex**：稳定通过 S0/S1/S2/session-new/S3 工具/S5 cancel/S6 resume/S7，文本与 `resumed-ok` 也曾多次通过；重复压力运行时会遇到上游模型限流（单轮 90–300s 超时，S6b 因此在本轮记录为 FAIL）。另观察到 `session/cancel` 后立即再 prompt 时 adapter 偶发永久不响应；插件已实现「cancelled prompt 后回收 CLI 进程」的兜底（见 `src/bindings.ts`），这是为真实后端加入的健壮性措施。

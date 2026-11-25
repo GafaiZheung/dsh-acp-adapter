@@ -15,7 +15,7 @@ import type { ProjectionDefinition } from '@deepseek-ai/dsh-session-projection'
 import type { SessionHeader } from '@deepseek-ai/dsh-session'
 
 /** Current projection state version (bump on field/semantic changes). */
-export const ACP_PROJECTION_STATE_VERSION = 3
+export const ACP_PROJECTION_STATE_VERSION = 4
 
 /** One session's ACP identity for the client. */
 export type AcpProjectionValue = { backend: string; label: string; icon: string } | null

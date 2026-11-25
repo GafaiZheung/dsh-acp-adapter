@@ -10,6 +10,7 @@
  * | codex         | `codex-acp`         | `[]`    | bridges `codex app-server`; `CODEX_PATH` optional |
  * | antigravity   | `agy`               | `[acp]` | official ACP v1 server                        |
  * | claude-code   | `claude-agent-acp`  | `[]`    | `CLAUDE_AGENT_ACP_PROTOCOL=v1` locks v1       |
+ * | opencode      | `opencode`          | `[acp]` | OpenCode 2.x built-in ACP v1 server           |
  */
 import type { BackendSpec, ResumeStrategy } from './types'
 
@@ -57,10 +58,20 @@ export const BUILTIN_BACKENDS: Readonly<Record<string, BuiltinBackendTemplate>> 
     authHint: 'Run `claude login` in a terminal, or set ANTHROPIC_API_KEY in the backend env.',
     resumeStrategy: 'resume-or-load-drop-replay',
   },
+  opencode: {
+    id: 'opencode',
+    label: 'OpenCode',
+    command: 'opencode',
+    args: ['acp'],
+    icon: 'opencode',
+    authHint: 'Run `opencode auth login` in a terminal first.',
+    resumeStrategy: 'resume-or-load-drop-replay',
+    startupTimeoutMs: 30_000,
+  },
 })
 
 /** Icon keys the client bundle can draw. */
-export const ICON_KEYS = ['codex', 'claude', 'antigravity', 'generic'] as const
+export const ICON_KEYS = ['codex', 'claude', 'antigravity', 'opencode', 'generic'] as const
 export type IconKey = typeof ICON_KEYS[number]
 
 /** Normalize one configured icon key; unknown keys fall back to `generic`. */

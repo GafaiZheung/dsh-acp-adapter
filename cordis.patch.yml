@@ -60,3 +60,18 @@
             resume: auto
             resumeStrategy: resume-or-load-drop-replay
             authHint: 'Run `agy` (or `agy acp --login`) once in a terminal, or set GEMINI_API_KEY in this backend env.'
+
+          opencode:
+            enabled: true
+            label: OpenCode
+            # OpenCode 2.x CLI (`opencode acp`). Install from https://opencode.ai/docs/.
+            # Desktop: prefer the absolute path printed by `which opencode`.
+            command: opencode
+            args: ['acp']
+            icon: opencode
+            startupTimeoutMs: 30000
+            promptTimeoutMs: 600000
+            idleTimeoutMs: 600000
+            resume: auto
+            resumeStrategy: resume-or-load-drop-replay
+            authHint: 'Run `opencode auth login` in a terminal first.'

@@ -73,6 +73,16 @@ export function backendCatalogue() {
       note: 'Requires the separately distributed Antigravity CLI and a Google login.',
       promptCapable: true,
     },
+    opencode: {
+      id: 'opencode',
+      label: 'OpenCode',
+      command: process.env.ACP_SMOKE_OPENCODE_BIN ?? 'opencode',
+      args: ['acp'],
+      versionArgs: ['--version'],
+      env: {},
+      note: 'Requires OpenCode 2.x and `opencode auth login`; ACP v1 over stdio.',
+      promptCapable: true,
+    },
   }
 }
 

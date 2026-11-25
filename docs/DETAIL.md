@@ -1,6 +1,6 @@
 # ACP Bridge — 外部 ACP agent CLI 接入 DeepSeek Harness
 
-`@local/dsh-acp-bridge` 把 **外部 ACP (Agent Client Protocol) v1 agent CLI** —— Codex CLI、Claude Code、Antigravity CLI（`agy`）等 —— 接入 DeepSeek Harness（DSH），让它们作为**普通 DSH 会话**出现在侧边栏、聊天时间线与审批流程中，并按后端显示不同的 CLI 图标。
+`@local/dsh-acp-bridge` 把 **外部 ACP (Agent Client Protocol) v1 agent CLI** —— Codex CLI、Claude Code、OpenCode（`opencode acp`）、Antigravity CLI（`agy`）等 —— 接入 DeepSeek Harness（DSH），让它们作为**普通 DSH 会话**出现在侧边栏、聊天时间线与审批流程中，并按后端显示不同的 CLI 图标。
 
 一句话架构：**不替换 `AgentFactory`，不新增 session 事件，也不做 subagent**；把 ACP 注册成自定义 `LlmAdapter`（provider `acp`），由 DSH 标准 agent loop 继续拥有会话；ACP 的工具调用镜像成 `acp_tool`，权限请求映射到 `ctx.approval`，会话身份用 agent preset 标记，侧边栏图标从 `acp` session projection 读取。
 
@@ -11,7 +11,7 @@
 | 能力 | 实现 |
 |---|---|
 | ACP v1 客户端 | 自研零运行时依赖的 NDJSON JSON-RPC 2.0 客户端（`src/acp/`），`@agentclientprotocol/sdk` 只用于测试对照 |
-| 会话路由 | provider `acp`，model = backend id（`codex` / `claude-code` / `antigravity`） |
+| 会话路由 | provider `acp`，model = backend id（`codex` / `claude-code` / `antigravity` / `opencode`） |
 | 会话身份 | 每个可用后端一个 agent preset（`acp-codex`…，`plugins: []`） |
 | 侧边栏图标 | `acp` session projection + `sidebar.session.row.trailing` / `sidebar.session.row.hover` 两个 slot |
 | 工具展示 | ACP `tool_call` → DSH `tool/call`（工具名固定 `acp_tool`，仅镜像不执行） |
@@ -45,11 +45,14 @@ dsh plugin --profile <profile> add /absolute/path/to/dsh-acp-adapter
 npm install -g @agentclientprotocol/codex-acp      # 可执行文件 codex-acp
 npm install -g @agentclientprotocol/claude-agent-acp  # 可执行文件 claude-agent-acp
 # Antigravity CLI（agy）请按官方 Antigravity 文档安装
+# OpenCode 2.x：官方安装脚本，或 npm install -g @opencode/cli
+curl -fsSL https://opencode.ai/v2/install | bash   # 可执行文件 opencode
 ```
 
 - Codex：先执行 `codex login`（复用 `~/.codex/auth.json`），或在 backend `env` 中显式配置 `CODEX_API_KEY` / `OPENAI_API_KEY`。
 - Claude Code：先执行 `claude login`，或显式配置 `ANTHROPIC_API_KEY`。
 - Antigravity：先运行 `agy` / `agy acp --login`，或显式配置 `GEMINI_API_KEY`。
+- OpenCode：先执行 `opencode auth login`（凭据由 OpenCode 自己保存），然后用 `opencode models` 确认至少有一个可用模型。
 
 **认证变量必须显式写在 backend `env` 里**：DSH 的 `ctx.subprocess` 会清洗父进程中匹配 `/KEY|PASSWORD|SECRET|TOKEN/i` 的变量和全部 `DSH_*` 变量；CLI 自身的登录态（`HOME` 保留）不受影响。
 
@@ -59,7 +62,7 @@ npm install -g @agentclientprotocol/claude-agent-acp  # 可执行文件 claude-a
 
 装好后有三种入口，任选其一：
 
-1. **New Session 的 preset 控件（推荐）**：新建会话，在 hero 区（输入框上方）当前 preset 控件里选择 `Codex CLI` / `Claude Code` / `Antigravity`。插件会为每个启用的后端注册一个 `acp-<id>` 空 preset；选中后会话即绑定该后端，首轮按需启动 CLI，侧边栏显示对应图标（`acp` projection）。
+1. **New Session 的 preset 控件（推荐）**：新建会话，在 hero 区（输入框上方）当前 preset 控件里选择 `Codex CLI` / `Claude Code` / `OpenCode` / `Antigravity`。插件会为每个启用的后端注册一个 `acp-<id>` 空 preset；选中后会话即绑定该后端，首轮按需启动 CLI，侧边栏显示对应图标（`acp` projection）。
 2. **模型选择器**：模型菜单里的 `ACP bridge` 分组 → 选具体后端模型（model id 就是后端 id）。即使没有选 ACP preset，插件也会在首轮自动 `ensureAttached`，无需额外操作。
 3. **Settings → Agent presets**：能看到自定义 preset 分组；默认项由 DSH 的 preset registry 管理，插件只注册身份、不改默认选择。
 
@@ -71,14 +74,14 @@ npm install -g @agentclientprotocol/claude-agent-acp  # 可执行文件 claude-a
 
 ## 配置
 
-`cordis.patch.yml` 默认启用三个后端；命令解析失败的后端启动时记 warning，但其 preset 仍会注册（描述标注未安装），因此“先启用、后安装 CLI”是安全的，也便于在 GUI 里发现入口。配置字段：
+`cordis.patch.yml` 默认启用四个后端；命令解析失败的后端启动时记 warning，但其 preset 仍会注册（描述标注未安装），因此“先启用、后安装 CLI”是安全的，也便于在 GUI 里发现入口。配置字段：
 
 | 字段 | 默认 | 说明 |
 |---|---|---|
 | `backends[id].command` | 必填 | 可执行文件；Desktop 下建议绝对路径（`which codex-acp`） |
 | `args` | `[]` | 参数数组，永不经过 shell |
 | `env` | `{}` | 显式环境覆盖；`DSH_*` / `DEEPSEEK_*` 会被插件再次过滤 |
-| `icon` | 内置后端使用对应徽标，其余按 backend id 匹配 | 可选 `codex`、`claude`、`antigravity`、`generic`。未知键使用通用徽标 |
+| `icon` | 内置后端使用对应徽标，其余按 backend id 匹配 | 可选 `codex`、`claude`、`antigravity`、`opencode`、`generic`。未知键使用通用徽标 |
 | `presetId` | `acp-<id>` | 全局唯一 |
 | `startupTimeoutMs` | `20000` | initialize 握手 |
 | `sessionSetupTimeoutMs` | `20000` | `session/new` / `resume` / `load` |
@@ -92,7 +95,7 @@ npm install -g @agentclientprotocol/claude-agent-acp  # 可执行文件 claude-a
 | `maxConcurrentSessions` | `4` | 同时存活的 CLI 进程上限，超出时 `ACP_SESSION_LIMIT` |
 | `debug` | `false` | 详细日志 |
 
-### 添加第四个后端
+### 添加自定义后端
 
 ```yaml
 backends:
@@ -105,7 +108,7 @@ backends:
     authHint: 'Run `my-agent login` first.'
 ```
 
-backend id 必须匹配 `^[a-z0-9-]+$`，preset id 不能重复。
+backend id 必须匹配 `^[a-z0-9-]+$`，preset id 不能重复。OpenCode 已内置为 `acp-opencode`，其安装、默认配置覆盖、能力映射与验收清单见 [OpenCode ACP 接入指南](opencode-acp-integration.md)。
 
 ---
 
@@ -116,8 +119,9 @@ backend id 必须匹配 `^[a-z0-9-]+$`，preset id 不能重复。
 | codex | `codex-acp`（桥接 `codex app-server`） | v1 | ✅ | ✅ | `codex login` / `CODEX_API_KEY` | 需安装 `codex-acp` |
 | claude-code | `claude-agent-acp` | v1（`CLAUDE_AGENT_ACP_PROTOCOL=v1`） | ✅ | ✅ | `claude login` / `ANTHROPIC_API_KEY` | 需安装 |
 | antigravity | `agy acp` | v1 | ✅ | ✅ | `agy acp --login` / `GEMINI_API_KEY` | 需安装 `agy` |
+| opencode | `opencode acp` | v1 | ✅（声明） | ✅（声明） | `opencode auth login` | 需安装 OpenCode 2.x；本机仅 App 内置、PATH 未安装，待用户实测 |
 
-> `codex` CLI 本身**没有** `codex acp` 子命令；`claude` CLI 也**没有** `--acp`。请使用官方 ACP 适配包。
+> `codex` CLI 本身**没有** `codex acp` 子命令；`claude` CLI 也**没有** `--acp`。请使用官方 ACP 适配包。OpenCode 2.x 则**自带** `opencode acp`。
 
 ---
 
@@ -153,8 +157,9 @@ ACP 后端独立管理系统提示词、历史和工具上下文。桥接层从 
 - ACP 表单模式的提问映射到 DSH 原生问答。取消关联回合时撤回表单，提交结果回传同一反向 RPC。用户答案不会作为单独的聊天消息写入历史。
 - Codex 在选项题中声明的可选 `user_note` 使用同一道 DSH 问题的原生文本入口。只选选项即可提交。填写自定义答案时，桥接层把文本写回 Codex 对应的补充字段。
 - Antigravity 的可选 `_other` 字段通过题目 ID 和描述关联到原题。单选和多选保留各自的选项 ID，填入的文本单独回传给 Antigravity 的 `_other` 字段。
+- OpenCode 的可选 `_custom` 字段通过后缀、标题和描述关联到原题，填入的文本使用同一道 DSH 问题的原生文本入口，并回传给 OpenCode 的 `_custom` 字段。单选时由 OpenCode 用文本替换所选选项，多选时追加到所选选项。
 - 图片需要该 ACP 连接支持 `image`。普通输入遇到后端不支持的附件时，会话显示发送错误。在 `/acp-interrupt` 中，附件预检发生在当前回合取消前。
-- 侧栏使用透明图标。Codex 使用带有终端符号的产品图形，Claude Code 使用 ACP Registry 的图形，Antigravity 使用 Google 发布的彩色与白色标志。图标随 DSH 当前浅色或深色主题切换。 [Codex 图形来源](https://github.com/lobehub/lobe-icons/blob/master/packages/static-svg/icons/codex.svg) · [Claude Code 图标](https://github.com/agentclientprotocol/registry/blob/main/claude-acp/icon.svg) · [Antigravity 官方图标](https://antigravity.google/press)
+- 侧栏使用透明图标。Codex 使用带有终端符号的产品图形，Claude Code 使用 ACP Registry 的图形，Antigravity 使用 Google 发布的彩色与白色标志，OpenCode 使用其官方方形标记的浅色/深色变体。图标随 DSH 当前浅色或深色主题切换。 [Codex 图形来源](https://github.com/lobehub/lobe-icons/blob/master/packages/static-svg/icons/codex.svg) · [Claude Code 图标](https://github.com/agentclientprotocol/registry/blob/main/claude-acp/icon.svg) · [Antigravity 官方图标](https://antigravity.google/press) · [OpenCode](https://opencode.ai/)
 
 ---
 

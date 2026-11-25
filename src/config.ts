@@ -22,7 +22,7 @@ export interface BackendConfig {
   args?: string[]
   /** Explicit environment overrides merged onto the host's scrubbed base. */
   env?: Record<string, string>
-  /** Client icon key: `codex`, `claude`, `antigravity`, or `generic`. */
+  /** Client icon key: `codex`, `claude`, `antigravity`, `opencode`, or `generic`. */
   icon?: string
   /** Preset id override; defaults to `acp-<backend-id>`. */
   presetId?: string
@@ -44,7 +44,7 @@ export interface BackendConfig {
 
 /** Plugin configuration. */
 export interface BridgeConfig {
-  /** Backends keyed by backend id (`codex`, `claude-code`, `antigravity`, …). */
+  /** Backends keyed by backend id (`codex`, `claude-code`, `antigravity`, `opencode`, …). */
   backends?: Record<string, BackendConfig>
   /** Register one agent preset per runnable backend (default true). */
   registerPresets?: boolean
@@ -120,12 +120,13 @@ export function resolveConfig(config: BridgeConfig | undefined): ResolvedConfig 
     if (!BACKEND_ID_PATTERN.test(id)) {
       throw new BridgeError('ACP_CONFIG_INVALID', `backend id "${id}" must match ${BACKEND_ID_PATTERN.source}`)
     }
+    const builtin = BUILTIN_BACKENDS[id]
     const command = typeof raw.command === 'string' ? raw.command.trim() : ''
     if (command === '') {
       throw new BridgeError('ACP_CONFIG_INVALID', `backend "${id}" must configure a non-empty command`)
     }
     if (raw.enabled === false) continue
-    const args = Array.isArray(raw.args) ? raw.args : []
+    const args = Array.isArray(raw.args) ? raw.args : builtin?.args ?? []
     if (args.some(argument => typeof argument !== 'string')) {
       throw new BridgeError('ACP_CONFIG_INVALID', `backend "${id}" args must be strings`)
     }
@@ -162,21 +163,21 @@ export function resolveConfig(config: BridgeConfig | undefined): ResolvedConfig 
     if (label === '') diagnostics.push(`backend "${id}" has no label; using the backend id`)
     backends.push({
       id,
-      label: label === '' ? id : label,
+      label: label === '' ? builtin?.label ?? id : label,
       command,
       args,
       env,
-      icon: raw.icon ?? BUILTIN_BACKENDS[id]?.icon ?? id,
+      icon: raw.icon ?? builtin?.icon ?? id,
       presetId,
-      startupTimeoutMs: raw.startupTimeoutMs,
+      startupTimeoutMs: raw.startupTimeoutMs ?? builtin?.startupTimeoutMs,
       sessionSetupTimeoutMs: raw.sessionSetupTimeoutMs,
-      promptTimeoutMs: raw.promptTimeoutMs,
+      promptTimeoutMs: raw.promptTimeoutMs ?? builtin?.promptTimeoutMs,
       cancelGraceMs: raw.cancelGraceMs,
       idleTimeoutMs: raw.idleTimeoutMs ?? 600_000,
       resume: raw.resume ?? 'auto',
-      resumeStrategy: raw.resumeStrategy ?? 'resume-or-load-drop-replay',
+      resumeStrategy: raw.resumeStrategy ?? builtin?.resumeStrategy ?? 'resume-or-load-drop-replay',
       authMethodId: raw.authMethodId,
-      authHint: raw.authHint,
+      authHint: raw.authHint ?? builtin?.authHint,
     })
   }
 

@@ -149,6 +149,7 @@ describe('sidebar slots', () => {
       { backend: 'codex', icon: 'codex', label: 'Codex CLI' },
       { backend: 'claude-code', icon: 'claude', label: 'Claude Code' },
       { backend: 'antigravity', icon: 'antigravity', label: 'Antigravity' },
+      { backend: 'opencode', icon: 'opencode', label: 'OpenCode' },
       { backend: 'custom', icon: 'generic', label: 'Custom' },
     ]) {
       const icon = component?.(props({ useSessions: () => acp }))
@@ -164,7 +165,7 @@ describe('sidebar slots', () => {
         images.add(light?.props['src'])
       }
     }
-    expect(images.size).toBe(3)
+    expect(images.size).toBe(4)
   })
 
   it('uses the same badge in the hover card alongside a localized text label', () => {
@@ -265,6 +266,23 @@ describe('native ACP tool views', () => {
     expect(shown).toMatchObject([
       { id: 'q1', multi_select: false, options: [{ label: 'One' }] },
       { id: 'q2', multi_select: true, options: [{ label: 'Two' }] },
+    ])
+
+    const opencodeInput = JSON.stringify({
+      message: 'Questions', requestedSchema: { properties: {
+        q0: { type: 'string', title: 'Pick one', oneOf: [{ const: 'a', title: 'A' }] },
+        q0_custom: { type: 'string', title: 'Pick one (other)', description: 'Type your own answer' },
+        q1: { type: 'array', title: 'Pick several', items: { anyOf: [{ const: 'b', title: 'B' }] } },
+        q1_custom: { type: 'string', title: 'Pick several (other)', description: 'Add your own answer' },
+      } },
+    })
+    const opencode = view?.(props({ callId: 'question_3', block: {
+      argsRaw: JSON.stringify({ title: 'OpenCode question', kind: 'question', input: opencodeInput }),
+    } }))
+    const folded = JSON.parse((opencode?.props.block as { argsRaw: string }).argsRaw).questions
+    expect(folded).toMatchObject([
+      { id: 'q0', multi_select: false, options: [{ label: 'A' }] },
+      { id: 'q1', multi_select: true, options: [{ label: 'B' }] },
     ])
   })
 })

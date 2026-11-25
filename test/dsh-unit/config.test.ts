@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { resolveConfig } from '../../src/config'
+import { BUILTIN_BACKENDS } from '../../src/acp/presets'
 import { BridgeError } from '../../src/errors'
 
 describe('resolveConfig', () => {
@@ -9,7 +10,7 @@ describe('resolveConfig', () => {
     expect(resolved.maxConcurrentSessions).toBe(4)
     expect(resolved.backends[0]).toMatchObject({
       id: 'codex',
-      label: 'codex',
+      label: 'Codex CLI',
       command: 'codex-acp',
       args: [],
       env: {},
@@ -58,6 +59,27 @@ describe('resolveConfig', () => {
   it('uses the built-in Claude Code icon when none is configured', () => {
     const resolved = resolveConfig({ backends: { 'claude-code': { command: 'claude-agent-acp' } } })
     expect(resolved.backends[0]?.icon).toBe('claude')
+  })
+
+  it('ships a built-in OpenCode template with the ACP launcher and icon', () => {
+    expect(BUILTIN_BACKENDS.opencode).toMatchObject({
+      id: 'opencode',
+      label: 'OpenCode',
+      command: 'opencode',
+      args: ['acp'],
+      icon: 'opencode',
+      startupTimeoutMs: 30_000,
+    })
+    const resolved = resolveConfig({ backends: { opencode: { command: 'opencode' } } })
+    expect(resolved.backends[0]).toMatchObject({
+      id: 'opencode',
+      label: 'OpenCode',
+      args: ['acp'],
+      icon: 'opencode',
+      presetId: 'acp-opencode',
+      startupTimeoutMs: 30_000,
+      authHint: 'Run `opencode auth login` in a terminal first.',
+    })
   })
 
   it('accepts an explicit zero to disable the ACP prompt inactivity timeout', () => {

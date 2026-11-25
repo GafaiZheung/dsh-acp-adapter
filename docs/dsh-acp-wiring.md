@@ -20,8 +20,8 @@
 
 具体接线：
 
-1. **Provider 路由 `acp`**：注册一个自定义 `LlmAdapter`，模型 id 就是后端 id（`codex`、`claude-code`、`antigravity`，后者对应“反重力 CLI”）。`stream(options)` 通过 `options.sessionId` 找到会话，把最新用户消息发给 ACP CLI，把 ACP 的文本/思考/工具更新翻译成 `StreamChunk`。
-2. **Agent preset = 后端身份**：为每个 CLI 注册一个 preset（`acp-codex`、`acp-claude-code`、`acp-antigravity`）。用户在 New Session 里选 preset，DSH 就创建一条**普通 root session**，header / preset projection 记录后端身份。
+1. **Provider 路由 `acp`**：注册一个自定义 `LlmAdapter`，模型 id 就是后端 id（`codex`、`claude-code`、`antigravity`、`opencode`，后者对应 OpenCode CLI）。`stream(options)` 通过 `options.sessionId` 找到会话，把最新用户消息发给 ACP CLI，把 ACP 的文本/思考/工具更新翻译成 `StreamChunk`。
+2. **Agent preset = 后端身份**：为每个 CLI 注册一个 preset（`acp-codex`、`acp-claude-code`、`acp-antigravity`、`acp-opencode`）。用户在 New Session 里选 preset，DSH 就创建一条**普通 root session**，header / preset projection 记录后端身份。
 3. **Session projection = 图标数据源**：Host 注册一个 `acp` projection（`wire + summary`），从 `agentPreset` 推导 `{ backend, label, icon }`；Client 在 `sidebar.session.row.trailing` 读取 `projectionValues.acp`，渲染 14–16px CLI 图标。
 4. **工具调用 = 反射工具**：ACP 的 `tool_call` 映射为 DSH 的 `tool-call`，工具名固定为内部工具 `acp_tool`；`acp_tool.execute()` 不执行命令，只等待 ACP 的 `tool_call_update` 完成并把结果作为 `tool/result` 返回。这样时间线、工具卡片、replay 都使用 DSH 原生机制。
 5. **权限 = DSH approval**：ACP `session/request_permission` 映射到 `ctx.approval.request()`；用户拒绝/取消/超时都 fail-closed。
@@ -725,7 +725,7 @@ abstract class LlmAdapter {
 | 字段 | 值 | 说明 |
 |---|---|---|
 | provider | `acp` | 固定；所有 ACP 后端共用 |
-| model | backend id | `codex` / `claude-code` / `antigravity` |
+| model | backend id | `codex` / `claude-code` / `antigravity` / `opencode` |
 | provider display name | `ACP bridge` | `providerInfo('acp').name` |
 | model display name | backend.label | `listModels` / `resolveModel` |
 

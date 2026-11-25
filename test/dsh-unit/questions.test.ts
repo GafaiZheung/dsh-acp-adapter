@@ -98,3 +98,55 @@ describe('Antigravity Other answers', () => {
     expect(ask.mock.calls[0]?.[0].questions.map(item => item.id)).toEqual(['q1', 'q1_other', 'q2'])
   })
 })
+
+describe('OpenCode custom answers', () => {
+  const options = [{ const: 'a', title: 'Option A' }, { const: 'b', title: 'Option B' }]
+  const schema = {
+    type: 'object',
+    properties: {
+      q0: { type: 'string', title: 'Pick one', description: 'Which one?', oneOf: options },
+      q0_custom: { type: 'string', title: 'Pick one (other)', description: 'Type your own answer' },
+      q1: { type: 'array', title: 'Pick several', items: { anyOf: options } },
+      q1_custom: { type: 'string', title: 'Pick several (other)', description: 'Add your own answer' },
+    },
+  }
+  const question = questionSchema.parse({ sessionId: 'opencode-session', message: 'Questions', requestedSchema: schema })
+
+  it.each([
+    {
+      answers: [{ id: 'q0', selected: ['Option B'] }, { id: 'q1', selected: ['Option A'] }],
+      content: { q0: 'b', q1: ['a'] },
+    },
+    {
+      answers: [{ id: 'q0', selected: [], custom: 'Something else' }, { id: 'q1', selected: ['Option A'], custom: 'More detail' }],
+      content: { q0_custom: 'Something else', q1: ['a'], q1_custom: 'More detail' },
+    },
+    {
+      answers: [{ id: 'q0', selected: ['Option A'] }, { id: 'q1', selected: [], custom: 'Only text' }],
+      content: { q0: 'a', q1_custom: 'Only text' },
+    },
+  ])('folds each _custom companion into its question', async ({ answers, content }) => {
+    const ask = vi.fn<QuestionsFace['ask']>(async () => ({ answers }))
+    const { agent } = createFakeAgent()
+    const result = await askAcpQuestion({ ask }, agent, 'OpenCode', question, new AbortController().signal)
+
+    expect(ask.mock.calls[0]?.[0].questions).toMatchObject([
+      { id: 'q0', multiSelect: false, options: [{ label: 'Option A' }, { label: 'Option B' }] },
+      { id: 'q1', multiSelect: true, options: [{ label: 'Option A' }, { label: 'Option B' }] },
+    ])
+    expect(result).toEqual({ action: 'accept', content })
+  })
+
+  it('preserves unrelated fields whose IDs end with _custom', async () => {
+    const standalone = questionSchema.parse({ ...question, requestedSchema: {
+      ...schema, properties: { ...schema.properties, q0_custom: {
+        type: 'string', title: 'A separate field', description: 'An independent field',
+      } },
+    } })
+    const ask = vi.fn<QuestionsFace['ask']>(async () => ({ answers: [] }))
+    const { agent } = createFakeAgent()
+    await askAcpQuestion({ ask }, agent, 'OpenCode', standalone, new AbortController().signal)
+
+    expect(ask.mock.calls[0]?.[0].questions.map(item => item.id)).toEqual(['q0', 'q0_custom', 'q1'])
+  })
+})

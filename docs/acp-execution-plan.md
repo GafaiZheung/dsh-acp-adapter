@@ -577,19 +577,21 @@ flowchart TD
 
 > **验证口径说明**：`✅ 源码/文档` 表示已核验官方发布包源码或官方文档；`⏳ TBD` 表示尚未在本机拉起真实进程端到端跑通（将在 M1/M4 实机验证后回填版本号与结果）。
 
-| 维度 | Codex CLI（主目标） | Antigravity / 反重力 CLI（主目标） | Claude Code（主目标） | Gemini CLI（扩展） | OpenCode（扩展） | Hermes（本机可用扩展） |
+| 维度 | Codex CLI（主目标） | Antigravity / 反重力 CLI（主目标） | Claude Code（主目标） | Gemini CLI（扩展） | OpenCode（内置） | Hermes（本机可用扩展） |
 |---|---|---|---|---|---|---|
 | `backend.id` | `codex` | `antigravity` | `claude-code` | `gemini` | `opencode` | `hermes` |
 | `presetId` | `acp-codex` | `acp-antigravity` | `acp-claude-code` | `acp-gemini` | `acp-opencode` | `acp-hermes` |
 | 真实命令与参数 | `codex-acp`（`args: []`） | `agy`（`args: ["acp"]`） | `claude-agent-acp`（`args: []`） | `gemini`（`args: ["--experimental-acp"]`） | `opencode`（`args: ["acp"]`） | `hermes`（`args: ["acp"]`）或 `hermes-acp` |
-| 来源/安装方式 | `npm i -g @agentclientprotocol/codex-acp`（v2.10.0） | 官方安装 Antigravity CLI（`agy >= 1.5.0`） | `npm i -g @agentclientprotocol/claude-agent-acp`（v0.110.0）或 GitHub 独立二进制 | `@google/gemini-cli` | OpenCode CLI | 已装于 `~/.local/bin/hermes-acp` |
+| 来源/安装方式 | `npm i -g @agentclientprotocol/codex-acp`（v2.10.0） | 官方安装 Antigravity CLI（`agy >= 1.5.0`） | `npm i -g @agentclientprotocol/claude-agent-acp`（v0.110.0）或 GitHub 独立二进制 | `@google/gemini-cli` | OpenCode 2.x（官方脚本 / `npm i -g @opencode/cli`） | 已装于 `~/.local/bin/hermes-acp` |
 | ACP 协议版本 | v1（及 v2，请求 `1` 得 `1`） | v1（`Antigravity ACP Server`） | v1（及 v2，请求 `1` 得 `1`） | v1 | v1 | v1 |
-| `session/resume`（无回放） | ✅ 源码确认 (`sessionCapabilities.resume`) | ✅ 官方文档确认 | ✅ 源码确认 (`sessionCapabilities.resume`) | ⚠️ 待测（部分版本仅 `loadSession`） | ⚠️ 待测 | ⚠️ 待测 |
-| `session/load` | ✅ 源码确认 (`loadSession: true`) | ✅ 官方文档确认 | ✅ 源码确认 (`loadSession: true`) | ✅ 文档确认 | ⚠️ 待测 | ⚠️ 待测 |
-| `session/close` | ✅ 源码确认 | ✅ 官方文档确认 | ✅ 源码确认 | ⚠️ 待测 | ⚠️ 待测 | ⚠️ 待测 |
-| `request_permission` | ✅ `allow_once` / `allow_always` / `reject_once` / `reject_always` | ✅ Allow / Deny + 本地 rules | ✅ `allow_once` / `allow_always` / `reject_once` | ✅ 文档确认 | ⚠️ 待测 | ⚠️ 待测 |
-| 认证前提 | `codex login`（`~/.codex/auth.json`）或显式 `CODEX_API_KEY`/`OPENAI_API_KEY` | `agy` / `agy acp --login` 缓存凭据，或 `GEMINI_API_KEY` / GCP ADC | `claude login` 缓存凭据，或显式 `ANTHROPIC_API_KEY` / Bedrock / Vertex | `gemini` 登录或 `GEMINI_API_KEY` | OpenCode 本地配置 | `hermes acp --setup` |
-| 核验状态 | 源码确认；本机 `codex` 已装；**实机 smoke TBD** | 官方文档确认；本机未装 `agy`；**实机 smoke TBD** | 源码确认；本机未装；**实机 smoke TBD** | 文档参考；**TBD** | 文档参考；**TBD** | 本机已装；**smoke TBD** |
+| `session/resume`（无回放） | ✅ 源码确认 (`sessionCapabilities.resume`) | ✅ 官方文档确认 | ✅ 源码确认 (`sessionCapabilities.resume`) | ⚠️ 待测（部分版本仅 `loadSession`） | ✅ 官方文档确认 | ⚠️ 待测 |
+| `session/load` | ✅ 源码确认 (`loadSession: true`) | ✅ 官方文档确认 | ✅ 源码确认 (`loadSession: true`) | ✅ 文档确认 | ✅ 官方文档确认 | ⚠️ 待测 |
+| `session/close` | ✅ 源码确认 | ✅ 官方文档确认 | ✅ 源码确认 | ⚠️ 待测 | ✅ 官方文档确认 | ⚠️ 待测 |
+| `request_permission` | ✅ `allow_once` / `allow_always` / `reject_once` / `reject_always` | ✅ Allow / Deny + 本地 rules | ✅ `allow_once` / `allow_always` / `reject_once` | ✅ 文档确认 | ✅ `allow_once` / `allow_always` / `reject_once` | ⚠️ 待测 |
+| 认证前提 | `codex login`（`~/.codex/auth.json`）或显式 `CODEX_API_KEY`/`OPENAI_API_KEY` | `agy` / `agy acp --login` 缓存凭据，或 `GEMINI_API_KEY` / GCP ADC | `claude login` 缓存凭据，或显式 `ANTHROPIC_API_KEY` / Bedrock / Vertex | `gemini` 登录或 `GEMINI_API_KEY` | `opencode auth login`（OpenCode 自己的凭据存储） | `hermes acp --setup` |
+| 核验状态 | 源码确认；本机 `codex` 已装；**实机 smoke TBD** | 官方文档确认；本机未装 `agy`；**实机 smoke TBD** | 源码确认；本机未装；**实机 smoke TBD** | 文档参考；**TBD** | 已内置；官方文档确认；本机 PATH 未安装；**用户实测 TBD** | 本机已装；**smoke TBD** |
+
+> OpenCode 已内置为 `acp-opencode` 后端；接入、默认配置与兼容性验证见 [OpenCode ACP 接入指南](opencode-acp-integration.md)。
 
 ---
 

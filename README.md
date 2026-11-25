@@ -1,11 +1,12 @@
 # dsh-acp-adapter
 
-把外部 ACP agent CLI（Codex CLI、Claude Code、antigravity / 反重力 CLI 等）接入 DeepSeek Harness，作为正常的 DSH 会话显示，并用不同 CLI 图标区分。
+把外部 ACP agent CLI（Codex CLI、Claude Code、OpenCode、antigravity / 反重力 CLI 等）接入 DeepSeek Harness，作为正常的 DSH 会话显示，并用不同 CLI 图标区分。
 
 ## 设计文档
 
 - [DSH 侧接线设计](docs/dsh-acp-wiring.md) — 扩展点选择、会话生命周期、Host 插件结构、LlmAdapter、工具桥、权限、session projection、侧边栏图标、持久化与验收。
 - [ACP 接入详细执行计划](docs/acp-execution-plan.md) — ACP v1 协议与零 SDK 冲突传输层、`AcpClient` 契约对齐、工具/权限/恢复/取消状态机、Codex (`codex-acp`) / Antigravity (`agy acp`) / Claude Code (`claude-agent-acp`) 启动与能力矩阵、Fake ACP Server 16 剧本、分层测试与 M0–M4 执行排期。
+- [OpenCode ACP 接入指南](docs/opencode-acp-integration.md) — 内置 `opencode acp` 后端：安装/登录、默认配置与覆盖、能力映射、验收清单与排错。
 
 ## 一句话方案
 
@@ -15,15 +16,20 @@
 
 插件已安装到 profile 后（本机 `desktop` profile 以 `link:` 指向本仓库），按下面方式使用。ACP 后端是外部 CLI，需要单独安装：
 
+> **本仓库以 `link:` 方式加载时，profile 直接读取根目录的 `index.js` / `client.js`。修改源码后必须重新执行 `pnpm build`（或 `npx pnpm@10 run build`）生成这两个文件；它们被 `.gitignore` 忽略，不会随 git checkout 恢复。**
+
 | 后端 | 安装命令 | 登录方式 |
 |---|---|---|
 | Codex CLI | `npm install -g @agentclientprotocol/codex-acp` | 复用 `~/.codex` 登录（`codex login`）；Codex CLI 本身没有 ACP 子命令，必须装 `codex-acp` |
 | Claude Code | `npm install -g @agentclientprotocol/claude-agent-acp` | `claude login` 或 `ANTHROPIC_API_KEY` |
 | Antigravity | 官方分发的 `agy`（npm 上没有） | `agy acp --login` 或 `GEMINI_API_KEY` |
+| OpenCode | 官方安装脚本（opencode.ai），或 `npm install -g @opencode/cli` | `opencode auth login` |
+
+OpenCode 已作为第四个内置后端接入（`opencode acp`），安装 CLI 后即可在 preset 或模型选择器中使用；完整说明见 [OpenCode ACP 接入指南](docs/opencode-acp-integration.md)。
 
 **方式 A：New Session 的 preset 控件（推荐）**
 
-1. 新建会话，在 hero 区（输入框上方）的 Agent preset / 当前模式控件里选择 `Codex CLI`、`Claude Code` 或 `Antigravity`；
+1. 新建会话，在 hero 区（输入框上方）的 Agent preset / 当前模式控件里选择 `Codex CLI`、`Claude Code`、`OpenCode` 或 `Antigravity`；
 2. 等待 CLI 返回模型和权限模式后即可切换，也可直接发消息。CLI 的工具调用会镜像成 `acp_tool`，单次权限请求走 DSH 自己的审批弹窗；
 3. 会话侧边栏显示对应 CLI 图标，会话日志仍是标准 DSH 事件。
 
@@ -75,6 +81,7 @@ Desktop 进程的 PATH 可能比终端窄。编辑当前 profile 的 `cordis.pat
 - ACP 核心：`src/acp/*`（零 `@agentclientprotocol/sdk` 运行时依赖的自研 NDJSON JSON-RPC 2.0 客户端）。
 - Client 插件 `src/client/*` → `client.js`。侧栏的 ACP 会话行按当前后端显示 16 px 图标，悬停显示后端名称。
 - 验证包含 ACP 线缆契约、Host 和 Client 单测、隔离 `DSH_HOME` 集成与真实 CLI smoke。
+- OpenCode 已作为第四个内置后端加入（preset、图标、默认配置、smoke 目录）；本机 PATH 未安装 OpenCode，真实 ACP 兼容性由用户实测。
 
 关键待验证项（`docs/dsh-acp-wiring.md` §2.7）已在隔离 composition 中确认：
 

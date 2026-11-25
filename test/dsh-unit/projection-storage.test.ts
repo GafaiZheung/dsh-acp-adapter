@@ -55,7 +55,7 @@ describe('acp projection definition', () => {
 
   it('declares a summary wire view validated by its schema', () => {
     expect(definition.wire?.summary).toBe(true)
-    expect(definition.stateVersion).toBe(3)
+    expect(definition.stateVersion).toBe(4)
     expect(definition.wire?.viewSchema.safeParse({ backend: 'codex', label: 'Codex CLI', icon: 'codex' }).success).toBe(true)
     expect(definition.wire?.viewSchema.safeParse(null).success).toBe(true)
     expect(definition.wire?.viewSchema.safeParse({ backend: 1 }).success).toBe(false)

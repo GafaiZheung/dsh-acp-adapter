@@ -34,6 +34,24 @@ export function choiceNotes(properties: Record<string, unknown>, required: reado
       continue
     }
 
+    // OpenCode links a free-form answer as `<questionId>_custom` and copies the
+    // question title into the companion's title. Single choice replaces the
+    // selection; multiple choice appends to it. Both are handled by the backend.
+    if (id.endsWith('_custom')) {
+      const questionId = id.slice(0, -'_custom'.length)
+      const question = Object.hasOwn(properties, questionId) ? record(properties[questionId]) : undefined
+      const questionTitle = typeof question?.title === 'string' ? question.title : questionId
+      const kind = field.description === 'Type your own answer' ? 'single'
+        : field.description === 'Add your own answer' ? 'multiple'
+          : undefined
+      if (kind === undefined || field.title !== `${questionTitle} (other)` || notes.has(questionId)) continue
+      const options = question?.type === 'array' ? record(question.items) : question
+      if ((kind === 'single' ? question?.type !== 'string' : question?.type !== 'array')
+        || choicesOf(options).length === 0) continue
+      notes.set(questionId, { id })
+      continue
+    }
+
     // Antigravity links Other by ID and description and allows a text-only answer.
     if (!id.endsWith('_other') || field.title !== 'Other') continue
     const questionId = id.slice(0, -'_other'.length)

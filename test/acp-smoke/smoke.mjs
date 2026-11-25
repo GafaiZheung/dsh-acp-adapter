@@ -4,7 +4,7 @@
  *
  *   npx tsx test/acp-smoke/smoke.mjs [backend ...] [--json] [--allow] [--out file]
  *
- * Backends: dsh-acp, hermes, codex, claude-code, antigravity. Missing binaries
+ * Backends: dsh-acp, hermes, codex, claude-code, antigravity, opencode. Missing binaries
  * and unavailable credentials are reported as SKIP with the concrete reason —
  * this harness never fakes a pass.
  *

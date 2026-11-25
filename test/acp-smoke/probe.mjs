@@ -5,7 +5,7 @@
  *
  *   npx tsx test/acp-smoke/probe.mjs <backend> [--prompt <text>] [--json] [--cwd <dir>] [--allow]
  *
- * Backends: dsh-acp, hermes, codex, claude-code, antigravity (see lib.mjs).
+ * Backends: dsh-acp, hermes, codex, claude-code, antigravity, opencode (see lib.mjs).
  */
 import { backendCatalogue, makeClient, runPrompt, s0Version, summarizeEvents, waitProcessGone } from './lib.mjs'
 
