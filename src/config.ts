@@ -8,6 +8,9 @@
  */
 import z from '@deepseek-ai/schemastery'
 import { BUILTIN_BACKENDS } from './acp/presets'
+import { defaultAuthHint, docsUrlOf, installHintOf } from './backend-guidance'
+import type { BackendSetup } from './backend-guidance'
+import type { BackendSpec } from './acp/types'
 import { BridgeError } from './errors'
 
 /** One ACP agent backend. */
@@ -40,6 +43,10 @@ export interface BackendConfig {
   authMethodId?: string
   /** Actionable login hint shown with ACP_AUTH_REQUIRED errors. */
   authHint?: string
+  /** Install command(s) shown when the executable cannot be resolved. */
+  installHint?: string
+  /** Documentation URL shown in status and diagnostics. */
+  docsUrl?: string
 }
 
 /** Plugin configuration. */
@@ -57,26 +64,31 @@ export interface BridgeConfig {
 /** Schemastery schema exported as the plugin `Config`. */
 export const Config = z.object({
   backends: z.dict(z.object({
-    enabled: z.boolean().default(true),
-    label: z.string(),
-    command: z.string().required(),
-    args: z.array(z.string()).default([]),
-    env: z.dict(z.string()).default({}),
-    icon: z.string(),
-    presetId: z.string(),
-    startupTimeoutMs: z.natural().min(1),
-    sessionSetupTimeoutMs: z.natural().min(1),
-    promptTimeoutMs: z.natural().max(2_147_483_647),
-    cancelGraceMs: z.natural().min(1),
-    idleTimeoutMs: z.natural().min(1),
-    resume: z.union(['auto', 'never'] as const).default('auto'),
-    resumeStrategy: z.union(['resume-or-load-drop-replay', 'resume-only'] as const),
-    authMethodId: z.string(),
-    authHint: z.string(),
-  })).default({}),
-  registerPresets: z.boolean().default(true),
-  maxConcurrentSessions: z.natural().min(1).default(4),
-  debug: z.boolean().default(false),
+    enabled: z.boolean().default(true).description('Enable this backend and list its preset.'),
+    label: z.string().description('Display name in the preset picker, model picker, and sidebar.'),
+    command: z.string().required().description('Executable or absolute path. Desktop profiles should use `which <command>` output.'),
+    args: z.array(z.string()).default([]).description('Arguments passed to the CLI; never shell-interpreted.'),
+    env: z.dict(z.string()).default({})
+      .description('Explicit environment overrides. API keys must be set here because DSH scrubs inherited credentials.'),
+    icon: z.string().description('Sidebar icon key: codex, claude, antigravity, opencode, or generic.'),
+    presetId: z.string().description('Global preset id; defaults to acp-<backend-id>.'),
+    startupTimeoutMs: z.natural().min(1).description('ACP initialize handshake timeout in milliseconds.'),
+    sessionSetupTimeoutMs: z.natural().min(1).description('session/new, session/resume, and session/load timeout in milliseconds.'),
+    promptTimeoutMs: z.natural().max(2_147_483_647)
+      .description('Maximum time without a session update while the backend works; 0 disables the inactivity timeout.'),
+    cancelGraceMs: z.natural().min(1).description('Grace period for session/cancel before the process is recycled.'),
+    idleTimeoutMs: z.natural().min(1).description('Idle process recycle time in milliseconds.'),
+    resume: z.union(['auto', 'never'] as const).default('auto').description('Resume the ACP context when the backend supports it.'),
+    resumeStrategy: z.union(['resume-or-load-drop-replay', 'resume-only'] as const)
+      .description('Use session/resume, session/load with suppressed replay, or resume only.'),
+    authMethodId: z.string().description('Optional ACP auth method id called with authenticate after initialize.'),
+    authHint: z.string().description('Actionable sign-in hint included in ACP_AUTH_REQUIRED errors and status.'),
+    installHint: z.string().description('Install command(s) shown when the executable cannot be resolved.'),
+    docsUrl: z.string().description('Official backend documentation URL.'),
+  })).default({}).description('ACP backends keyed by backend id.'),
+  registerPresets: z.boolean().default(true).description('Register one ACP identity preset per enabled backend.'),
+  maxConcurrentSessions: z.natural().min(1).default(4).description('Maximum concurrently live ACP CLI processes.'),
+  debug: z.boolean().default(false).description('Enable verbose ACP protocol and lifecycle logs.'),
 })
 
 /** One backend after validation, with every default materialized. */
@@ -97,6 +109,9 @@ export interface ResolvedBackend {
   readonly resumeStrategy: 'resume-or-load-drop-replay' | 'resume-only'
   readonly authMethodId: string | undefined
   readonly authHint: string | undefined
+  readonly setup?: BackendSetup
+  readonly installHint?: string
+  readonly docsUrl?: string
 }
 
 /** Fully normalized plugin configuration. */
@@ -161,9 +176,13 @@ export function resolveConfig(config: BridgeConfig | undefined): ResolvedConfig 
     }
     const label = raw.label?.trim() ?? ''
     if (label === '') diagnostics.push(`backend "${id}" has no label; using the backend id`)
-    backends.push({
+    const resolvedLabel = label === '' ? builtin?.label ?? id : label
+    const guidance = { id, label: resolvedLabel, command, setup: builtin?.setup, installHint: raw.installHint, docsUrl: raw.docsUrl }
+    const installHint = installHintOf(guidance)
+    const docsUrl = docsUrlOf(guidance)
+    const resolved: ResolvedBackend = {
       id,
-      label: label === '' ? builtin?.label ?? id : label,
+      label: resolvedLabel,
       command,
       args,
       env,
@@ -177,8 +196,12 @@ export function resolveConfig(config: BridgeConfig | undefined): ResolvedConfig 
       resume: raw.resume ?? 'auto',
       resumeStrategy: raw.resumeStrategy ?? builtin?.resumeStrategy ?? 'resume-or-load-drop-replay',
       authMethodId: raw.authMethodId,
-      authHint: raw.authHint ?? builtin?.authHint,
-    })
+      authHint: raw.authHint ?? builtin?.authHint ?? defaultAuthHint(builtin?.setup),
+      ...builtin?.setup === undefined ? {} : { setup: builtin.setup },
+      ...installHint === undefined ? {} : { installHint },
+      ...docsUrl === undefined ? {} : { docsUrl },
+    }
+    backends.push(resolved)
   }
 
   const maxConcurrentSessions = config?.maxConcurrentSessions ?? 4
@@ -197,4 +220,25 @@ export function resolveConfig(config: BridgeConfig | undefined): ResolvedConfig 
 /** Human-readable summary for the plugin's warning when no backend is enabled. */
 export function describeEmptyBackends(): string {
   return 'no ACP backend is enabled; the acp provider and its presets stay unavailable until one is configured'
+}
+
+/** Map a resolved plugin backend to the ACP client's launch/diagnostic spec. */
+export function toBackendSpec(backend: ResolvedBackend): BackendSpec {
+  return {
+    id: backend.id,
+    label: backend.label,
+    command: backend.command,
+    args: backend.args,
+    ...Object.keys(backend.env).length === 0 ? {} : { env: backend.env },
+    ...backend.authMethodId === undefined ? {} : { authMethodId: backend.authMethodId },
+    ...backend.authHint === undefined ? {} : { authHint: backend.authHint },
+    ...backend.installHint === undefined ? {} : { installHint: backend.installHint },
+    ...backend.docsUrl === undefined ? {} : { docsUrl: backend.docsUrl },
+    ...backend.startupTimeoutMs === undefined ? {} : { startupTimeoutMs: backend.startupTimeoutMs },
+    ...backend.sessionSetupTimeoutMs === undefined ? {} : { sessionSetupTimeoutMs: backend.sessionSetupTimeoutMs },
+    ...backend.promptTimeoutMs === undefined ? {} : { promptTimeoutMs: backend.promptTimeoutMs },
+    ...backend.cancelGraceMs === undefined ? {} : { cancelGraceMs: backend.cancelGraceMs },
+    resume: backend.resume,
+    resumeStrategy: backend.resumeStrategy,
+  }
 }

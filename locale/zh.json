@@ -1,7 +1,9 @@
 {
   "title": "ACP 桥接",
-  "description": "把外部 ACP agent CLI（Codex、Claude Code、Antigravity）作为普通 DSH 会话使用，并在侧边栏按后端显示图标。",
+  "description": "把外部 ACP agent CLI（Codex、Claude Code、Antigravity、OpenCode）作为普通 DSH 会话使用，并在侧边栏按后端显示图标。",
   "meta": {
+    "title": "ACP 桥接",
+    "description": "把 Codex CLI、Claude Code、Antigravity、OpenCode 等外部 ACP agent 接入 DSH。安装并登录后端 CLI 后，在 New Session 里选择对应 preset；运行 /acp-status 可查看安装与登录状态。",
     "detail": "docs/DETAIL.md"
   },
   "acpIconTitle": "ACP · {label}",
@@ -19,5 +21,25 @@
   "acpComposerAuthRequired": "请先登录 ACP 后端，然后重试",
   "acpComposerBackendDefault": "后端默认",
   "acpComposerPaused": "ACP 会话已暂停",
-  "acpComposerRetry": "重试"
+  "acpComposerRetry": "重试",
+  "acpStatusTitle": "ACP 后端",
+  "acpStatusDescription": "安装并登录外部 ACP CLI。也可以在任何会话中运行 /acp-status 查看相同信息。",
+  "acpStatusCheck": "检测",
+  "acpStatusChecking": "检测中…",
+  "acpStatusRefresh": "重新检测可执行文件",
+  "acpStatusNotChecked": "尚未检测",
+  "acpStatusReadyCount": "就绪",
+  "acpStatusMissingCount": "未安装",
+  "acpStatusFailedCount": "启动失败",
+  "acpStatusLoginCount": "需要登录",
+  "acpStatusReady": "就绪",
+  "acpStatusMissing": "未安装",
+  "acpStatusFailed": "启动失败",
+  "acpStatusUnknown": "未检测",
+  "acpStatusAuthenticated": "已登录",
+  "acpStatusUnauthenticated": "需要登录",
+  "acpStatusNotRequired": "无需登录",
+  "acpStatusInstall": "安装",
+  "acpStatusLogin": "登录",
+  "acpStatusRunCheck": "运行“检测”读取登录状态"
 }

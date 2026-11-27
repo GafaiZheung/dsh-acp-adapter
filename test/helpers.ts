@@ -66,6 +66,8 @@ export interface TestClientOptions {
   readonly promptTimeoutMs?: number
   readonly cancelGraceMs?: number
   readonly askQuestion?: import('../src/acp/client').CreateAcpClientOptions['askQuestion']
+  readonly onSessionTitle?: import('../src/acp/client').CreateAcpClientOptions['onSessionTitle']
+  readonly onAuthStatus?: import('../src/acp/client').CreateAcpClientOptions['onAuthStatus']
 }
 
 export interface TestClient {
@@ -93,6 +95,8 @@ export function createTestClient(options: TestClientOptions = {}): TestClient {
     spawner,
     logger: options.logger ?? silentLogger,
     askQuestion: options.askQuestion,
+    ...options.onSessionTitle === undefined ? {} : { onSessionTitle: options.onSessionTitle },
+    ...options.onAuthStatus === undefined ? {} : { onAuthStatus: options.onAuthStatus },
   })
   return { client, spawner }
 }

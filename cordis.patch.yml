@@ -1,8 +1,10 @@
 # Install this bridge as one bundle layer. Every backend is optional: a backend
-# whose CLI cannot be resolved still gets a preset (marked as unresolved) so it
-# is visible in the New Session picker; the first prompt then reports exactly
-# which command to install. Prefer absolute paths (`which codex-acp`) in Desktop
-# profiles, where the GUI process often inherits a narrower PATH than a shell.
+# whose CLI cannot be resolved still gets a preset whose description names the
+# install/sign-in command, so it is visible in the New Session picker before the
+# first prompt. Run `/acp-status` (any session) or open Settings → General →
+# ACP backends for the same guidance. Prefer absolute paths (`which codex-acp`)
+# in Desktop profiles, where the GUI process often inherits a narrower PATH than
+# a shell.
 - insert:
     - id: acp-bridge
       name: '@local/dsh-acp-bridge'
@@ -27,7 +29,7 @@
             idleTimeoutMs: 600000
             resume: auto
             resumeStrategy: resume-or-load-drop-replay
-            authHint: 'Run `codex login` in a terminal, or set CODEX_API_KEY / OPENAI_API_KEY in this backend env.'
+            authHint: 'Run `codex login` (or `codex login --device-auth`), or set CODEX_API_KEY / OPENAI_API_KEY in this backend env.'
 
           claude-code:
             enabled: true
@@ -44,7 +46,7 @@
             idleTimeoutMs: 600000
             resume: auto
             resumeStrategy: resume-or-load-drop-replay
-            authHint: 'Run `claude login` in a terminal, or set ANTHROPIC_API_KEY in this backend env.'
+            authHint: 'Run `claude auth login` (or `claude-agent-acp --cli auth login --claudeai`), or set ANTHROPIC_API_KEY / CLAUDE_CODE_OAUTH_TOKEN in this backend env.'
 
           antigravity:
             enabled: true
@@ -59,7 +61,7 @@
             idleTimeoutMs: 600000
             resume: auto
             resumeStrategy: resume-or-load-drop-replay
-            authHint: 'Run `agy` (or `agy acp --login`) once in a terminal, or set GEMINI_API_KEY in this backend env.'
+            authHint: 'Run `agy acp --login` (or `agy`) once in a terminal, or set GEMINI_API_KEY in this backend env.'
 
           opencode:
             enabled: true

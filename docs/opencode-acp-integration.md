@@ -4,7 +4,7 @@
 
 > 适用版本：OpenCode 2.x（`opencode acp`，ACP v1）+ dsh-acp-adapter `0.1.0` / DSH `0.2.2-rc.5`。  
 > **状态：OpenCode 已作为第四个后端内置。** `src/acp/presets.ts` 的 `BUILTIN_BACKENDS`、`cordis.patch.yml` 默认配置、client 图标和 smoke 目录都已包含 `opencode`；安装 OpenCode CLI 后无需额外配置即可在 preset / 模型选择器里看到 `OpenCode`。backend 配置仍可按 §2.2 覆盖（绝对路径、超时、resume 等）。  
-> **实测状态：** 本文的 OpenCode 协议行为来自 OpenCode 官方 ACP 文档（见 §9），并与 bridge 源码逐项对照；本机 PATH 未安装 `opencode`（仅有 `/Applications/OpenCode.app` 内的 `opencode-cli` v2.4.1），真实 ACP smoke 和 GUI 兼容性由用户按 §6 自测。
+> **实测状态：** 本文的 OpenCode 协议行为来自 OpenCode 官方 ACP 文档（见 §9），并与 bridge 源码逐项对照；本机 `opencode` 2.4.2 可启动 ACP probe，但回合中未观察到 `session_info_update.title`，标题走 `session/list` 回退。完整真实模型 smoke 和 GUI 兼容性仍按 §6 自测。
 
 ---
 
@@ -84,7 +84,7 @@ opencode models
     authHint: 'Run `opencode auth login` in a terminal first.'
 ```
 
-安装 OpenCode 后（`which opencode` 有输出）重启 DSH，即可在 New Session 的 preset 列表看到 `OpenCode`。CLI 未安装时 preset 仍会注册，描述标注 `not found on PATH`；首次发送会给出安装提示。
+安装 OpenCode 后（`which opencode` 有输出）重启 DSH，即可在 New Session 的 preset 列表看到 `OpenCode`。CLI 未安装时 preset 仍会注册，描述直接给出安装/登录命令；首次发送也会给出带命令的错误提示。
 
 字段说明：
 
@@ -168,7 +168,7 @@ spawn `opencode acp`
   → session/prompt
 ```
 
-CLI 未安装时，preset 仍会出现在列表里，描述带 “not found on PATH” 提示；首次发送会得到可操作的安装错误，而不是静默消失。
+CLI 未安装时，preset 仍会出现在列表里，描述直接给出安装/登录命令；首次发送会得到可操作的安装错误，而不是静默消失。
 
 ### 3.1 常规操作
 
@@ -183,7 +183,7 @@ CLI 未安装时，preset 仍会出现在列表里，描述带 “not found on P
 | 结构化提问 | OpenCode 的 `elicitation/create` 表单映射为 DSH 原生问答表单；`_custom` 补充字段折叠为原题的文本入口 |
 | 审批 | OpenCode 的 `session/request_permission` 映射为 DSH 审批弹窗 |
 
-会话标题由 bridge 本地生成（首条用户文本），**不会**把标题请求发给 OpenCode，也不会使用 OpenCode 自己的 session title。
+会话标题优先采用 ACP 的 `session_info_update.title`。OpenCode 2.4.2 实测没有在回合中推送标题，因此 bridge 会在首轮结束后做一次 `session/list` 回退；若 OpenCode 已在列表里持久化标题，DSH 会采用，否则保留本地首条用户文本标题。用户手动改名后，后端标题不再覆盖。也可以运行 `/acp-status` 查看安装/登录状态。
 
 ---
 
@@ -227,9 +227,9 @@ bridge 的实际使用情况：
 | `session/load` 回放 | 抑制 | 不重复显示历史 |
 | `available_commands_update` | 记录 debug，忽略 | OpenCode 的 `/compact` 等命令**不会**出现在 DSH 命令面板 |
 | `compaction_update` / `compaction_summary_chunk` | 忽略 | OpenCode 仍可在内部自动压缩；DSH 时间线不显示压缩卡片 |
-| `session_info_update`（`opencode/retry`） | 忽略 | 不显示 provider 重试横幅；只要有 update，prompt 超时计时会继续刷新 |
+| `session_info_update` | 记录 `title`；`_meta` 中的 `opencode/retry` 等扩展不影响 | 后端标题同步到 DSH；OpenCode 2.4.2 目前主要用它传 retry/compaction 元数据，不保证标题 |
 | 子会话（child session）的 `session/update` | 按父 prompt 的更新处理；工具卡片照常显示；不创建嵌套 DSH 会话 | 子 agent 的工具会出现，前缀/标题保留 OpenCode 的 `ses_child:` 标识 |
-| `session/list` / `session/delete` / `session/fork` | bridge 不调用 | DSH 的 fork 会创建**新的** OpenCode 会话，不复制源 ACP 上下文；archive 只 close，不 delete |
+| `session/list` / `session/delete` / `session/fork` | `session/list` 仅用于标题回退（首轮后 best-effort）；delete/fork 不调用 | DSH 的 fork 会创建**新的** OpenCode 会话，不复制源 ACP 上下文；archive 只 close，不 delete |
 | `additionalDirectories` | bridge 不发送 | OpenCode 默认只拿到会话 cwd；额外目录授权需在 OpenCode 自己的 config/permission 里处理 |
 | MCP over ACP | bridge 不转发 DSH 的 MCP server | OpenCode 使用自身目录 config 的 MCP；DSH 工具不会暴露给 OpenCode |
 | 图片 / embeddedContext | OpenCode 声明支持，bridge 按握手能力转发 | 图片和文件附件可用；单次附件上限 7 MiB（含 Base64/JSON 开销） |
@@ -303,7 +303,7 @@ OpenCode 要求：
 | OpenCode 压缩卡片 | 不显示；OpenCode 内部自动压缩仍工作 |
 | provider 重试 | 不显示重试横幅；只要 OpenCode 继续发 update，prompt 超时不会误杀 |
 | 子会话 | 工具/权限按父 prompt 处理；不会出现嵌套 DSH 会话树 |
-| OpenCode session title | 不使用；DSH 用本地确定性标题 |
+| OpenCode session title | `session_info_update.title` 优先；未推送时首轮后查询一次 `session/list` 回退；否则用本地标题 |
 
 ### 5.8 版本漂移
 
@@ -351,7 +351,7 @@ npx tsx test/acp-smoke/probe.mjs opencode \
 ### 6.2 DSH GUI 验收清单
 
 1. 新建会话，preset 选择 `OpenCode`；侧边栏出现 OpenCode 图标，悬停显示 `OpenCode`。
-2. 首轮消息能启动 `opencode acp`；assistant 文本/思考正常流式显示；标题由 DSH 本地生成。
+2. 首轮消息能启动 `opencode acp`；assistant 文本/思考正常流式显示；标题优先采用后端 `session_info_update.title`，未推送时首轮后 `session/list` 回退，最后保留 DSH 本地标题。
 3. 触发一次 OpenCode 工具调用：DSH 出现 `acp_tool` 工具卡片；完成后显示结果；DSH 不重复执行该命令。
 4. 触发一次权限请求：DSH 审批弹窗出现；允许 → OpenCode 继续；拒绝 → 回合取消/工具失败。
 5. 触发一次结构化提问：DSH 原生表单出现；提交后 OpenCode 继续；带 `_custom` 的字段可输入自定义文本。
@@ -380,7 +380,7 @@ npx tsx test/acp-smoke/probe.mjs opencode \
 | 现象 / 错误 | 可能原因 | 处理 |
 |---|---|---|
 | preset 不在列表 / `ACP_BINARY_NOT_FOUND` | `command` 不在 PATH，或 Desktop PATH 太窄 | 用 `which opencode` 的绝对路径；重启 DSH |
-| preset 描述带 “not found on PATH” | 启动时解析失败，但 preset 仍注册 | 安装 OpenCode 或修正 `command`；不需要删 preset |
+| preset 描述提示未安装 | 启动时解析失败，但 preset 仍注册 | 按描述或 `/acp-status` 安装 OpenCode，或修正 `command`；不需要删 preset |
 | `ACP_AUTH_REQUIRED` / `auth_required` | OpenCode 没有可用 provider 凭据 | 终端运行 `opencode auth login`；`opencode auth list` / `opencode models` 确认；检查 `authHint` |
 | `ACP_START_TIMEOUT` | 首次启动私有 server 较慢，或 OpenCode 在等交互 | 调大 `startupTimeoutMs`；先在终端跑一次 `opencode` 完成初始化；检查 stderr |
 | `ACP_PROTOCOL_ERROR` | stdout 被非协议输出污染（wrapper、npx 下载提示、shell rc 输出） | 用官方二进制/绝对路径，不要用 `npx` 包装；排障时用 `args: ['--print-logs', 'acp']` 把日志赶到 stderr |

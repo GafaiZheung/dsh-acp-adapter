@@ -23,6 +23,8 @@ import type {
 } from '@deepseek-ai/dsh-llm'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
+import { modelDescription } from './backend-guidance'
+import type { BackendReadiness } from './backend-guidance'
 import { BridgeError, isBridgeError, toLlmFailure } from './errors'
 import type { ResolvedBackend } from './config'
 import type { AcpSessionBinding } from './bindings'
@@ -34,6 +36,8 @@ export interface AdapterBridge {
   readonly providerName: string
   listBackends(): readonly ResolvedBackend[]
   backendForModel(model: string): ResolvedBackend | undefined
+  /** Executable readiness for model-list descriptions, when probed. */
+  readinessFor?(backendId: string): BackendReadiness | undefined
   bindingFor(sessionId: SessionId): AcpSessionBinding | undefined
   agentForSession(sessionId: SessionId): Agent | undefined
   attachmentStore?(): AttachmentFace | undefined
@@ -144,7 +148,7 @@ export class AcpLlmAdapter extends LlmAdapter {
       provider,
       id: backend.id,
       name: backend.label,
-      description: `External ACP agent CLI (${backend.command})`,
+      description: modelDescription(backend, this.bridge.readinessFor?.(backend.id)),
       ...this.modalities(backend.id),
     }))
   }
@@ -164,7 +168,7 @@ export class AcpLlmAdapter extends LlmAdapter {
       provider,
       id: backend.id,
       name: backend.label,
-      description: `External ACP agent CLI (${backend.command})`,
+      description: modelDescription(backend, this.bridge.readinessFor?.(backend.id)),
       ...this.modalities(backend.id),
     }
   }

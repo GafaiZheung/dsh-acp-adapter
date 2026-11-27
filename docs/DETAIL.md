@@ -17,7 +17,8 @@
 | 工具展示 | ACP `tool_call` → DSH `tool/call`（工具名固定 `acp_tool`，仅镜像不执行） |
 | 权限 | `session/request_permission` → `ctx.approval.request()`，严格 fail-closed |
 | 恢复 | `session/resume`（无回放）或 `session/load`（抑制回放）后继续对话；映射记录在插件自己的 storage domain |
-| 标题 | 本地确定性标题（首条用户文本），绝不发给 CLI |
+| 标题 | 优先采用后端 `session_info_update.title`；后端不推送时回退 `session/list`（best-effort），最后保留本地首条用户标题 |
+| 安装/登录引导 | 统一的 `BackendSetup` 元数据驱动 preset/模型描述、`/acp-status`、Settings 状态行和错误提示 |
 | 进程管理 | 每 DSH 会话一个 CLI 进程，懒启动、空闲回收、archived 立即关闭、stdin-EOF-first 4 级 teardown |
 
 ---
@@ -41,20 +42,25 @@ dsh plugin --profile <profile> add /absolute/path/to/dsh-acp-adapter
 
 ### 前置：安装并登录后端 CLI
 
+完整的分后端安装、登录、PATH、Keychain 和验证说明见 [后端安装与授权指南](backend-setup.md)。速查：
+
 ```bash
-npm install -g @agentclientprotocol/codex-acp      # 可执行文件 codex-acp
-npm install -g @agentclientprotocol/claude-agent-acp  # 可执行文件 claude-agent-acp
-# Antigravity CLI（agy）请按官方 Antigravity 文档安装
-# OpenCode 2.x：官方安装脚本，或 npm install -g @opencode/cli
-curl -fsSL https://opencode.ai/v2/install | bash   # 可执行文件 opencode
+npm install -g @agentclientprotocol/codex-acp          # codex-acp
+npm install -g @agentclientprotocol/claude-agent-acp   # claude-agent-acp
+curl -fsSL https://antigravity.google/cli/install.sh | bash  # agy
+curl -fsSL https://opencode.ai/v2/install | bash       # opencode 2.x
 ```
 
-- Codex：先执行 `codex login`（复用 `~/.codex/auth.json`），或在 backend `env` 中显式配置 `CODEX_API_KEY` / `OPENAI_API_KEY`。
-- Claude Code：先执行 `claude login`，或显式配置 `ANTHROPIC_API_KEY`。
-- Antigravity：先运行 `agy` / `agy acp --login`，或显式配置 `GEMINI_API_KEY`。
-- OpenCode：先执行 `opencode auth login`（凭据由 OpenCode 自己保存），然后用 `opencode models` 确认至少有一个可用模型。
+- Codex：`codex login`（或 `codex login --device-auth`），或在 backend `env` 配置 `CODEX_API_KEY` / `OPENAI_API_KEY`。
+- Claude Code：`claude auth login` 或 `claude-agent-acp --cli auth login --claudeai`；也可用 `ANTHROPIC_API_KEY` / `CLAUDE_CODE_OAUTH_TOKEN`。macOS GUI 读不到 Keychain 时优先用 backend `env` 显式 token。
+- Antigravity：`agy acp --login`（或交互式 `agy`），或配置 `GEMINI_API_KEY`。
+- OpenCode：`opencode auth login`，用 `opencode auth list` / `opencode models` 确认凭据和模型。
 
 **认证变量必须显式写在 backend `env` 里**：DSH 的 `ctx.subprocess` 会清洗父进程中匹配 `/KEY|PASSWORD|SECRET|TOKEN/i` 的变量和全部 `DSH_*` 变量；CLI 自身的登录态（`HOME` 保留）不受影响。
+
+### 状态检查
+
+插件启动时会解析每个启用后端的可执行文件，结果用于 preset/模型描述和 `/acp-status`。设置页的“ACP 后端”行提供同一份状态；“检测”会显式启动后端做 initialize，并在后端声明 `agentCapabilities.auth.status` 时读取登录状态。`/acp-status check [backend]` 等价于该深检。
 
 ---
 
@@ -66,7 +72,7 @@ curl -fsSL https://opencode.ai/v2/install | bash   # 可执行文件 opencode
 2. **模型选择器**：模型菜单里的 `ACP bridge` 分组 → 选具体后端模型（model id 就是后端 id）。即使没有选 ACP preset，插件也会在首轮自动 `ensureAttached`，无需额外操作。
 3. **Settings → Agent presets**：能看到自定义 preset 分组；默认项由 DSH 的 preset registry 管理，插件只注册身份、不改默认选择。
 
-未安装某个后端 CLI 时，它的 preset **仍会出现在列表里**（描述带 `not found on PATH` 提示）；发送消息会得到带安装命令的错误，而不是静默消失。安装 CLI 后重启 DSH 即可使用。
+未安装某个后端 CLI 时，它的 preset **仍会出现在列表里**，描述直接包含安装命令和登录命令；模型选择器描述会标注 `not installed`。发送消息仍会得到带安装命令的错误，而不是静默消失。安装 CLI 后重启 DSH 即可使用。也可以随时运行 `/acp-status`，或打开 Settings → General → ACP 后端查看状态。
 
 > Desktop 的 GUI 进程 PATH 往往比终端窄。若 `which codex-acp` 有输出但插件仍报找不到，请在 profile 的 `cordis.patch.yml` 中用绝对路径覆盖 `acp-bridge.config.backends.<id>.command`（`config` 整体替换，记得写全其他后端）。
 
@@ -90,7 +96,9 @@ curl -fsSL https://opencode.ai/v2/install | bash   # 可执行文件 opencode
 | `resume` | `auto` | `never` 表示每轮新上下文 |
 | `resumeStrategy` | `resume-or-load-drop-replay` | 无 `resume` 能力时是否用 `session/load` 并抑制回放 |
 | `authMethodId` | – | 需要主动 `authenticate` 时使用 |
-| `authHint` | 内置 | `ACP_AUTH_REQUIRED` 错误里的可操作提示 |
+| `authHint` | 内置 | `ACP_AUTH_REQUIRED`、状态行和 `/acp-status` 里的可操作登录提示 |
+| `installHint` | 内置 | 可执行文件找不到时显示的安装命令 |
+| `docsUrl` | 内置 | 状态/错误里的官方文档链接 |
 | `registerPresets` | `true` | 全局：是否注册 agent preset |
 | `maxConcurrentSessions` | `4` | 同时存活的 CLI 进程上限，超出时 `ACP_SESSION_LIMIT` |
 | `debug` | `false` | 详细日志 |
@@ -117,7 +125,7 @@ backend id 必须匹配 `^[a-z0-9-]+$`，preset id 不能重复。OpenCode 已�
 | backend | 真实命令 | ACP 版本 | resume | close | 认证 | 本机可用 |
 |---|---|---|---|---|---|---|
 | codex | `codex-acp`（桥接 `codex app-server`） | v1 | ✅ | ✅ | `codex login` / `CODEX_API_KEY` | 需安装 `codex-acp` |
-| claude-code | `claude-agent-acp` | v1（`CLAUDE_AGENT_ACP_PROTOCOL=v1`） | ✅ | ✅ | `claude login` / `ANTHROPIC_API_KEY` | 需安装 |
+| claude-code | `claude-agent-acp` | v1（`CLAUDE_AGENT_ACP_PROTOCOL=v1`） | ✅ | ✅ | `claude auth login` / `claude-agent-acp --cli auth login --claudeai` / `ANTHROPIC_API_KEY` | 需安装 |
 | antigravity | `agy acp` | v1 | ✅ | ✅ | `agy acp --login` / `GEMINI_API_KEY` | 需安装 `agy` |
 | opencode | `opencode acp` | v1 | ✅（声明） | ✅（声明） | `opencode auth login` | 需安装 OpenCode 2.x；本机仅 App 内置、PATH 未安装，待用户实测 |
 
@@ -152,6 +160,7 @@ ACP 后端独立管理系统提示词、历史和工具上下文。桥接层从 
 
 ### ACP 会话操作
 
+- `/acp-status` 可在任意会话运行；不带参数读取缓存，`refresh` 重新解析可执行文件，`check [backend]` 启动后端做 initialize 并读取可选 auth 状态。
 - `/acp-model` 和 `/acp-permissions` 使用后端确认的会话设置，适用于空闲回合。模型选项和权限模式由对应的 CLI 提供。
 - `/acp-pause` 保留 DSH 队列和历史，并结算活动回合。`/acp-resume` 唤醒队列。`/acp-interrupt 消息` 走取消后下一轮优先发送的路径。
 - ACP 表单模式的提问映射到 DSH 原生问答。取消关联回合时撤回表单，提交结果回传同一反向 RPC。用户答案不会作为单独的聊天消息写入历史。
@@ -160,6 +169,15 @@ ACP 后端独立管理系统提示词、历史和工具上下文。桥接层从 
 - OpenCode 的可选 `_custom` 字段通过后缀、标题和描述关联到原题，填入的文本使用同一道 DSH 问题的原生文本入口，并回传给 OpenCode 的 `_custom` 字段。单选时由 OpenCode 用文本替换所选选项，多选时追加到所选选项。
 - 图片需要该 ACP 连接支持 `image`。普通输入遇到后端不支持的附件时，会话显示发送错误。在 `/acp-interrupt` 中，附件预检发生在当前回合取消前。
 - 侧栏使用透明图标。Codex 使用带有终端符号的产品图形，Claude Code 使用 ACP Registry 的图形，Antigravity 使用 Google 发布的彩色与白色标志，OpenCode 使用其官方方形标记的浅色/深色变体。图标随 DSH 当前浅色或深色主题切换。 [Codex 图形来源](https://github.com/lobehub/lobe-icons/blob/master/packages/static-svg/icons/codex.svg) · [Claude Code 图标](https://github.com/agentclientprotocol/registry/blob/main/claude-acp/icon.svg) · [Antigravity 官方图标](https://antigravity.google/press) · [OpenCode](https://opencode.ai/)
+
+### 会话标题同步
+
+- ACP v1 的 `session_info_update.title` 是 agent → client 的稳定通知。`AcpNormalizer` 在普通回合和 `session/load` 回放期间都会读取标题；回放的其他内容仍然抑制。
+- Bridge 使用 DSH 的 `ctx.sessionTitle.rename()` 写入持久 `session/title` 事件。该 API 会规范化、截断并 pin 标题，因此 DSH 内建的标题生成不会随后覆盖后端标题。
+- 记录最近一次写入的 `eventSeq`：相同标题去重；如果当前标题来自用户且 eventSeq 不是 bridge 写入的那次，则判定为用户手动改名，后续后端标题不再覆盖。
+- 首次 prompt 结束后若没有收到标题推送，会尝试一次 `session/list`（2 秒后重试一次）匹配当前 ACP session id；这是 best-effort，覆盖只维护列表标题的后端（OpenCode 2.4.2 实测未推送标题）。
+- 用户手动改名时，如果后端声明 `sessionCapabilities.title`，Bridge 在进程存活时调用 `session/set_title`；没有 live client 时把标题挂起，下次握手/打开会话时发送。不支持该能力的后端直接跳过，不强行调用。
+- Codex ACP 2.12.0 已实测推送标题并声明 `session/set_title`；Claude Agent ACP 0.99.1+ 的源码确认会转发/生成标题；Antigravity 1.5.17 二进制包含标题更新；OpenCode 走 `session/list` 回退。
 
 ---
 
@@ -177,14 +195,16 @@ ACP 后端独立管理系统提示词、历史和工具上下文。桥接层从 
 
 | 现象 | 处理 |
 |---|---|
+| 不确定哪个后端未安装/未登录 | 运行 `/acp-status`，或打开 Settings → General → ACP 后端；不要等到选 preset 后报错 |
 | preset 选择器里没有后端 | 该后端 `command` 解析失败（启动日志有 warning）。安装 CLI 或改绝对路径后重启 |
-| `ACP_BINARY_NOT_FOUND` | `which <command>`；Desktop 应用 PATH 通常比终端窄，建议绝对路径 |
-| `ACP_AUTH_REQUIRED` | 按错误里的 `authHint` 登录，或在 backend `env` 显式配置 API key |
+| `ACP_BINARY_NOT_FOUND` | 按错误中的安装命令；`which <command>`；Desktop 应用 PATH 通常比终端窄，建议绝对路径 |
+| `ACP_AUTH_REQUIRED` | 按错误里的 `authHint` 登录，或在 backend `env` 显式配置 API key；`/acp-status check` 可提前发现 |
 | `ACP_START_TIMEOUT` | CLI 版本不兼容或启动过慢；检查 stderr 尾部诊断 |
 | `ACP_PROTOCOL_ERROR` | CLI 吐了非法 JSON（常见于用 `npx` 包装：npx 的下载提示破坏 NDJSON）。安装固定二进制 |
 | `ACP_RESUME_UNAVAILABLE` | 后端不支持 resume/load；下一轮开启新 CLI 上下文（DSH 历史仍在） |
 | `ACP_SESSION_LIMIT` | 调大 `maxConcurrentSessions` 或关闭其他 ACP 会话 |
 | 会话没有图标 | 图标只对 ACP preset 会话出现；刷新页面确认 `projectionValues.acp` 存在 |
+| 后端标题没有出现在侧边栏 | 后端可能只维护 `session/list` 标题；首轮后等 2–5 秒。OpenCode 2.4.2 不一定推送 `session_info_update`。用户手动改名后后端标题会停止覆盖 |
 | 轮次卡住/无响应 | 运行 `debug: true` 查看协议帧与 stderr 尾部；取消应 3 秒内结束 turn |
 
 ---
@@ -193,9 +213,9 @@ ACP 后端独立管理系统提示词、历史和工具上下文。桥接层从 
 
 完整命令、通过/跳过项、真实 CLI 版本与 capability 快照见 [`test/acp-smoke/RESULTS.md`](../test/acp-smoke/RESULTS.md)。分层命令：
 
-1. **Layer 1**：`pnpm run test:unit` — `src/acp/` 纯逻辑 + Host 适配层单测（132）。
-2. **Layer 2**：`pnpm run test:contract` — `StdioAcpClient` × `test/fake-acp.mjs` 覆盖 T1–T16，含无孤儿进程断言与 ACP SDK schema 出站校验（27）。
-3. **Layer 3**：`pnpm run test:layer3` — 隔离 `DSH_HOME` 中的真实 DSH host（base+headless 组合 + 测试 preset registry/approval answerer/driver），51 项检查全部通过（空 preset、roster、`agent.model.select()`、pre-tool approval、标准事件、replay、archive/dispose、storage 持久化、真实 profile 未改动）。
+1. **Layer 1**：`pnpm run test:unit` — `src/acp/` 纯逻辑 + Host 适配层单测（161）。
+2. **Layer 2**：`pnpm run test:contract` — `StdioAcpClient` × `test/fake-acp.mjs` 覆盖 T1–T16 + 标题/auth 契约，含无孤儿进程断言与 ACP SDK schema 出站校验（39）。
+3. **Layer 3**：`pnpm run test:layer3` — 隔离 `DSH_HOME` 中的真实 DSH host（base+headless 组合 + 测试 preset registry/approval answerer/driver），73 项检查全部通过（空 preset、roster、`agent.model.select()`、pre-tool approval、标准事件、replay、archive/dispose、storage 持久化、真实 profile 未改动）。
 4. **Layer 4**：`npx tsx test/acp-smoke/smoke.mjs [backend…]` — S0–S8 真实 backend smoke；`probe.mjs` 为单 backend 快速探针。
 
 ### 实测发现（已在实现中处理）

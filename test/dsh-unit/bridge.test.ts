@@ -17,6 +17,7 @@ interface Services {
   approval?: unknown
   storageDomain?: unknown
   subprocess?: unknown
+  sessionTitle?: unknown
 }
 
 function fakeContext(services: Services) {
@@ -280,5 +281,78 @@ describe('ACP settings and connection lifetime', () => {
       })
       expect(methods()).toEqual(['initialize', 'session/options'])
     } finally { await binding.dispose() }
+  })
+})
+
+describe('ACP backend session titles', () => {
+  function titleFixture() {
+    let seq = 0
+    let current: {
+      title: string
+      eventSeq: number
+      updatedAt: number
+      messageSeqs: number[]
+      source: { kind: string }
+    } | undefined
+    const rename = vi.fn((_session: unknown, title: string) => {
+      current = {
+        title: title.trim(),
+        eventSeq: ++seq,
+        updatedAt: Date.now(),
+        messageSeqs: [],
+        source: { kind: 'user' },
+      }
+      return current
+    })
+    const service = {
+      get: () => current,
+      rename,
+    }
+    const { bridge, agents } = build({ services: { sessionTitle: service } })
+    return { bridge, agents, rename, title: () => current, setUserTitle: (title: string) => {
+      current = { title, eventSeq: ++seq, updatedAt: Date.now(), messageSeqs: [], source: { kind: 'user' } }
+    } }
+  }
+
+  it('adopts a backend title, de-duplicates it, and stops after a user rename', async () => {
+    const fixture = titleFixture()
+    await fixture.bridge.start()
+    const fake = createFakeAgent({ sessionId: 'sess_title', agentPreset: 'acp-codex' })
+    fixture.agents.push(fake.agent)
+    fixture.bridge.applyBackendTitle(fake.agent, 'Backend title')
+    expect(fixture.title()?.title).toBe('Backend title')
+    fixture.bridge.applyBackendTitle(fake.agent, 'Backend title')
+    expect(fixture.rename).toHaveBeenCalledTimes(1)
+
+    fixture.setUserTitle('My title')
+    fixture.bridge.applyBackendTitle(fake.agent, 'Backend title 2')
+    expect(fixture.title()?.title).toBe('My title')
+    expect(fixture.rename).toHaveBeenCalledTimes(1)
+    await fixture.bridge.dispose()
+  })
+
+  it('forwards a user title to the live binding and ignores its own title event', async () => {
+    const fixture = titleFixture()
+    await fixture.bridge.start()
+    const fake = createFakeAgent({ sessionId: 'sess_title_sync', provider: 'acp', model: 'codex' })
+    fixture.agents.push(fake.agent)
+    const binding = await fixture.bridge.ensureAttached('sess_title_sync' as never, backend())
+    expect(binding).toBeDefined()
+    const sync = vi.spyOn(binding!, 'syncTitle').mockResolvedValue(undefined)
+    fixture.bridge.onSessionTitleEvent(
+      { id: 'sess_title_sync' as never },
+      { seq: 99, data: { title: 'User title', source: { kind: 'user' }, messageSeqs: [] } },
+    )
+    expect(sync).toHaveBeenCalledWith('User title')
+    // The bridge's own rename event is filtered by the recorded event sequence.
+    fixture.bridge.applyBackendTitle(fake.agent, 'Backend title')
+    const applied = fixture.title()
+    expect(applied?.title).toBe('Backend title')
+    fixture.bridge.onSessionTitleEvent(
+      { id: 'sess_title_sync' as never },
+      { seq: applied?.eventSeq ?? -1, data: { title: 'Backend title', source: { kind: 'user' }, messageSeqs: [] } },
+    )
+    expect(sync).toHaveBeenCalledTimes(1)
+    await fixture.bridge.dispose()
   })
 })

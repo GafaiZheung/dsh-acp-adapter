@@ -11,7 +11,7 @@
  *   validated against `@agentclientprotocol/sdk`'s `schema.json` (the SDK is a
  *   devDependency only; it never enters the plugin runtime).
  */
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { AcpError, type AcpEvent, type StdioAcpClient } from '../../src/acp/index'
 import {
   autoRespond,
@@ -535,5 +535,59 @@ describe('lifecycle', () => {
     const { client } = createTestClient({ command: '/nonexistent/dsh-acp-binary', args: [] })
     live.push({ client, spawner: createTestClient().spawner })
     await expect(client.initialize(new AbortController().signal)).rejects.toMatchObject({ code: 'ACP_BINARY_NOT_FOUND' })
+  })
+})
+
+describe('ACP session titles and authentication state', () => {
+  it('delivers a backend session_info_update title without treating it as transcript text', async () => {
+    const titles: Array<{ sessionId: string; title: string }> = []
+    const { client, spawner } = createTestClient({ onSessionTitle: update => titles.push(update) })
+    live.push({ client, spawner })
+    const signal = new AbortController().signal
+    await client.initialize(signal)
+    const { acpSessionId } = await client.newSession({ cwd: process.cwd(), signal })
+    const events = await consumePrompt(client, acpSessionId, { text: '/scenario session-title' })
+    expect(promptText(events)).toContain('ok')
+    expect(titles).toContainEqual({ sessionId: acpSessionId, title: 'Backend generated title' })
+    assertOutboundParamsValid(spawner.messages, ['initialize', 'session/new', 'session/prompt'])
+  })
+
+  it('falls back to session/list when the backend does not push a title', async () => {
+    const titles: Array<{ sessionId: string; title: string }> = []
+    const { client, spawner } = createTestClient({
+      env: { FAKE_ACP_CAPS: '{"sessionCapabilities":{"resume":{},"close":{},"list":{}}}' },
+      onSessionTitle: update => titles.push(update),
+    })
+    live.push({ client, spawner })
+    const signal = new AbortController().signal
+    await client.initialize(signal)
+    const { acpSessionId } = await client.newSession({ cwd: process.cwd(), signal })
+    await consumePrompt(client, acpSessionId, { text: '/scenario list-title' })
+    await vi.waitFor(() => expect(titles).toContainEqual({ sessionId: acpSessionId, title: 'List generated title' }))
+    expect(spawner.messages.some(message => message.raw['method'] === 'session/list')).toBe(true)
+  })
+
+  it('sends session/set_title only when the capability is advertised', async () => {
+    const caps = '{"sessionCapabilities":{"resume":{},"close":{},"title":{}}}'
+    const { client, spawner } = createTestClient({ env: { FAKE_ACP_CAPS: caps } })
+    live.push({ client, spawner })
+    const signal = new AbortController().signal
+    const initialize = await client.initialize(signal)
+    expect(initialize.capabilities.title).toBe(true)
+    const { acpSessionId } = await client.newSession({ cwd: process.cwd(), signal })
+    await client.setSessionTitle?.({ sessionId: acpSessionId, title: 'User title', signal })
+    expect(spawner.messages.some(message => message.raw['method'] === 'session/set_title')).toBe(true)
+  })
+
+  it('reads ACP auth/status when the agent advertises it', async () => {
+    const { client, spawner } = createTestClient({ env: { FAKE_ACP_CAPS: '{"auth":{"status":{}}}' } })
+    live.push({ client, spawner })
+    const initialize = await client.initialize(new AbortController().signal)
+    expect(initialize.authStatus).toEqual({
+      state: 'authenticated',
+      accounts: [{ label: 'Fake account', active: true }],
+    })
+    expect(client.authStatus?.state).toBe('authenticated')
+    expect(spawner.messages.some(message => message.raw['method'] === 'auth/status')).toBe(true)
   })
 })

@@ -21,7 +21,7 @@ import type {} from '@deepseek-ai/dsh-workspace'
 import { Config, resolveConfig } from './config'
 import type { BridgeConfig } from './config'
 import { AcpBridgeService } from './bridge'
-import { registerAcpComposerRemote } from './composer'
+import { registerAcpRemotes } from './remotes'
 import { ACP_TOOL_NAME } from './tools'
 
 export const name = 'acp-bridge'
@@ -57,7 +57,7 @@ export async function apply(ctx: Context, config: BridgeConfig): Promise<void> {
 
   // 3. Projection + backend presets (probe CLIs; skip missing ones with a warning).
   await bridge.start()
-  registerAcpComposerRemote(ctx, bridge)
+  registerAcpRemotes(ctx, bridge)
 
   // 4. Session lifecycle.
   ctx.on('agent/created', (payload) => {
@@ -75,6 +75,7 @@ export async function apply(ctx: Context, config: BridgeConfig): Promise<void> {
   })
   ctx.on('session/event', (session, event) => {
     if (event.type === 'model/selection') bridge.onModelSelected(session.id)
+    if (event.type === 'session/title') bridge.onSessionTitleEvent(session, event)
   })
   ctx.on('agent/pre-step', (step, next) => bridge.beforeStep(step.agent, step, step.messages, next), { prepend: true })
   ctx.on('system-prompt/assemble', async (_assembly, context, next) => {

@@ -26,6 +26,7 @@ export {
 } from './presets'
 export type { BuiltinBackendTemplate, IconKey } from './presets'
 export {
+  authStatusResponseSchema,
   contentBlockSchema,
   initializeResultSchema,
   newSessionResultSchema,
@@ -34,6 +35,7 @@ export {
   promptResultSchema,
   requestPermissionParamsSchema,
   resumeSessionResultSchema,
+  sessionListResultSchema,
   sessionUpdateEnvelopeSchema,
   toolCallSchema,
 } from './wire-schema'
@@ -46,6 +48,10 @@ export type {
   SessionUpdateEnvelope,
 } from './wire-schema'
 export type {
+  AcpAuthAccount,
+  AcpAuthMethod,
+  AcpAuthState,
+  AcpAuthStatus,
   AcpClient,
   AcpEvent,
   AcpInitializeResult,
@@ -55,6 +61,8 @@ export type {
   AcpProcessHandle,
   AcpProcessSpawner,
   AcpSessionInfo,
+  AcpSessionInfoUpdate,
+  AcpSessionListItem,
   AcpSpawnSpec,
   AcpToolUpdateStatus,
   BackendSpec,

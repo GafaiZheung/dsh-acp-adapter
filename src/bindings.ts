@@ -31,6 +31,7 @@ import {
 import type { StdioAcpClient } from './acp/client'
 import type { AcpSessionOption } from './acp/interaction'
 import type {
+  AcpAuthStatus,
   AcpClient,
   AcpEvent,
   AcpLogger,
@@ -41,6 +42,7 @@ import type {
   DshApprovalOutcome,
 } from './acp/types'
 import { AcpEventQueue } from './acp/event-queue'
+import { toBackendSpec } from './config'
 import type { ResolvedBackend } from './config'
 import { ACP_TOOL_NAME } from './tools'
 import type { AcpToolArguments, AcpToolResult } from './tools'
@@ -77,6 +79,10 @@ export interface BindingOptions {
   /** Called whenever this binding starts or stops holding a live process. */
   readonly onClientStateChange: () => void
   readonly onImageCapability?: (supported: boolean) => void
+  /** Backend-pushed session title (already de-duplicated by the ACP client). */
+  readonly onSessionTitle?: (title: string) => void
+  /** Backend authentication state from initialize, auth/status, or updates. */
+  readonly onAuthStatus?: (status: AcpAuthStatus) => void
 }
 
 interface PendingTool {
@@ -103,6 +109,10 @@ export class AcpSessionBinding {
   private readonly maxConcurrentSessions: number
   private readonly onClientStateChange: () => void
   private readonly onImageCapability: BindingOptions['onImageCapability']
+  private readonly onSessionTitle: BindingOptions['onSessionTitle']
+  private readonly onAuthStatus: BindingOptions['onAuthStatus']
+  private authStatusValue: AcpAuthStatus | undefined
+  private pendingTitle: string | undefined
   private client: StdioAcpClient | undefined
   private openingClient: Promise<StdioAcpClient> | undefined
   private openingSession: Promise<StdioAcpClient> | undefined
@@ -140,6 +150,8 @@ export class AcpSessionBinding {
     this.maxConcurrentSessions = options.maxConcurrentSessions
     this.onClientStateChange = options.onClientStateChange
     this.onImageCapability = options.onImageCapability
+    this.onSessionTitle = options.onSessionTitle
+    this.onAuthStatus = options.onAuthStatus
     const record = this.storage.get(String(this.sessionId))
     if (record?.backend === options.backend.id && record.cwd === options.cwd) {
       this.acpSessionId = record.acpSessionId
@@ -190,6 +202,45 @@ export class AcpSessionBinding {
   /** Current ACP session id, when one exists. */
   get acpSessionIdValue(): string | undefined {
     return this.acpSessionId
+  }
+
+  /** Last authentication status reported on this connection. */
+  get authStatus(): AcpAuthStatus | undefined {
+    return this.authStatusValue
+  }
+
+  /**
+   * Forward an explicit DSH user title to ACP when the backend advertises
+   * `session/set_title`. Without a live session the title stays pending until
+   * the next connection/session setup; unsupported backends drop it.
+   */
+  async syncTitle(title: string): Promise<void> {
+    const normalized = title.trim()
+    if (normalized === '') return
+    this.pendingTitle = normalized
+    const client = this.sessionClient
+    if (client === undefined || this.acpSessionId === undefined) return
+    await this.flushPendingTitle(client)
+  }
+
+  private async flushPendingTitle(client: AcpClient): Promise<void> {
+    const title = this.pendingTitle
+    if (title === undefined || this.acpSessionId === undefined) return
+    if (client.handshake?.capabilities.title !== true || client.setSessionTitle === undefined) {
+      this.pendingTitle = undefined
+      return
+    }
+    try {
+      const controller = new AbortController()
+      await client.setSessionTitle({
+        sessionId: this.acpSessionId,
+        title,
+        signal: controller.signal,
+      })
+      if (this.pendingTitle === title) this.pendingTitle = undefined
+    } catch (error) {
+      this.logger.debug?.(`ACP: could not set the backend session title: ${errorMessage(error)}`)
+    }
   }
 
   /** Exposed for diagnostics/tests. */
@@ -575,21 +626,7 @@ export class AcpSessionBinding {
     const diagnosticId = randomUUID().slice(0, 8)
     this.diagnosticId = diagnosticId
     const client = createAcpClient({
-      backend: {
-        id: this.backend.id,
-        label: this.backend.label,
-        command: this.backend.command,
-        args: this.backend.args,
-        ...Object.keys(this.backend.env).length === 0 ? {} : { env: this.backend.env },
-        ...this.backend.authMethodId === undefined ? {} : { authMethodId: this.backend.authMethodId },
-        ...this.backend.authHint === undefined ? {} : { authHint: this.backend.authHint },
-        ...this.backend.startupTimeoutMs === undefined ? {} : { startupTimeoutMs: this.backend.startupTimeoutMs },
-        ...this.backend.sessionSetupTimeoutMs === undefined ? {} : { sessionSetupTimeoutMs: this.backend.sessionSetupTimeoutMs },
-        ...this.backend.promptTimeoutMs === undefined ? {} : { promptTimeoutMs: this.backend.promptTimeoutMs },
-        ...this.backend.cancelGraceMs === undefined ? {} : { cancelGraceMs: this.backend.cancelGraceMs },
-        resume: this.backend.resume,
-        resumeStrategy: this.backend.resumeStrategy,
-      },
+      backend: toBackendSpec(this.backend),
       cwd: this.cwd,
       spawner: this.spawner,
       logger: this.logger,
@@ -597,10 +634,19 @@ export class AcpSessionBinding {
         const outcome = error === undefined ? 'ok' : isAcpError(error) ? error.code : 'failed'
         this.logger.debug?.(`ACP setup ${diagnosticId} backend=${this.backend.id} phase=${phase} elapsedMs=${elapsed} outcome=${outcome}`)
       },
+      ...this.onSessionTitle === undefined ? {} : {
+        onSessionTitle: update => this.onSessionTitle?.(update.title),
+      },
+      ...this.onAuthStatus === undefined ? {} : {
+        onAuthStatus: status => {
+          this.authStatusValue = status
+          this.onAuthStatus?.(status)
+        },
+      },
       ...(questions === undefined ? {} : {
         askQuestion: (question, signal) => askAcpQuestion(questions, this.agent, this.backend.label, question, signal, error => {
           const code = typeof error === 'object' && error !== null && 'code' in error ? String(error.code) : 'UNKNOWN'
-          if (code !== 'ASK_CANCELLED') this.logger.warn(`ACP: question surface declined the request (${code})`)
+          if (code !== 'ASK_CANCELLED') this.logger.warn(`ACP question surface declined the request (${code})`)
         }),
       }),
     })
@@ -609,6 +655,10 @@ export class AcpSessionBinding {
     try {
       const capabilities = await client.initialize(signal)
       this.onImageCapability?.(capabilities.promptCapabilities?.image === true)
+      if (capabilities.authStatus !== undefined) {
+        this.authStatusValue = capabilities.authStatus
+        this.onAuthStatus?.(capabilities.authStatus)
+      }
       signal.throwIfAborted()
       this.assertAvailable()
       this.scheduleIdleRecycle()
@@ -647,6 +697,7 @@ export class AcpSessionBinding {
       this.connectionSignal(client)
       this.sessionClient = client
       this.scheduleIdleRecycle()
+      await this.flushPendingTitle(client)
       return client
     } catch (error) {
       if (isAcpError(error)) error.diagnosticId ??= diagnosticId

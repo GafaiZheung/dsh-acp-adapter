@@ -69,6 +69,7 @@ const state = {
   model: 'small',
   mode: 'ask',
   effort: 'low',
+  title: undefined,
   exiting: false,
 }
 
@@ -184,7 +185,7 @@ function toolContentText(value) {
 function defaultCaps() {
   return {
     loadSession: true,
-    sessionCapabilities: { resume: {}, close: {}, list: {} },
+    sessionCapabilities: { resume: {}, close: {} },
     promptCapabilities: { image: false, audio: false, embeddedContext: false },
   }
 }
@@ -220,6 +221,16 @@ function scenarioName(textValue) {
 }
 
 const scenarios = {
+  async 'session-title'(h) {
+    sendUpdate({ sessionUpdate: 'session_info_update', title: 'Backend generated title' })
+    h.text('ok')
+    h.finish('end_turn')
+  },
+  async 'list-title'(h) {
+    state.title = 'List generated title'
+    h.text('ok')
+    h.finish('end_turn')
+  },
   async 'reasoning-context'(h) {
     const size = state.model === 'small' ? 100_000 : 200_000
     sendUpdate({ sessionUpdate: 'usage_update', used: size / 4, size })
@@ -647,6 +658,30 @@ async function handleRequest(id, method, params) {
     case 'session/close':
       respond(id, {})
       return
+    case 'session/set_title': {
+      if (CAPS_RAW === undefined || CAPS_RAW === '') return respondError(id, -32601, 'Method not found')
+      let caps
+      try { caps = JSON.parse(CAPS_RAW) } catch { return respondError(id, -32601, 'Method not found') }
+      if (caps?.sessionCapabilities?.title === undefined) return respondError(id, -32601, 'Method not found')
+      state.title = typeof params?.title === 'string' ? params.title : state.title
+      marker(`set-title:${String(state.title)}`)
+      respond(id, { title: state.title ?? '' })
+      return
+    }
+    case 'session/list': {
+      respond(id, {
+        sessions: [{
+          sessionId: state.sessionId ?? 'sess_fake',
+          cwd: params?.cwd ?? process.cwd(),
+          ...state.title === undefined ? {} : { title: state.title },
+        }],
+      })
+      return
+    }
+    case 'auth/status': {
+      respond(id, { state: process.env.FAKE_ACP_AUTH_STATE ?? 'authenticated', accounts: [{ label: 'Fake account', active: true }] })
+      return
+    }
     case 'session/prompt': {
       state.promptCount += 1
       state.activePrompt = { id }

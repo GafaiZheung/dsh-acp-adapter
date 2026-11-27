@@ -2,6 +2,7 @@
   "name": "@local/dsh-acp-bridge",
   "version": "0.1.0",
   "private": true,
+  "description": "Use external ACP agent CLIs (Codex, Claude Code, Antigravity, OpenCode) as normal DSH sessions.",
   "type": "module",
   "exports": {
     ".": "./index.js",

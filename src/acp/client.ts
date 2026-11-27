@@ -23,6 +23,7 @@ import { PermissionGate } from './permission-gate'
 import { boundedRawInput, ToolCallTracker, truncateUtf8 } from './tool-tracker'
 import { AcpTransport } from './transport'
 import type {
+  AcpAuthStatus,
   AcpClient,
   AcpContextUsage,
   AcpEvent,
@@ -33,15 +34,18 @@ import type {
   AcpProcessSpawner,
   AcpPromptBlock,
   AcpSessionInfo,
+  AcpSessionListItem,
   BackendSpec,
 } from './types'
 import {
+  authStatusResponseSchema,
   initializeResultSchema,
   newSessionResultSchema,
   parseWith,
   promptResultSchema,
   requestPermissionParamsSchema,
   resumeSessionResultSchema,
+  sessionListResultSchema,
 } from './wire-schema'
 import type { JsonRpcId, RequestPermissionParams } from './wire-schema'
 
@@ -84,6 +88,10 @@ export interface CreateAcpClientOptions {
   /** Override the advertised client identity (diagnostics/tests). */
   readonly clientInfo?: { readonly name: string; readonly title?: string; readonly version: string }
   readonly askQuestion?: (question: AcpQuestion, signal: AbortSignal) => Promise<AcpQuestionDecision>
+  /** Backend-pushed `session_info_update.title`. */
+  readonly onSessionTitle?: (update: { sessionId: string; title: string }) => void
+  /** Authentication state from initialize, `auth/status`, or status updates. */
+  readonly onAuthStatus?: (status: AcpAuthStatus) => void
 }
 
 interface PromptContext {
@@ -107,6 +115,8 @@ interface Capabilities {
   readonly resume: boolean
   readonly close: boolean
   readonly load: boolean
+  readonly list: boolean
+  readonly title: boolean
 }
 
 type ClientState = 'new' | 'starting' | 'ready' | 'closing' | 'closed'
@@ -124,13 +134,19 @@ export class StdioAcpClient implements AcpClient {
   private readonly permissionGate: PermissionGate
   private readonly normalizer: AcpNormalizer
   private readonly askQuestion: CreateAcpClientOptions['askQuestion']
+  private readonly onSessionTitle: CreateAcpClientOptions['onSessionTitle']
+  private readonly onAuthStatus: CreateAcpClientOptions['onAuthStatus']
   private sessionConfig: { options: readonly unknown[]; modes?: unknown; models?: unknown } = { options: [] }
   private reportedContext?: { sessionId: string; usage: AcpContextUsage }
   private state: ClientState = 'new'
   private transport: AcpTransport | undefined
   private peer: JsonRpcPeer | undefined
   private initializeResult: AcpInitializeResult | undefined
-  private capabilities: Capabilities = { resume: false, close: false, load: false }
+  private capabilities: Capabilities = { resume: false, close: false, load: false, list: false, title: false }
+  private authStatusValue: AcpAuthStatus | undefined
+  private titleSeen = false
+  private titleSyncStarted = false
+  private titleSyncTimer: ReturnType<typeof setTimeout> | undefined
   /** Whether the agent advertises `session/resume` directly (load is a separate fallback). */
   private directResume = false
   private sessionId: string | undefined
@@ -148,6 +164,8 @@ export class StdioAcpClient implements AcpClient {
     this.label = options.backend.label
     this.clientInfo = options.clientInfo ?? ACP_CLIENT_INFO
     this.askQuestion = options.askQuestion
+    this.onSessionTitle = options.onSessionTitle
+    this.onAuthStatus = options.onAuthStatus
     this.timeouts = {
       resolveTimeoutMs: options.backend.resolveTimeoutMs ?? ACP_TIMEOUT_DEFAULTS.resolveTimeoutMs,
       startupTimeoutMs: options.backend.startupTimeoutMs ?? ACP_TIMEOUT_DEFAULTS.startupTimeoutMs,
@@ -173,6 +191,10 @@ export class StdioAcpClient implements AcpClient {
           this.sessionConfig.modes = { ...this.sessionConfig.modes, currentModeId: mode }
         }
       },
+      onSessionInfo: (sessionId, title) => {
+        this.titleSeen = true
+        this.onSessionTitle?.({ sessionId, title })
+      },
     })
   }
 
@@ -189,6 +211,11 @@ export class StdioAcpClient implements AcpClient {
   /** The initialize result after a successful handshake. */
   get handshake(): AcpInitializeResult | undefined {
     return this.initializeResult
+  }
+
+  /** Last observed authentication status, when the agent reports it. */
+  get authStatus(): AcpAuthStatus | undefined {
+    return this.authStatusValue
   }
 
   /** Capability facts derived from `initialize`. */
@@ -312,6 +339,58 @@ export class StdioAcpClient implements AcpClient {
       `${this.label}: this CLI advertises neither session/resume nor session/load; a new CLI context will be created`,
       { recoverable: true },
     )
+  }
+
+  /** Set a title on the backend; only advertised via `sessionCapabilities.title`. */
+  async setSessionTitle(input: {
+    sessionId: string
+    title: string
+    signal: AbortSignal
+  }): Promise<void> {
+    await this.ensureStarted(input.signal)
+    if (!this.capabilities.title) return
+    const peer = this.requirePeer()
+    try {
+      await measureSetup('session/title', () => peer.request('session/set_title', {
+        sessionId: input.sessionId,
+        title: input.title,
+      }, {
+        timeoutMs: this.timeouts.sessionSetupTimeoutMs,
+        signal: input.signal,
+        timeoutCode: 'ACP_TIMEOUT',
+        label: 'session/set_title',
+      }), this.traceSetup)
+    } catch (error) {
+      if (error instanceof JsonRpcRemoteError && (error.code === -32601 || error.code === -32602)) {
+        this.logger?.debug(`${this.label}: session/set_title is not supported by this agent`)
+        return
+      }
+      throw this.mapRpcError(error, 'options')
+    }
+  }
+
+  /** List backend sessions; only advertised via `sessionCapabilities.list`. */
+  async listSessions(input: {
+    cwd?: string
+    signal: AbortSignal
+  }): Promise<readonly AcpSessionListItem[]> {
+    await this.ensureStarted(input.signal)
+    if (!this.capabilities.list) return []
+    const result = await this.requirePeer().request('session/list', {
+      ...input.cwd === undefined ? {} : { cwd: input.cwd },
+    }, {
+      timeoutMs: this.timeouts.sessionSetupTimeoutMs,
+      signal: input.signal,
+      timeoutCode: 'ACP_TIMEOUT',
+      label: 'session/list',
+    })
+    const parsed = parseWith(sessionListResultSchema, result, `${this.label} session/list`)
+    return parsed.sessions.map(session => ({
+      sessionId: session.sessionId,
+      ...session.cwd === undefined ? {} : { cwd: session.cwd },
+      ...typeof session.title !== 'string' || session.title.trim() === '' ? {} : { title: session.title.trim() },
+      ...typeof session.updatedAt !== 'string' ? {} : { updatedAt: session.updatedAt },
+    }))
   }
 
   // ------------------------------------------------------------------- prompt
@@ -444,6 +523,8 @@ export class StdioAcpClient implements AcpClient {
         args: this.backend.args,
         cwd: this.cwd,
         ...this.backend.env === undefined ? {} : { env: this.backend.env },
+        ...this.backend.installHint === undefined ? {} : { installHint: this.backend.installHint },
+        ...this.backend.docsUrl === undefined ? {} : { docsUrl: this.backend.docsUrl },
       },
       timeouts: {
         resolveTimeoutMs: this.timeouts.resolveTimeoutMs,
@@ -517,12 +598,18 @@ export class StdioAcpClient implements AcpClient {
       resume: strategy === 'resume-only' ? resumeCapability : resumeCapability || loadCapability,
       close: closeCapability,
       load: strategy === 'resume-only' ? false : loadCapability,
+      list: supportsCapability(sessionCapabilities.list),
+      title: supportsCapability(sessionCapabilities.title),
     }
+    const authStatusCapability = agentCapabilities.auth?.status !== undefined
     this.initializeResult = {
       protocolVersion: String(parsed.protocolVersion),
       capabilities: {
         resume: this.capabilities.resume,
         permissions: true,
+        list: this.capabilities.list,
+        title: this.capabilities.title,
+        authStatus: authStatusCapability,
       },
       ...(agentCapabilities.promptCapabilities === undefined ? {} : { promptCapabilities: {
         image: agentCapabilities.promptCapabilities['image'] === true,
@@ -532,6 +619,9 @@ export class StdioAcpClient implements AcpClient {
         id: method.id,
         name: method.name ?? method.id,
         ...method.description === undefined ? {} : { description: method.description },
+        ...method.type === undefined ? {} : { type: method.type },
+        ...method.args === undefined ? {} : { args: method.args },
+        ...method.env === undefined ? {} : { env: method.env },
       })) },
       ...parsed.agentInfo === undefined ? {} : { agentInfo: {
         name: parsed.agentInfo.name,
@@ -557,6 +647,44 @@ export class StdioAcpClient implements AcpClient {
         }
       }
     }
+
+    if (authStatusCapability) {
+      try {
+        const status = parseWith(authStatusResponseSchema, await measureSetup('initialize',
+          () => peer.request('auth/status', {}, {
+            timeoutMs: this.timeouts.sessionSetupTimeoutMs,
+            signal,
+            label: 'auth/status',
+          }), this.traceSetup), `${this.label} auth/status`)
+        this.acceptAuthStatus(status, 'initialize')
+      } catch (error) {
+        // Authentication state is advisory; a failed query never blocks the session.
+        this.logger?.debug(`${this.label}: auth/status query failed: ${errorMessage(error)}`)
+      }
+    }
+  }
+
+  private acceptAuthStatus(value: unknown, source: 'initialize' | 'update'): void {
+    const parsed = authStatusResponseSchema.safeParse(
+      typeof value === 'object' && value !== null && 'authStatus' in value
+        ? (value as { authStatus: unknown }).authStatus
+        : value,
+    )
+    if (!parsed.success) return
+    const status: AcpAuthStatus = {
+      state: parsed.data.state,
+      ...parsed.data.accounts === undefined ? {} : {
+        accounts: parsed.data.accounts.map(account => ({
+          label: account.label,
+          ...account.description == null ? {} : { description: account.description },
+          ...account.active == null ? {} : { active: account.active },
+        })),
+      },
+    }
+    this.authStatusValue = status
+    if (this.initializeResult !== undefined) this.initializeResult.authStatus = status
+    this.logger?.debug(`${this.label}: auth status (${source}): ${status.state}`)
+    this.onAuthStatus?.(status)
   }
 
   private createPromptContext(sessionId: string, signal: AbortSignal): PromptContext {
@@ -667,6 +795,7 @@ export class StdioAcpClient implements AcpClient {
         })
       }
       ctx.queue.push({ type: 'done', stopReason: parsed.stopReason })
+      this.scheduleTitleFromList()
     } catch (error) {
       const acpError = isAcpError(error) ? error : new AcpError('ACP_PROTOCOL_ERROR', `${this.label}: malformed prompt response: ${errorMessage(error)}`)
       tracker.settleAll('failed', acpError.message)
@@ -674,6 +803,46 @@ export class StdioAcpClient implements AcpClient {
     } finally {
       this.finishPrompt(ctx)
     }
+  }
+
+  /**
+   * Best-effort title recovery for agents that expose titles in `session/list`
+   * but never push `session_info_update.title` (observed with OpenCode 2.4.2).
+   * Runs once per connection after the first prompt, with one delayed retry so
+   * asynchronous title generation has a chance to land.
+   */
+  private scheduleTitleFromList(): void {
+    if (this.titleSyncStarted || this.titleSeen || !this.capabilities.list || this.sessionId === undefined) return
+    this.titleSyncStarted = true
+    queueMicrotask(() => { void this.syncTitleFromList(0) })
+  }
+
+  private async syncTitleFromList(attempt: number): Promise<void> {
+    if (this.state === 'closed' || this.state === 'closing' || this.titleSeen || this.sessionId === undefined) return
+    try {
+      const controller = new AbortController()
+      const timer = setTimeout(() => controller.abort(new Error('session/list timed out')), 5_000)
+      timer.unref?.()
+      try {
+        const sessions = await this.listSessions({ cwd: this.cwd, signal: controller.signal })
+        const match = sessions.find(session => session.sessionId === this.sessionId)
+        if (match?.title !== undefined && match.title !== '') {
+          this.titleSeen = true
+          this.onSessionTitle?.({ sessionId: this.sessionId, title: match.title })
+          return
+        }
+      } finally {
+        clearTimeout(timer)
+      }
+    } catch (error) {
+      this.logger?.debug(`${this.label}: session/list title lookup failed: ${errorMessage(error)}`)
+    }
+    if (attempt >= 1 || this.titleSeen) return
+    this.titleSyncTimer = setTimeout(() => {
+      this.titleSyncTimer = undefined
+      void this.syncTitleFromList(attempt + 1)
+    }, 2_000)
+    this.titleSyncTimer.unref?.()
   }
 
   private failPrompt(ctx: PromptContext, error: unknown): void {
@@ -729,6 +898,10 @@ export class StdioAcpClient implements AcpClient {
   private async runClose(): Promise<void> {
     if (this.state === 'closed') return
     this.state = 'closing'
+    if (this.titleSyncTimer !== undefined) {
+      clearTimeout(this.titleSyncTimer)
+      this.titleSyncTimer = undefined
+    }
     this.permissionGate.cancelAll()
     const ctx = this.activePrompt
     if (ctx !== undefined) this.beginPromptCancellation(ctx)
@@ -783,6 +956,10 @@ export class StdioAcpClient implements AcpClient {
         if (ctx?.sessionId === sessionId) this.refreshPromptTimeout(ctx)
         return
       }
+      case 'auth/status_update':
+      case '_auth/status_update':
+        this.acceptAuthStatus(params, 'update')
+        return
       case '$/cancel_request': {
         if (typeof params !== 'object' || params === null || !('requestId' in params)) return
         const { requestId } = params
@@ -973,6 +1150,7 @@ export class StdioAcpClient implements AcpClient {
         {
           phase,
           label: this.label,
+          command: this.backend.command,
           ...this.backend.authHint === undefined ? {} : { authHint: this.backend.authHint },
           ...this.initializeResult?.authMethods === undefined ? {} : { authMethods: this.initializeResult.authMethods },
           ...this.stderrTail() === '' ? {} : { stderrTail: this.stderrTail() },

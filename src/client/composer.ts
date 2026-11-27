@@ -101,7 +101,7 @@ const RETRY_SETTINGS = 'acp-settings:retry'
 const DEFAULT_MODE_PREVIEW = 'acp-settings:default-preview'
 const CONTEXT_REFRESH_MS = 1000
 const readRunning = (snapshot: { running: boolean }) => snapshot.running
-const composerRemote = composerRemoteWith((_kind, typeSymbol) => ({
+export const composerRemote = composerRemoteWith((_kind, typeSymbol) => ({
   // The client uses JSON transport metadata. The Host owns input validation.
   mode: 'strict', typeSymbol, create: () => ({ parse: value => value }),
 }))
@@ -248,7 +248,10 @@ class ComposerState {
       const label = code === 'ACP_AUTH_REQUIRED'
         ? this.t?.('acpComposerAuthRequired') ?? 'Sign in to this ACP backend, then retry'
         : this.t?.('acpComposerSettingsError') ?? 'Could not load ACP model and permission settings'
-      result = failure(`${label} (${[phase, rpcCode ?? code, id].filter(Boolean).join(' · ')})`)
+      const detail = result.value.problem.message?.trim()
+      result = failure(detail === undefined || detail === ''
+        ? `${label} (${[phase, rpcCode ?? code, id].filter(Boolean).join(' · ')})`
+        : `${label}\n${detail}\n(${[phase, rpcCode ?? code, id].filter(Boolean).join(' · ')})`)
     }
     if (result.ok) {
       if (settings?.model?.currentValue !== result.value.model?.currentValue) this.pressure = undefined
@@ -374,14 +377,8 @@ function withAcpModels(native: ModelDirectory, state: ComposerState): ModelDirec
 const noSubscribe = () => () => {}
 const noSettings = () => INITIAL
 
-export async function registerComposerControls(ctx: ClientContextLike & ComposerContext, React: ReactFace, locale: string): Promise<void> {
-  await ctx.remote.$mount(composerRemote)
-  ctx.inject?.([`remote.${composerNamespace}`], child => {
-    attachComposerControls(child, child.remote[composerNamespace], React, locale)
-  })
-}
-
-function attachComposerControls(ctx: ClientContextLike & ComposerContext, remote: ComposerRemote, React: ReactFace, locale: string): void {
+export function registerComposerControls(ctx: ClientContextLike & ComposerContext, React: ReactFace, locale: string): void {
+  const remote = ctx.remote[composerNamespace]
   const states = new WeakMap<Binding, ComposerState>()
   const lifetime = new AbortController()
   const stateFor = (id: string) => {

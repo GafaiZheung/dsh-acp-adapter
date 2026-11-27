@@ -17,7 +17,7 @@ export const ACP_ERROR_CODES = [
 ] as const
 
 export type AcpErrorCode = (typeof ACP_ERROR_CODES)[number]
-export type AcpSetupPhase = 'resolve' | 'spawn' | 'initialize' | 'authenticate' | 'session/options' | 'session/new' | 'session/resume' | 'session/load'
+export type AcpSetupPhase = 'resolve' | 'spawn' | 'initialize' | 'authenticate' | 'session/options' | 'session/title' | 'session/new' | 'session/resume' | 'session/load'
 export type AcpSetupTrace = (phase: AcpSetupPhase, durationMs: number, error?: unknown) => void
 
 export interface AcpErrorOptions {
@@ -136,8 +136,14 @@ export type RpcErrorPhase =
 export interface MapJsonRpcErrorContext {
   readonly phase: RpcErrorPhase
   readonly label: string
+  readonly command?: string
   readonly authHint?: string
-  readonly authMethods?: readonly { readonly id: string; readonly name: string }[]
+  readonly authMethods?: readonly {
+    readonly id: string
+    readonly name: string
+    readonly type?: string
+    readonly args?: readonly string[]
+  }[]
   readonly stderrTail?: string
 }
 
@@ -153,10 +159,14 @@ export function mapJsonRpcError(
       context.authMethods && context.authMethods.length > 0
         ? ` Available auth methods: ${context.authMethods.map((m) => m.name || m.id).join(', ')}.`
         : ''
+    const terminal = context.authMethods
+      ?.filter(method => method.type === 'terminal' && method.args !== undefined && method.args.length > 0)
+      .map(method => `\`${context.command ?? method.id} ${method.args?.join(' ') ?? ''}\``) ?? []
+    const terminalHint = terminal.length === 0 ? '' : ` Terminal sign-in: ${terminal.join(' or ')}.`
     const hint = context.authHint ? ` ${context.authHint}` : ''
     return new AcpError(
       'ACP_AUTH_REQUIRED',
-      `${context.label} requires authentication: ${message}.${hint}${methods}`,
+      `${context.label} requires authentication: ${message}.${hint}${methods}${terminalHint}`,
       {
         recoverable: false,
         jsonRpcCode: code,

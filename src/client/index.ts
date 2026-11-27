@@ -15,8 +15,12 @@ import en from '../../locale/en.json'
 import zh from '../../locale/zh.json'
 import icons from './assets/provider-icons.json'
 import { createToolCard } from './tool-card'
-import { registerComposerControls } from './composer'
+import { composerRemote, registerComposerControls } from './composer'
+import { statusRemote, registerStatusControls } from './status'
 import type { ComposerContext, NativeSlotEntry } from './composer'
+import type { StatusContext } from './status'
+import { composerNamespace } from '../composer-contract'
+import { statusNamespace } from '../status-contract'
 
 export const PLUGIN_ID = '@local/dsh-acp-bridge'
 export const LOCALE_NAMESPACE = 'acpBridge'
@@ -45,7 +49,7 @@ interface ReactLike {
   useSyncExternalStore<T>(subscribe: (notify: () => void) => () => void, getSnapshot: () => T): T
 }
 
-interface TranslateSeat {
+export interface TranslateSeat {
   (key: string, params?: Record<string, string | number>): string
 }
 
@@ -72,7 +76,7 @@ export interface ClientContextLike {
     bind?(namespace: string): TranslateSeat
   }
   effect?(body: () => () => void, label?: string): unknown
-  inject?(services: readonly string[], apply: (ctx: ClientContextLike & ComposerContext) => void): void
+  inject?(services: readonly string[], apply: (ctx: ClientContextLike & ComposerContext & StatusContext) => void): void
 }
 
 function pickStrings(source: Record<string, unknown>): Record<string, string> {
@@ -131,12 +135,15 @@ export function createComponents(React: ReactLike): {
         'data-acp-backend': info.backend ?? 'generic',
       },
       React.createElement('path', {
-        d: 'M6.2 4.1v2.7m3.6-2.7v2.7M5.2 6.8h5.6v1.4a2.8 2.8 0 0 1-5.6 0zm2.8 4.2v1.7',
+        d: 'M5.4 3.9 2.6 8l2.8 4.1M10.6 3.9 13.4 8l-2.8 4.1M6.4 8h1.2M8.4 8h1.2',
         fill: 'none',
         stroke: 'currentColor',
         strokeWidth: 1.5,
         strokeLinecap: 'round',
         strokeLinejoin: 'round',
+      }),
+      React.createElement('circle', {
+        cx: 8, cy: 8, r: 1.35, fill: 'currentColor',
       }),
     )
   }
@@ -207,9 +214,19 @@ export function createApply(requireFn: (id: string) => unknown): (ctx: ClientCon
       locale: LOCALE_NAMESPACE,
     }, createToolCard(React, ctx)))
 
-    ctx.inject?.(['sessions', 'conversation', 'remote', 'modelDirectories'], child => {
-      void registerComposerControls(child, React, LOCALE_NAMESPACE).catch(error => {
-        console.error('ACP: could not attach the native model and permission selectors', error)
+    ctx.inject?.(['remote'], child => {
+      void child.remote.$mount({
+        package: PLUGIN_ID,
+        descriptors: [...composerRemote.descriptors, ...statusRemote.descriptors],
+      }).then(() => {
+        child.inject?.(['sessions', 'conversation', 'modelDirectories', `remote.${composerNamespace}`], composer => {
+          registerComposerControls(composer, React, LOCALE_NAMESPACE)
+        })
+        child.inject?.([`remote.${statusNamespace}`], status => {
+          registerStatusControls(status, React, LOCALE_NAMESPACE)
+        })
+      }).catch(error => {
+        console.error('ACP: could not mount the composer and backend status remotes', error)
       })
     })
   }

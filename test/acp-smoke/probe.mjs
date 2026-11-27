@@ -59,6 +59,7 @@ async function main() {
         events: summarizeEvents(result.events),
         toolStarts: result.toolStarts,
         permissions: result.permissions,
+        contextUsage: client.contextUsage ?? null,
         done: result.done,
         error: result.error,
         elapsedMs: result.elapsedMs,

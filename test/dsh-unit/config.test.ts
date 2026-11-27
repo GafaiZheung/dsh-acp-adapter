@@ -78,7 +78,7 @@ describe('resolveConfig', () => {
       icon: 'opencode',
       presetId: 'acp-opencode',
       startupTimeoutMs: 30_000,
-      authHint: 'Run `opencode auth login` in a terminal first.',
+      authHint: 'Run `opencode auth login`.',
     })
   })
 

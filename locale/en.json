@@ -1,7 +1,9 @@
 {
   "title": "ACP Bridge",
-  "description": "Use external ACP agent CLIs (Codex, Claude Code, Antigravity) as normal DSH sessions, with a per-backend sidebar icon.",
+  "description": "Use external ACP agent CLIs (Codex, Claude Code, Antigravity, OpenCode) as normal DSH sessions, with a per-backend sidebar icon.",
   "meta": {
+    "title": "ACP Bridge",
+    "description": "Connect Codex CLI, Claude Code, Antigravity, OpenCode, and other ACP agents to DSH. Install and sign in to the backend CLI, then pick its preset in New Session; run /acp-status to check installation and sign-in state.",
     "detail": "docs/DETAIL.md"
   },
   "acpIconTitle": "ACP · {label}",
@@ -19,5 +21,25 @@
   "acpComposerAuthRequired": "Sign in to the ACP backend, then retry",
   "acpComposerBackendDefault": "Backend default",
   "acpComposerPaused": "ACP session paused",
-  "acpComposerRetry": "Retry"
+  "acpComposerRetry": "Retry",
+  "acpStatusTitle": "ACP backends",
+  "acpStatusDescription": "Install and sign in to external ACP CLIs. Run /acp-status in any session for the same details.",
+  "acpStatusCheck": "Check",
+  "acpStatusChecking": "Checking…",
+  "acpStatusRefresh": "Refresh executables",
+  "acpStatusNotChecked": "Not checked yet",
+  "acpStatusReadyCount": "ready",
+  "acpStatusMissingCount": "not installed",
+  "acpStatusFailedCount": "failed",
+  "acpStatusLoginCount": "need sign-in",
+  "acpStatusReady": "Ready",
+  "acpStatusMissing": "Not installed",
+  "acpStatusFailed": "Startup failed",
+  "acpStatusUnknown": "Not checked",
+  "acpStatusAuthenticated": "Signed in",
+  "acpStatusUnauthenticated": "Sign-in required",
+  "acpStatusNotRequired": "No sign-in required",
+  "acpStatusInstall": "Install",
+  "acpStatusLogin": "Sign in",
+  "acpStatusRunCheck": "Run Check to read sign-in state"
 }

@@ -1,8 +1,9 @@
 import { Context } from '@deepseek-ai/cordis'
+import type { TypertRemoteContribution } from '@deepseek-ai/dsh-typert-protocol'
 import { describe, expect, it, vi } from 'vitest'
 import type { AcpSessionOption } from '../../src/acp/interaction'
 import type { AcpBridgeService } from '../../src/bridge'
-import { registerAcpComposerRemote } from '../../src/composer'
+import { registerAcpRemotes } from '../../src/remotes'
 import type { ComposerSettings } from '../../src/composer-contract'
 import { createFakeAgent } from './fixtures'
 
@@ -32,8 +33,9 @@ describe('ACP composer catalog', () => {
         }
       },
     } as unknown as AcpBridgeService
-    ctx.provide('typert', { register: () => () => {} } as unknown as Context['typert'])
-    registerAcpComposerRemote(ctx, bridge)
+    const register = vi.fn((_contribution: { invocations: TypertRemoteContribution['descriptors'] }) => () => {})
+    ctx.provide('typert', { register } as unknown as Context['typert'])
+    registerAcpRemotes(ctx, bridge)
     const service = await vi.waitFor(() => {
       const remote = ctx.get('acpComposer', false)
       expect(remote).toBeDefined()
@@ -42,6 +44,11 @@ describe('ACP composer catalog', () => {
         select(agent: typeof first, backend: string, change: { category: 'model'; value: string }, signal: AbortSignal): Promise<ComposerSettings>
       }
     })
+    expect(register).toHaveBeenCalledTimes(1)
+    expect(register.mock.calls[0]?.[0].invocations.map(item => `${item.namespace}/${item.method}`).sort()).toEqual([
+      'acpComposer/contextUsage', 'acpComposer/list', 'acpComposer/select', 'acpStatus/check', 'acpStatus/list', 'acpStatus/refresh',
+    ])
+    expect(ctx.get('acpStatus', false)).toBeDefined()
     const signal = new AbortController().signal
 
     expect((await service.list(first, 'fake', false, signal)).source).toBe('discovery')

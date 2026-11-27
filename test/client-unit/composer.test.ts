@@ -51,14 +51,8 @@ describe('ACP native composer integration', () => {
     let registration: Record<string, unknown> = {}
     type Element = { type: unknown; props: Record<string, unknown> }
     let render: (props: Record<string, unknown>) => Element
-    let mounted = false
-    let dependencies: string[] = []
     const ctx = {
       effect: (callback: () => unknown) => callback(),
-      inject: (services: string[], callback: (child: unknown) => void) => {
-        dependencies = services
-        callback(ctx)
-      },
       slots: {
         entries: () => [entry],
         subscribe: () => () => {},
@@ -72,21 +66,13 @@ describe('ACP native composer integration', () => {
       locale: { bind: () => (key: string) => key },
       sessions: { scope: () => scope, binding: () => binding },
       modelDirectories,
-      remote: {
-        $mount: async () => { mounted = true },
-        get acpComposer() {
-          if (!mounted || !dependencies.includes('remote.acpComposer')) {
-            throw new Error('cannot get property "remote.acpComposer" without inject')
-          }
-          return { list, select, contextUsage }
-        },
-      },
+      remote: { acpComposer: { list, select, contextUsage } },
     } as unknown as Parameters<typeof registerComposerControls>[0]
     const react = {
       createElement: (type: unknown, props: Record<string, unknown>) => ({ type, props }),
       useSyncExternalStore: <T>(_subscribe: unknown, read: () => T) => read(),
     }
-    await registerComposerControls(ctx, react, 'acpBridge')
+    registerComposerControls(ctx, react, 'acpBridge')
     const directory = ctx.modelDirectories.directoryFor('session')
     const inject = registration.inject as (sessionId: string) => Record<string, unknown>
     const props = { sessionId: 'session', ...inject('session'), useProjection: () => 'original' }

@@ -1,10 +1,32 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none"
-     stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"
-     role="img" aria-label="ACP Bridge">
-  <!-- Two agent brackets joined by a bridge: the plugin connects an external ACP CLI to DSH. -->
-  <path d="M7 5.5 L3.5 10.5 L7 15.5" />
-  <path d="M17 5.5 L20.5 10.5 L17 15.5" />
-  <path d="M8.5 10.5 H15.5" />
-  <path d="M10.5 8.5 H13.5" />
-  <path d="M10.5 12.5 H13.5" />
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-labelledby="acp-bridge-icon-title">
+  <title id="acp-bridge-icon-title">ACP Bridge</title>
+  <defs>
+    <linearGradient id="acp-bg" x1="18" y1="10" x2="112" y2="120" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#172554"/>
+      <stop offset="0.54" stop-color="#1d4ed8"/>
+      <stop offset="1" stop-color="#0891b2"/>
+    </linearGradient>
+    <linearGradient id="acp-bridge" x1="48" y1="64" x2="80" y2="64" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#a5f3fc"/>
+      <stop offset="0.5" stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#67e8f9"/>
+    </linearGradient>
+    <radialGradient id="acp-glow" cx="0.32" cy="0.18" r="0.82">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.28"/>
+      <stop offset="0.52" stop-color="#ffffff" stop-opacity="0.06"/>
+      <stop offset="1" stop-color="#ffffff" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+
+  <rect x="6" y="6" width="116" height="116" rx="28" fill="url(#acp-bg)"/>
+  <rect x="6.75" y="6.75" width="114.5" height="114.5" rx="27.25" fill="url(#acp-glow)" stroke="#ffffff" stroke-opacity="0.16" stroke-width="1.5"/>
+
+  <!-- Two agent brackets joined by a bridge. Explicit colors keep the tile
+       readable when DSH renders the SVG through an <img> data URL. -->
+  <path d="M46 39 L30 64 L46 89" fill="none" stroke="#ffffff" stroke-width="7.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M82 39 L98 64 L82 89" fill="none" stroke="#ffffff" stroke-width="7.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M50 64 H58" fill="none" stroke="url(#acp-bridge)" stroke-width="5.5" stroke-linecap="round"/>
+  <path d="M70 64 H78" fill="none" stroke="url(#acp-bridge)" stroke-width="5.5" stroke-linecap="round"/>
+  <circle cx="64" cy="64" r="6.2" fill="#ffffff"/>
+  <circle cx="64" cy="64" r="2.6" fill="#0c4a6e"/>
 </svg>

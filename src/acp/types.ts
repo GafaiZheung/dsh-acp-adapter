@@ -74,6 +74,40 @@ export type AcpEvent =
     }
   | { type: 'error'; code: string; message: string }
 
+export type AcpAuthState = 'authenticated' | 'unauthenticated' | 'not_required' | 'unknown'
+
+export interface AcpAuthAccount {
+  readonly label: string
+  readonly description?: string
+  readonly active?: boolean
+}
+
+export interface AcpAuthStatus {
+  readonly state: AcpAuthState
+  readonly accounts?: readonly AcpAuthAccount[]
+}
+
+export interface AcpSessionInfoUpdate {
+  readonly sessionId: string
+  readonly title: string
+}
+
+export interface AcpSessionListItem {
+  readonly sessionId: string
+  readonly cwd?: string
+  readonly title?: string
+  readonly updatedAt?: string
+}
+
+export interface AcpAuthMethod {
+  readonly id: string
+  readonly name: string
+  readonly description?: string
+  readonly type?: string
+  readonly args?: readonly string[]
+  readonly env?: Readonly<Record<string, string>>
+}
+
 export interface AcpInitializeResult {
   protocolVersion: string
   capabilities: {
@@ -81,8 +115,12 @@ export interface AcpInitializeResult {
     permissions?: boolean
     plans?: boolean
     usage?: boolean
+    list?: boolean
+    title?: boolean
+    authStatus?: boolean
   }
-  authMethods?: readonly { id: string; name: string; description?: string }[]
+  authMethods?: readonly AcpAuthMethod[]
+  authStatus?: AcpAuthStatus
   agentInfo?: { name: string; title?: string; version: string }
   promptCapabilities?: { image: boolean; embeddedContext: boolean }
 }
@@ -117,6 +155,25 @@ export interface AcpClient {
   cancel(sessionId: string): Promise<void>
 
   respondPermission(requestId: string, decision: string | AcpPermissionDecision): void
+
+  /** Last authentication status observed on this connection, when the agent advertises it. */
+  readonly authStatus?: AcpAuthStatus
+
+  /** Latest initialize handshake. */
+  readonly handshake?: AcpInitializeResult
+
+  /** Client-set title, only when `capabilities.title` is advertised. */
+  setSessionTitle?(input: {
+    sessionId: string
+    title: string
+    signal: AbortSignal
+  }): Promise<void>
+
+  /** Session discovery, only when `capabilities.list` is advertised. */
+  listSessions?(input: {
+    cwd?: string
+    signal: AbortSignal
+  }): Promise<readonly AcpSessionListItem[]>
 
   close(): Promise<void>
 
@@ -168,6 +225,10 @@ export interface BackendSpec {
   readonly env?: Readonly<Record<string, string>>
   readonly authMethodId?: string
   readonly authHint?: string
+  /** Install command(s) appended to ACP_BINARY_NOT_FOUND diagnostics. */
+  readonly installHint?: string
+  /** Official documentation URL appended to diagnostics/status. */
+  readonly docsUrl?: string
   readonly startupTimeoutMs?: number
   readonly sessionSetupTimeoutMs?: number
   /** Maximum time without a session update, excluding waits for user input. Zero disables it. */

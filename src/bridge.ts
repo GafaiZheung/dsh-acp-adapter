@@ -11,21 +11,36 @@ import type { Agent, PreStepDecision, SessionStartSource } from '@deepseek-ai/ds
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { ProjectionHandle } from '@deepseek-ai/dsh-session-projection'
+import type { SessionTitleService, SessionTitleSnapshot } from '@deepseek-ai/dsh-session-title'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import type { ApprovalOutcome } from '@deepseek-ai/dsh-user-approval/types'
 import type {} from '@deepseek-ai/dsh-workspace'
 import { createDshProcessSpawner } from './acp/dsh-spawner'
+import { createAcpClient } from './acp/client'
 import type { AcpLogger, AcpProcessSpawner } from './acp/types'
 import { normalizeIconKey } from './acp/presets'
 import type { AcpStepInput, AdapterBridge } from './adapter'
 import { AcpLlmAdapter } from './adapter'
+import {
+  backendMissingWarning,
+  formatStatusSnapshot,
+  probeBackend,
+  statusView,
+} from './backend-guidance'
+import type {
+  BackendAuthStatus,
+  BackendReadiness,
+  BackendStatusSnapshot,
+  ExecutableProbeLike,
+  GuidanceBackend,
+} from './backend-guidance'
 import type { ApprovalFace, AcpSessionBinding } from './bindings'
 import { AcpSessionBinding as Binding } from './bindings'
+import { describeEmptyBackends, toBackendSpec } from './config'
 import type { ResolvedBackend, ResolvedConfig } from './config'
-import { describeEmptyBackends } from './config'
 import { BridgeError } from './errors'
 import { AcpPresetRegistrar } from './presets'
-import type { AgentPresetRegistryLike, ExecutableProbe } from './presets'
+import type { AgentPresetRegistryLike } from './presets'
 import { createAcpProjectionDefinition } from './projections'
 import type { AcpProjectionState } from './projections'
 import { createAcpTool } from './tools'
@@ -57,7 +72,7 @@ interface SessionProjectionFace {
 }
 
 /** Subprocess face. */
-interface SubprocessFace extends ExecutableProbe {
+interface SubprocessFace extends ExecutableProbeLike {
   spawn: Parameters<typeof createDshProcessSpawner>[0]['spawn']
 }
 
@@ -87,6 +102,11 @@ export class AcpBridgeService implements AdapterBridge {
   private readonly approval: ApprovalFace | undefined
   private readonly workingDirectory: WorkingDirectoryFace | undefined
   private readonly landingClient = new AbortController()
+  private readonly readiness = new Map<string, BackendReadiness>()
+  private readonly authStatuses = new Map<string, BackendAuthStatus>()
+  private readonly agentVersions = new Map<string, string>()
+  private readonly appliedTitles = new Map<string, { title: string; eventSeq: number }>()
+  private readonly applyingBackendTitle = new Set<string>()
   private presetRegistrar: AcpPresetRegistrar | undefined
   private projectionHandle: ProjectionHandle<AcpProjectionState> | undefined
   private started = false
@@ -135,12 +155,120 @@ export class AcpBridgeService implements AdapterBridge {
     return this.backends
   }
 
+  /** Executable readiness for one backend, when it has been probed. */
+  readinessFor(backendId: string): BackendReadiness | undefined {
+    return this.readiness.get(backendId)
+  }
+
+  /** Re-resolve every enabled backend executable (no CLI handshake). */
+  async refreshReadiness(): Promise<void> {
+    const probe = this.ctx.get('subprocess', false) as ExecutableProbeLike | undefined
+    const results = await Promise.all(this.backends.map(async (backend) => {
+      const readiness = await probeBackend(probe, backend, { env: backend.env })
+      return [backend.id, readiness] as const
+    }))
+    for (const [id, readiness] of results) {
+      this.readiness.set(id, readiness)
+      const backend = this.backendById.get(id)
+      if (backend === undefined) continue
+      if (readiness.status === 'ready') {
+        this.logger.debug?.(`acp-bridge: backend ${id} resolved to ${readiness.resolvedPath ?? backend.command}`)
+      } else {
+        this.logger.warn(backendMissingWarning(backend, readiness))
+      }
+    }
+  }
+
+  /** Current status snapshot consumed by `/acp-status` and the Settings row. */
+  statusSnapshot(): BackendStatusSnapshot {
+    const checkedAt = Math.max(0, ...[...this.readiness.values()].map(item => item.checkedAt))
+    return {
+      checkedAt,
+      backends: this.backends.map(backend => statusView(
+        backend as GuidanceBackend,
+        this.readiness.get(backend.id),
+        this.authStatuses.get(backend.id),
+        this.agentVersions.get(backend.id),
+      )),
+    }
+  }
+
+  /** Human-readable `/acp-status` output. */
+  formatStatus(): string {
+    return formatStatusSnapshot(this.statusSnapshot())
+  }
+
+  /**
+   * Start each selected backend (initialize only) to verify the install and,
+   * when advertised, read its authentication status. This explicitly spawns
+   * CLIs, so it is only reachable from `/acp-status check` and the Settings
+   * "Check" button.
+   */
+  async checkBackends(backendId: string | undefined, signal: AbortSignal): Promise<void> {
+    const selected = backendId === undefined || backendId === '' || backendId === 'all'
+      ? this.backends
+      : this.backends.filter(backend => backend.id === backendId)
+    for (const backend of selected) {
+      signal.throwIfAborted()
+      const controller = new AbortController()
+      const timer = setTimeout(
+        () => controller.abort(new Error('backend check timed out')),
+        (backend.startupTimeoutMs ?? 20_000) + 5_000,
+      )
+      timer.unref?.()
+      const lifetime = AbortSignal.any([signal, controller.signal])
+      const previous = this.readiness.get(backend.id)
+      const client = createAcpClient({
+        backend: toBackendSpec(backend),
+        cwd: process.cwd(),
+        spawner: this.spawner,
+        logger: this.logger,
+      })
+      try {
+        const handshake = await client.initialize(lifetime)
+        this.readiness.set(backend.id, {
+          status: 'ready',
+          ...previous?.resolvedPath === undefined ? {} : { resolvedPath: previous.resolvedPath },
+          checkedAt: Date.now(),
+        })
+        if (handshake.agentInfo?.version !== undefined) {
+          this.agentVersions.set(backend.id, handshake.agentInfo.version)
+        }
+        let auth = handshake.authStatus ?? client.authStatus
+        // Codex reports `unknown` first and pushes `_auth/status_update` right
+        // after the initialize response. Give that push a short window before
+        // closing the probe connection; it is advisory and bounded.
+        if (auth?.state === 'unknown' && lifetime.aborted === false) {
+          const deadline = Date.now() + 750
+          while (client.authStatus?.state === 'unknown' && Date.now() < deadline && !lifetime.aborted) {
+            await new Promise(resolve => setTimeout(resolve, 50))
+          }
+          auth = client.authStatus ?? auth
+        }
+        if (auth !== undefined) {
+          this.authStatuses.set(backend.id, { ...auth, checkedAt: Date.now(), source: 'probe' })
+        }
+      } catch (error) {
+        this.readiness.set(backend.id, {
+          status: 'error',
+          ...previous?.resolvedPath === undefined ? {} : { resolvedPath: previous.resolvedPath },
+          error: message(error),
+          checkedAt: Date.now(),
+        })
+      } finally {
+        clearTimeout(timer)
+        await client.close().catch(() => {})
+      }
+    }
+  }
+
   /** Register the projection + presets and bind already-live ACP agents (no spawn). */
   async start(): Promise<void> {
     if (this.started) return
     this.started = true
     await this.storage.open()
     if (this.backends.length === 0) this.logger.warn(`acp-bridge: ${describeEmptyBackends()}`)
+    await this.refreshReadiness()
 
     const projections = this.ctx.get('sessionProjections', false) as SessionProjectionFace | undefined
     if (projections === undefined) {
@@ -170,11 +298,11 @@ export class AcpBridgeService implements AdapterBridge {
     this.ctx.inject?.(['commands'], (child: Context) => registerAcpCommands(child, this))
   }
 
-  /** Register one identity preset per runnable backend (idempotent). */
+  /** Register one identity preset per enabled backend (idempotent). */
   private async registerPresetsNow(): Promise<void> {
     const registrar = new AcpPresetRegistrar({
       registry: this.agentPresets,
-      probe: this.ctx.get('subprocess', false) as ExecutableProbe | undefined,
+      readiness: this.readiness,
       backends: this.backends,
       logger: this.logger,
     })
@@ -420,6 +548,7 @@ export class AcpBridgeService implements AdapterBridge {
 
   /** `session/disposed` listener: detach without deleting recovery metadata. */
   onSessionDisposed(session: { id: SessionId }): void {
+    this.appliedTitles.delete(String(session.id))
     void this.detach(session.id)
   }
 
@@ -563,18 +692,92 @@ export class AcpBridgeService implements AdapterBridge {
       maxConcurrentSessions: this.config.maxConcurrentSessions,
       onClientStateChange: () => {},
       onImageCapability: supported => { this.imageCapabilities.set(backend.id, supported) },
+      onSessionTitle: title => { this.applyBackendTitle(agent, title) },
+      onAuthStatus: status => {
+        this.authStatuses.set(backend.id, { ...status, checkedAt: Date.now(), source: 'update' })
+        if (status.state === 'unauthenticated') {
+          this.logger.warn(`acp-bridge: backend ${backend.id} reports unauthenticated; ${backend.authHint ?? 'sign in with the backend CLI'}`)
+        }
+      },
     })
     this.bindings.set(String(sessionId), binding)
     this.logger.debug(`acp-bridge: attached ${String(sessionId)} to backend ${backend.id} (cwd ${cwd}); CLI starts lazily`)
   }
 
+  /**
+   * A user renamed a DSH session: forward the explicit title to the live ACP
+   * session when the backend advertises `session/set_title`. Titles produced by
+   * this bridge are filtered by `applyingBackendTitle` and the recorded event
+   * sequence.
+   */
+  onSessionTitleEvent(
+    session: { id: SessionId },
+    event: {
+      seq: number
+      data: { title: string; source: { kind: string }; messageSeqs: readonly unknown[] }
+    },
+  ): void {
+    if (event.data.source.kind !== 'user' || event.data.messageSeqs.length !== 0) return
+    const id = String(session.id)
+    if (this.applyingBackendTitle.has(id)) return
+    if (this.appliedTitles.get(id)?.eventSeq === event.seq) return
+    const binding = this.bindings.get(id)
+    if (binding === undefined) return
+    void binding.syncTitle(event.data.title).catch((error) => {
+      this.logger.debug?.(`acp-bridge: could not sync the DSH title to ${binding.backend.id}: ${message(error)}`)
+    })
+  }
+
   private async detach(sessionId: SessionId): Promise<void> {
     this.restrictions.get(String(sessionId))?.()
     this.restrictions.delete(String(sessionId))
+    this.appliedTitles.delete(String(sessionId))
     const binding = this.bindings.get(String(sessionId))
     if (binding === undefined) return
     this.bindings.delete(String(sessionId))
     await binding.dispose()
+  }
+
+  private titleService(): SessionTitleService | undefined {
+    return this.ctx.get('sessionTitle', false) as SessionTitleService | undefined
+  }
+
+  /**
+   * Adopt a title pushed by the ACP backend. `sessionTitle.rename()` is the
+   * public DSH API that normalizes, pins, and appends the durable title event.
+   * A user rename is detected by its newer event sequence and must win.
+   */
+  /** Apply one backend-pushed title; public for title-policy tests and adapters. */
+  applyBackendTitle(agent: Agent, title: string): void {
+    const normalized = title.trim()
+    if (normalized === '') return
+    const service = this.titleService()
+    if (service === undefined) {
+      this.logger.debug?.('acp-bridge: sessionTitle service is unavailable; backend title ignored')
+      return
+    }
+    const session = agent.session
+    const id = String(session.id)
+    const current = service.get(session)
+    if (current?.title === normalized) {
+      this.appliedTitles.set(id, { title: current.title, eventSeq: current.eventSeq })
+      return
+    }
+    const previous = this.appliedTitles.get(id)
+    if (current?.source.kind === 'user' && (previous === undefined || current.eventSeq !== previous.eventSeq)) {
+      this.logger.debug?.(`acp-bridge: keeping the user title for ${id}; backend title "${normalized}" ignored`)
+      return
+    }
+    this.applyingBackendTitle.add(id)
+    try {
+      const snapshot: SessionTitleSnapshot = service.rename(session, normalized)
+      this.appliedTitles.set(id, { title: snapshot.title, eventSeq: snapshot.eventSeq })
+      this.logger.debug?.(`acp-bridge: applied backend title for ${id}: ${snapshot.title}`)
+    } catch (error) {
+      this.logger.debug?.(`acp-bridge: could not apply backend title for ${id}: ${message(error)}`)
+    } finally {
+      this.applyingBackendTitle.delete(id)
+    }
   }
 
   private async resolveCwd(agent: Agent): Promise<string> {

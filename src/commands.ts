@@ -78,6 +78,33 @@ export function registerAcpCommands(ctx: Context, bridge: AcpBridgeService): voi
       activeSettings.delete(key)
     }
   }
+  register('acp-status', 'Show ACP backend installation and sign-in status', async ({ rawInput, signal }) => {
+    const argument = rawInput.trim()
+    if (argument === '' || argument === 'list') return bridge.formatStatus()
+    if (argument === 'refresh') {
+      await bridge.refreshReadiness()
+      return bridge.formatStatus()
+    }
+    if (argument === 'check' || argument === 'check all') {
+      await bridge.checkBackends(undefined, signal)
+      return bridge.formatStatus()
+    }
+    if (argument.startsWith('check ')) {
+      await bridge.checkBackends(argument.slice('check '.length).trim(), signal)
+      return bridge.formatStatus()
+    }
+    if (argument === 'help') {
+      return [
+        '`/acp-status` — cached executable status for every backend',
+        '`/acp-status refresh` — re-resolve executables',
+        '`/acp-status check` — initialize every backend (may spawn CLIs) and read auth status when advertised',
+        '`/acp-status check <backend>` — check one backend',
+      ].join('\n')
+    }
+    // A bare backend id is a convenient one-backend detail check.
+    await bridge.checkBackends(argument, signal)
+    return bridge.formatStatus()
+  }, { hint: 'Optional: refresh, check, check <backend>, or help' })
   register('acp-model', 'Choose the model for this ACP session', setting('model'), { hint: 'Optional model ID' })
   register('acp-permissions', 'Choose the ACP backend permission mode', setting('mode'), { hint: 'Optional mode ID' })
   const control = (run: (input: Invocation) => Promise<string>) => async (input: Invocation): Promise<string> => {

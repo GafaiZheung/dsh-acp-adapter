@@ -14,7 +14,7 @@ export interface ComposerSettings {
   thought_level?: ComposerOption
   source?: 'cache' | 'discovery' | 'session'
   paused?: true
-  problem?: { id: string; code: string; phase?: string; rpcCode?: number }
+  problem?: { id: string; code: string; phase?: string; rpcCode?: number; message?: string }
 }
 export interface ComposerChange {
   category: 'model' | 'mode' | 'thought_level'

@@ -2,7 +2,6 @@ import { randomUUID } from 'node:crypto'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
-import type { TypertRemoteContribution } from '@deepseek-ai/dsh-typert-protocol'
 import { z } from 'zod'
 import { formatStderrTail, isAcpError, isAbortError } from './acp/errors'
 import type { AcpSessionOption } from './acp/interaction'
@@ -24,11 +23,17 @@ const schemas = {
     model: option.optional(), mode: option.optional(), thought_level: option.optional(),
     source: z.enum(['cache', 'discovery', 'session']).optional(),
     paused: z.literal(true).optional(),
-    problem: z.object({ id: z.string(), code: z.string(), phase: z.string().optional(), rpcCode: z.number().int().optional() }).optional(),
+    problem: z.object({
+      id: z.string(),
+      code: z.string(),
+      phase: z.string().optional(),
+      rpcCode: z.number().int().optional(),
+      message: z.string().optional(),
+    }).optional(),
   }),
   context: z.object({ used: z.number().int().nonnegative(), size: z.number().int().positive() }).nullable(),
 }
-const composerRemote = composerRemoteWith((kind, typeSymbol) => ({
+export const composerRemote = composerRemoteWith((kind, typeSymbol) => ({
   mode: 'strict', typeSymbol, create: () => schemas[kind],
 }))
 
@@ -47,7 +52,7 @@ function settingsOf(options: readonly AcpSessionOption[], source: ComposerSettin
 const CATALOG_TTL_MS = 30_000
 const MAX_CATALOGS = 64
 
-class AcpComposerService extends TypertRemoteService {
+export class AcpComposerService extends TypertRemoteService {
   private readonly catalogs = new Map<string, { settings: ComposerSettings; expires: number }>()
   constructor(private readonly context: Context, private readonly bridge: AcpBridgeService) {
     super(context, composerNamespace)
@@ -93,7 +98,15 @@ class AcpComposerService extends TypertRemoteService {
       const detail = failure?.stderrTail?.split(/\r?\n/u).filter(line => !/UNDICI-EHPA|--trace-warnings/u.test(line)).join('\n')
       this.context.logger.warn(`ACP settings ${id} backend=${backend} phase=${phase ?? 'binding'} code=${code} rpcCode=${failure?.jsonRpcCode ?? '-'} elapsedMs=${Math.round(performance.now() - start)}`)
       if (detail) this.context.logger.debug(`ACP settings ${id} stderr: ${formatStderrTail(detail, 1024, 8)}`)
-      return { problem: { id, code, phase, rpcCode: failure?.jsonRpcCode } }
+      return {
+        problem: {
+          id,
+          code,
+          phase,
+          rpcCode: failure?.jsonRpcCode,
+          message: error instanceof Error ? error.message : String(error),
+        },
+      }
     }
   }
 
@@ -134,26 +147,4 @@ class AcpComposerService extends TypertRemoteService {
       return settingsOf(client.options, 'session')
     })
   }
-}
-
-interface TypertRegistry {
-  register(contribution: {
-    package: string
-    face: 'host'
-    schemas: []
-    model: { services: []; events: []; objects: [] }
-    invocations: TypertRemoteContribution['descriptors']
-  }): () => void
-}
-
-export function registerAcpComposerRemote(ctx: Context, bridge: AcpBridgeService): void {
-  ctx.inject(['typert'], child => {
-    const registry = child.get('typert', false) as TypertRegistry | undefined
-    if (registry === undefined) return
-    new AcpComposerService(child, bridge)
-    child.effect(() => registry.register({
-      package: composerRemote.package, face: 'host', schemas: [],
-      model: { services: [], events: [], objects: [] }, invocations: composerRemote.descriptors,
-    }), 'acp-bridge: composer remote')
-  })
 }

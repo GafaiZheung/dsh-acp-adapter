@@ -223,7 +223,7 @@ const SENSITIVE_ENV_PATTERN = /KEY|PASSWORD|SECRET|TOKEN/i
 `ctx.subprocess.spawn()` 自动以 `scrubbedParentEnv()` 为基线——保留 `PATH`、`HOME`、locale、代理变量，**移除所有 `DSH_*` 及名称命中 `KEY|PASSWORD|SECRET|TOKEN` 的父进程环境变量**，然后再叠加 `spec.env`。
 
 **工程含义**：
-- 使用本地 OAuth/登录缓存的 CLI（`codex login` 的 `~/.codex/auth.json`、`agy` / `agy acp --login`、`claude login`）因保留 `HOME` 而开箱即用；
+- 使用本地 OAuth/登录缓存的 CLI（`codex login` 的 `~/.codex/auth.json`、`agy` / `agy acp --login`、`claude auth login`）因保留 `HOME` 而开箱即用；
 - 如果用户在 shell 里仅导出了 `OPENAI_API_KEY` / `CODEX_API_KEY` / `ANTHROPIC_API_KEY` / `GEMINI_API_KEY` 而未登录 CLI，这些变量会**被 DSH 自动清洗**，导致 CLI 报 `-32000 Authentication required`。文档与错误提示必须明确说明：优先使用 CLI 原生登录（推荐），或显式在对应 backend 的 `config.env` 中配置，且绝不把 DSH 自身的 `DEEPSEEK_API_KEY` 传入。
 
 ---
@@ -423,7 +423,7 @@ sequenceDiagram
 | `available_commands_update` | 忽略（记 debug） | v2 映射 slash commands |
 | `current_mode_update` | 忽略（记 debug） | v2 映射模式选择器 |
 | `config_option_update` | 缓存最新会话配置。 | 原有模型菜单读取 `model` 和当前模型的 `thought_level`，权限菜单读取 `mode`。 |
-| `session_info_update` | 忽略（记 debug） | DSH v1 由 `purpose: 'session-title'` 本地生成标题 |
+| `session_info_update` | 读取 `title` 并交给 Bridge；load 回放期间仍处理标题 | 后端标题通过 `ctx.sessionTitle.rename()` 写入 DSH；无推送时 `session/list` best-effort 回退；用户改名后停止覆盖 |
 | `plan_update` / `plan_removed` / `compaction_update` / `compaction_summary_chunk` | 忽略（记 debug） | ACP v1 UNSTABLE 扩展，未知变体一律宽容忽略、不抛协议错误 |
 
 **向前兼容铁律**：`session/update` 收到未知 `sessionUpdate` 枚举值时，**只记录 debug 日志并忽略，绝不报 `ACP_PROTOCOL_ERROR`**——因为各 CLI（Codex/Claude/Antigravity）都会陆续增加新的非破坏性更新类型。
@@ -588,7 +588,7 @@ flowchart TD
 | `session/load` | ✅ 源码确认 (`loadSession: true`) | ✅ 官方文档确认 | ✅ 源码确认 (`loadSession: true`) | ✅ 文档确认 | ✅ 官方文档确认 | ⚠️ 待测 |
 | `session/close` | ✅ 源码确认 | ✅ 官方文档确认 | ✅ 源码确认 | ⚠️ 待测 | ✅ 官方文档确认 | ⚠️ 待测 |
 | `request_permission` | ✅ `allow_once` / `allow_always` / `reject_once` / `reject_always` | ✅ Allow / Deny + 本地 rules | ✅ `allow_once` / `allow_always` / `reject_once` | ✅ 文档确认 | ✅ `allow_once` / `allow_always` / `reject_once` | ⚠️ 待测 |
-| 认证前提 | `codex login`（`~/.codex/auth.json`）或显式 `CODEX_API_KEY`/`OPENAI_API_KEY` | `agy` / `agy acp --login` 缓存凭据，或 `GEMINI_API_KEY` / GCP ADC | `claude login` 缓存凭据，或显式 `ANTHROPIC_API_KEY` / Bedrock / Vertex | `gemini` 登录或 `GEMINI_API_KEY` | `opencode auth login`（OpenCode 自己的凭据存储） | `hermes acp --setup` |
+| 认证前提 | `codex login`（`~/.codex/auth.json`）或显式 `CODEX_API_KEY`/`OPENAI_API_KEY` | `agy` / `agy acp --login` 缓存凭据，或 `GEMINI_API_KEY` / GCP ADC | `claude auth login` 缓存凭据，或显式 `ANTHROPIC_API_KEY` / Bedrock / Vertex | `gemini` 登录或 `GEMINI_API_KEY` | `opencode auth login`（OpenCode 自己的凭据存储） | `hermes acp --setup` |
 | 核验状态 | 源码确认；本机 `codex` 已装；**实机 smoke TBD** | 官方文档确认；本机未装 `agy`；**实机 smoke TBD** | 源码确认；本机未装；**实机 smoke TBD** | 文档参考；**TBD** | 已内置；官方文档确认；本机 PATH 未安装；**用户实测 TBD** | 本机已装；**smoke TBD** |
 
 > OpenCode 已内置为 `acp-opencode` 后端；接入、默认配置与兼容性验证见 [OpenCode ACP 接入指南](opencode-acp-integration.md)。
@@ -660,8 +660,8 @@ flowchart TD
 2. **协议锁定**：
    - 在 `initialize` 中发送 `protocolVersion: 1` 即可自动协商到 ACP v1；也可在 `config.env` 中显式加 `CLAUDE_AGENT_ACP_PROTOCOL: "v1"` 双重保险。
 3. **认证前提与失败提示**：
-   - 复用本地 Claude Code 登录态（终端执行 `claude login`），或在 backend `config.env` 中显式配置 `ANTHROPIC_API_KEY`（或 Bedrock/Vertex 对应环境变量）；
-   - 遇 `-32000` 报错提示：`请先在终端运行 claude login 完成认证，或在后端 env 中显式配置 ANTHROPIC_API_KEY`。
+   - 复用本地 Claude Code 登录态（终端执行 `claude auth login`），或在 backend `config.env` 中显式配置 `ANTHROPIC_API_KEY`（或 Bedrock/Vertex 对应环境变量）；
+   - 遇 `-32000` 报错提示：`请先在终端运行 claude auth login 完成认证，或在后端 env 中显式配置 ANTHROPIC_API_KEY`。
 4. **能力细节与实机验证重点（M4 TBD）**：
    - 源码核验 `dist/v1/acp-agent.js` 证实支持 `loadSession: true`、`sessionCapabilities.resume: {}`、`sessionCapabilities.close: {}`、`sessionCapabilities.list: {}`；
    - 源码核验 `dist/permissions/options/shared.js` 与 `tools.js` 证实权限请求包含 `allow_once`（`Yes`）、`reject_once`（`No`）以及多个 `allow_always` 变体（例如精确 skill / 前缀命令 / 切换 auto 模式）；这也进一步验证了 §7.2 “严格只匹配 `allow_once`、绝不回退选 `allow_always`” 的必要性；
@@ -702,7 +702,7 @@ flowchart TD
           antigravity:
             enabled: true
             label: Antigravity
-            # 安装 Antigravity CLI 后填 `which agy` 绝对路径；未安装时探测跳过，不注册 preset
+            # 安装 Antigravity CLI 后填 `which agy` 绝对路径；未安装时仍注册 preset，描述给出安装/登录命令
             command: agy
             args: ['acp']
             icon: antigravity
@@ -726,7 +726,7 @@ flowchart TD
             idleTimeoutMs: 600000
             resume: auto
             resumeStrategy: resume-or-load-drop-replay
-            authHint: 'Run `claude login` in terminal, or set ANTHROPIC_API_KEY in backend env.'
+            authHint: 'Run `claude auth login` (or `claude-agent-acp --cli auth login --claudeai`), or set ANTHROPIC_API_KEY / CLAUDE_CODE_OAUTH_TOKEN in backend env.'
 ```
 
 > **探测降级友好**：按 `dsh-acp-wiring.md` §4.2，Host 启动时对每个 `enabled: true` 的 backend 执行 `resolveExecutable()`；未安装的 CLI（例如当前尚未安装 `agy` 或 `claude-agent-acp`）不会报错，仅记 warning 并跳过注册 preset，用户后续安装重启即可自动出现。
@@ -841,7 +841,7 @@ flowchart TD
 |---|---|---|
 | S0 | 前置检查：`<cmd> --version` / 登录态检查 | 二进制可解析，无缺失依赖 |
 | S1 | 独立探针：`node test/acp-smoke/probe.mjs <backend>` 跑 `initialize` | `protocolVersion === 1`，打印并归档 `agentInfo`、`agentCapabilities`、`authMethods` |
-| S2 | DSH UI 创建对应 preset 会话，发纯文本 prompt（如“用一句话说明当前目录名”） | 侧边栏出现对应 CLI 图标；Chat 流式输出文本；Session log 仅标准事件；标题本地生成未触发 CLI |
+| S2 | DSH UI 创建对应 preset 会话，发纯文本 prompt（如“用一句话说明当前目录名”） | 侧边栏出现对应 CLI 图标；Chat 流式输出文本；Session log 仅标准事件；标题由本地 fallback 或后端 session_info_update 提供，未触发 CLI |
 | S3 | 触发一次只读工具调用（如“列出当前目录文件”） | 出现 `acp_tool` 工具卡片，标题与输出可读，刷新页面 replay 完整 |
 | S4 | 触发一次需审批动作（如写入临时测试文件 / 运行命令），分别测 **Allow** 与 **Reject** | DSH 审批 UI 弹出；Allow 走 `allow_once` 成功执行；Reject 走 `reject_once` 被阻断 |
 | S5 | 发起长任务（如 `sleep 20` 或大仓库搜索），中途点 **Cancel** | 3 秒内 turn 结束为 aborted；进程不僵尸、不崩；下一轮仍可继续提问 |

@@ -118,6 +118,36 @@ describe('client bundle registration', () => {
     const { ctx } = fakeContext()
     expect(() => failing.apply(ctx as never)).toThrow(/missing: react/)
   })
+
+  it('mounts the composer and backend status under one Typert package before attaching either control', async () => {
+    const { ctx, slots } = fakeContext()
+    type Contribution = { package: string; descriptors: { namespace: string; method: string }[] }
+    let releaseMount!: () => void
+    const mount = vi.fn((_contribution: Contribution) => new Promise<void>(resolve => { releaseMount = resolve }))
+    const list = vi.fn(async () => ({ ok: true, value: { checkedAt: 0, backends: [] } }))
+    const makeDirectory = () => ({})
+    const modelDirectories = { directoryFor: makeDirectory }
+    const dependencies: string[][] = []
+    Object.assign(ctx, {
+      modelDirectories,
+      remote: { $mount: mount, acpStatus: { list }, acpComposer: {} },
+      inject: (services: string[], apply: (child: typeof ctx) => void) => { dependencies.push(services); apply(ctx) },
+    })
+    loadModule().apply(ctx as never)
+    expect(mount).toHaveBeenCalledTimes(1)
+    const contribution = mount.mock.calls[0]?.[0]
+    expect(contribution?.package).toBe('@local/dsh-acp-bridge')
+    expect(contribution?.descriptors.map(({ namespace, method }) => `${namespace}/${method}`).sort()).toEqual([
+      'acpComposer/contextUsage', 'acpComposer/list', 'acpComposer/select', 'acpStatus/check', 'acpStatus/list', 'acpStatus/refresh',
+    ])
+    expect(dependencies).toEqual([['remote']])
+    releaseMount()
+    await vi.waitFor(() => expect(list).toHaveBeenCalledTimes(1))
+    expect(slots['settings.general.item']).toHaveLength(1)
+    expect(dependencies[1]).toContain('remote.acpComposer')
+    expect(dependencies[2]).toEqual(['remote.acpStatus'])
+    expect(modelDirectories.directoryFor).not.toBe(makeDirectory)
+  })
 })
 
 describe('sidebar slots', () => {
@@ -196,8 +226,9 @@ describe('sidebar slots', () => {
     const icon = slots['sidebar.session.row.trailing']?.[0]?.component
     const render = (key: string) => icon?.(props({ useSessions: () => ({ backend: 'custom', label: 'Custom', icon: key }) }))
     const generic = render('generic')
-    expect(generic?.children).toHaveLength(1)
+    expect(generic?.children).toHaveLength(2)
     expect(generic?.children[0]).toMatchObject({ type: 'path', props: { stroke: 'currentColor' } })
+    expect(generic?.children[1]).toMatchObject({ type: 'circle' })
     expect(render('nope')).toEqual(generic)
     expect(render('constructor')).toEqual(generic)
   })

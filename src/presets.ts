@@ -14,6 +14,8 @@
  * - re-activation disposes the previous generation first (HMR/reload safe);
  * - a failing preset never crashes the plugin.
  */
+import { presetDescription } from './backend-guidance'
+import type { BackendReadiness, GuidanceBackend } from './backend-guidance'
 import type { AcpLogger } from './acp/types'
 import type { ResolvedBackend } from './config'
 
@@ -29,18 +31,10 @@ export interface AgentPresetRegistryLike {
   }): Promise<() => Promise<void>>
 }
 
-/** Subprocess face used only for executable probing. */
-export interface ExecutableProbe {
-  resolveExecutable(
-    command: string,
-    env?: Readonly<Record<string, string>>,
-    signal?: AbortSignal,
-  ): Promise<string>
-}
-
 export interface PresetRegistrarOptions {
   readonly registry: AgentPresetRegistryLike | undefined
-  readonly probe: ExecutableProbe | undefined
+  /** Executable resolution results gathered before registration. */
+  readonly readiness: ReadonlyMap<string, BackendReadiness>
   readonly backends: readonly ResolvedBackend[]
   readonly logger: AcpLogger
 }
@@ -62,27 +56,26 @@ export class AcpPresetRegistrar {
 
   /** Register one identity preset per enabled backend. */
   async register(): Promise<void> {
-    const { registry, probe, backends, logger } = this.options
+    const { registry, backends, logger } = this.options
     if (registry === undefined) {
       logger.warn('acp-bridge: agentPresets service is unavailable; ACP presets are not registered (set model provider=acp manually)')
       return
     }
     await this.dispose()
     for (const [index, backend] of backends.entries()) {
-      const resolved = probe === undefined ? true : await this.probeCommand(probe, backend, logger)
+      const readiness = this.options.readiness.get(backend.id)
+      const guidance: GuidanceBackend = backend
       try {
         const dispose = await registry.register({
           id: backend.presetId,
           name: backend.label,
-          description: resolved
-            ? `ACP agent CLI: ${backend.command}`
-            : `ACP agent CLI: ${backend.command} — not found on PATH; install it or set an absolute command path`,
+          description: presetDescription(guidance, readiness),
           order: 500 + index,
           plugins: [],
         })
         this.disposers.push(dispose)
         this.registered.push(backend)
-        logger.debug?.(`acp-bridge: registered preset ${backend.presetId} (${backend.command}${resolved ? '' : ', unresolved'})`)
+        logger.debug?.(`acp-bridge: registered preset ${backend.presetId} (${backend.command}${readiness?.status === 'ready' ? '' : ', unresolved'})`)
       } catch (error) {
         logger.warn(`acp-bridge: could not register preset ${backend.presetId}: ${errorMessage(error)}`)
       }
@@ -103,25 +96,6 @@ export class AcpPresetRegistrar {
     }
   }
 
-  private async probeCommand(probe: ExecutableProbe, backend: ResolvedBackend, logger: AcpLogger): Promise<boolean> {
-    const controller = new AbortController()
-    const timer = setTimeout(() => controller.abort(new Error('probe timed out')), 5_000)
-    timer.unref?.()
-    try {
-      const resolved = await probe.resolveExecutable(backend.command, backend.env, controller.signal)
-      logger.debug?.(`acp-bridge: backend ${backend.id} resolved to ${resolved}`)
-      return true
-    } catch (error) {
-      logger.warn(
-        `acp-bridge: backend ${backend.id} is enabled but "${backend.command}" cannot be resolved (${errorMessage(error)}); `
-        + 'its preset is still listed so the New Session picker can show it. Install the CLI or set an absolute `command` path '
-        + '(for example the output of `which ' + backend.command + '`).',
-      )
-      return false
-    } finally {
-      clearTimeout(timer)
-    }
-  }
 }
 
 function errorMessage(error: unknown): string {

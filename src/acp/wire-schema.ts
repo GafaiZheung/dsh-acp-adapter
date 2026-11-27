@@ -172,6 +172,11 @@ export const initializeResultSchema = z.looseObject({
       resume: z.unknown().optional(),
       close: z.unknown().optional(),
       list: z.unknown().optional(),
+      title: z.unknown().optional(),
+    }).optional(),
+    auth: z.looseObject({
+      logout: z.unknown().optional(),
+      status: z.unknown().optional(),
     }).optional(),
     promptCapabilities: z.looseObject({}).optional(),
     mcpCapabilities: z.looseObject({}).optional(),
@@ -180,12 +185,34 @@ export const initializeResultSchema = z.looseObject({
     id: z.string(),
     name: z.string().optional(),
     description: z.string().optional(),
+    type: z.string().optional(),
+    args: z.array(z.string()).optional(),
+    env: z.record(z.string(), z.string()).optional(),
   })).optional(),
   agentInfo: z.looseObject({
     name: z.string(),
     title: z.string().optional(),
     version: z.string().optional(),
   }).optional(),
+})
+
+export const authStatusResponseSchema = z.looseObject({
+  state: z.enum(['authenticated', 'unauthenticated', 'not_required', 'unknown']),
+  accounts: z.array(z.looseObject({
+    label: z.string(),
+    description: z.string().nullish(),
+    active: z.boolean().nullish(),
+  })).optional(),
+})
+
+export const sessionListResultSchema = z.looseObject({
+  sessions: z.array(z.looseObject({
+    sessionId: z.string().min(1),
+    cwd: z.string().optional(),
+    title: z.string().nullish(),
+    updatedAt: z.string().nullish(),
+  })),
+  nextCursor: z.string().nullish(),
 })
 
 export const newSessionResultSchema = z.looseObject({

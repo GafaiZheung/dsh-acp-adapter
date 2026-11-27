@@ -28,6 +28,8 @@ export interface NormalizerOptions {
   readonly onConfigOptions?: (options: readonly unknown[]) => void
   readonly onMode?: (mode: string) => void
   readonly onContextUsage?: (sessionId: string, usage: AcpContextUsage) => void
+  /** Backend-generated title from `session_info_update` (also during load replay). */
+  readonly onSessionInfo?: (sessionId: string, title: string) => void
 }
 
 type UpdateRecord = SessionUpdate & Record<string, unknown>
@@ -82,6 +84,18 @@ export class AcpNormalizer {
   /** Handle an update and return its validated session ID. */
   handleUpdate(params: unknown): string {
     const envelope = parseWith(sessionUpdateEnvelopeSchema, params, this.label)
+    if (envelope.update.sessionUpdate === 'session_info_update') {
+      // Title updates are live metadata, not replayed transcript content: a
+      // `session/load` replay must still restore the backend's current title.
+      const title = typeof envelope.update['title'] === 'string' ? envelope.update['title'].trim() : ''
+      if (title !== '') {
+        try {
+          this.options.onSessionInfo?.(envelope.sessionId, title)
+        } catch (error) {
+          this.logger?.warn(`${this.label}: session title callback failed: ${error instanceof Error ? error.message : String(error)}`)
+        }
+      }
+    }
     if (envelope.update.sessionUpdate === 'usage_update') {
       const { used, size } = envelope.update
       if (typeof used === 'number' && Number.isSafeInteger(used) && used >= 0
@@ -132,9 +146,11 @@ export class AcpNormalizer {
         this.logger?.debug(`${this.label}: current mode is now ${mode ?? 'unknown'}`)
         return
       }
+      case 'session_info_update':
+        // Handled before dispatch (including during load replay).
+        return
       case 'user_message_chunk':
       case 'available_commands_update':
-      case 'session_info_update':
       case 'plan_update':
       case 'plan_removed':
       case 'compaction_update':

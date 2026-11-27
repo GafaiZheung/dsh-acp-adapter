@@ -34,6 +34,10 @@ export interface AcpTransportSpec {
   readonly cwd: string
   readonly env?: Readonly<Record<string, string>>
   readonly stderrMaxBytes?: number
+  /** Install command(s) included in ACP_BINARY_NOT_FOUND diagnostics. */
+  readonly installHint?: string
+  /** Documentation URL included in ACP_BINARY_NOT_FOUND diagnostics. */
+  readonly docsUrl?: string
   /** Grace handed to the provider's managed-range termination procedure. */
   readonly graceMs?: number
 }
@@ -102,7 +106,10 @@ export class AcpTransport {
       }
       throw new AcpError(
         'ACP_BINARY_NOT_FOUND',
-        `${spec.label}: cannot find executable "${spec.command}". Install it or configure an absolute path (which ${spec.command}). ${errorMessage(error)}`,
+        `${spec.label}: cannot find executable "${spec.command}". `
+          + (spec.installHint === undefined ? 'Install it' : `Install it with ${spec.installHint}`)
+          + ` or configure an absolute path (which ${spec.command}). ${errorMessage(error)}`
+          + (spec.docsUrl === undefined ? '' : ` Docs: ${spec.docsUrl}`),
         { cause: error, phase: 'resolve' },
       )
     } finally {
@@ -137,7 +144,9 @@ export class AcpTransport {
       this.options.traceSetup?.('spawn', Math.round(performance.now() - spawnStart), error)
       throw new AcpError(
         'ACP_BINARY_NOT_FOUND',
-        `${spec.label}: failed to spawn "${executable}": ${errorMessage(error)}`,
+        `${spec.label}: failed to spawn "${executable}": ${errorMessage(error)}. `
+          + (spec.installHint === undefined ? '' : `Install it with ${spec.installHint}. `)
+          + (spec.docsUrl === undefined ? '' : `Docs: ${spec.docsUrl}`),
         { cause: error, phase: 'spawn' },
       )
     }

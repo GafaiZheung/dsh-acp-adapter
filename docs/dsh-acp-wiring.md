@@ -55,7 +55,7 @@
 - 不把 ACP CLI 的内部 tool 调用变成 DSH 真实工具执行；CLI 自己执行，DSH 只做镜像展示。
 - 不新增第三方 `SessionEvent` 类型；不修改 session format。
 - 不做 ACP plan / commands / modes 的完整 UI（v1 可只记录/忽略，v2 再映射）。
-- 不保证依赖 DSH 模型请求的辅助功能在 ACP 会话上可用：compaction、auto-review 等会带 `purpose`，adapter 默认拒绝；session title 是唯一本地特殊处理。
+- 不保证依赖 DSH 模型请求的辅助功能在 ACP 会话上可用：compaction、auto-review 等会带 `purpose`，adapter 默认拒绝；session title 先本地处理，随后由后端 `session_info_update.title` / `session/list` 覆盖。
 - 不承诺 ACP CLI 的 sandbox 与 DSH sandbox 等价；见 §13。
 
 ---
@@ -116,7 +116,7 @@ DSH 的一条会话是 append-only `SessionEvent` 日志；`turn/start`、`step/
 | 权限 | `ctx.approval.request()` | ✅ | 要求 turn 已打开 |
 | 子进程 | `ctx.subprocess.spawn()` | ✅ | ACP CLI 的 stdio |
 | 持久化 ACP session id | `ctx.storageDomain.open(spec)` | ✅ | 插件自己的 domain，不写 session log |
-| 会话标题 | `LlmAdapter.stream` 处理 `purpose: 'session-title'` | ✅ | 不把标题请求发给 CLI |
+| 会话标题 | `LlmAdapter.stream` 本地处理 `purpose: 'session-title'`；`session_info_update.title` / `session/list` 覆盖 | ✅ | 不把标题请求发给 CLI；后端标题通过 `ctx.sessionTitle.rename()` 写入 |
 | 自定义 Chat 节点 | `ctx.uiConversation.events.register` + `conversation.chat.node` | ❌ v1 | 标准 assistant/tool 节点已够；plan 等 v2 |
 | 自定义 session event | `SessionEventMap` declaration merge | ❌ | 会破坏旧 reader/迁移；禁止 |
 
@@ -387,8 +387,8 @@ export type AcpEvent =
 首选路径（无需自定义 Remote）：
 
 1. 插件启动时，对每个启用的 backend 调用 `ctx.agentPresets.register()`，注册一个 `plugins: []` 的“身份 preset”。
-   - 注册前用 `ctx.subprocess.resolveExecutable()` 探测命令；找不到的后端**不注册 preset**，只记 warning，避免用户创建必然失败的会话。安装 CLI 后重启即可出现。
-   - `resolveExecutable` 只证明命令存在，不证明已登录/支持 ACP；这些失败留到首轮错误提示。
+   - 注册前用 `ctx.subprocess.resolveExecutable()` 探测命令；找不到的后端**仍注册 preset**，但描述直接给出安装/登录命令，避免用户先选 preset 再等第一次报错。安装 CLI 后重启即可出现。
+   - `resolveExecutable` 只证明命令存在，不证明已登录/支持 ACP；`/acp-status` 与 Settings 状态行会提供安装/登录提示，真正启动失败仍在首轮显示带 `installHint` / `authHint` 的错误。
 2. 用户在 New Session 的 preset 选择器里选 `Codex CLI`，DSH 的标准 `session.create` 带 `agentPreset: "acp-codex"` 创建 blank session。
 3. `agent/created` 串行监听触发；插件识别 preset，选好 `provider=acp` / `model=codex`，但**不启动 CLI**。
 4. 用户第一次发送 prompt 时，adapter 才懒启动 CLI，创建/恢复 ACP session。
@@ -935,7 +935,9 @@ DSH 的 session title provider 会通过 `ctx.llm` 发起 `purpose: 'session-tit
 - `purpose === 'compaction'`：返回 `finish error`（`ACP_UNSUPPORTED_PURPOSE`），保留 DSH 的 fallback；v1 不支持 ACP 会话压缩。
 - 其他未知 purpose：同样拒绝。
 
-这样 ACP 会话仍有标题（本地确定性标题），且不会把辅助调用混进 CLI 上下文。
+本地标题只是 fallback。ACP 客户端会处理 `session_info_update.title`（包括 load 回放期间），Bridge 通过 `ctx.sessionTitle.rename()` 写入持久标题；如果首轮没有推送标题，会在首轮结束后 best-effort 查询 `session/list` 并采用匹配 session 的 title。用户手动改名后，bridge 记录 eventSeq 并停止覆盖。若后端声明 `sessionCapabilities.title`，DSH 用户改名会通过 `session/set_title` 同步回后端。
+
+这样 ACP 会话仍有标题，且不会把辅助调用混进 CLI 上下文。
 
 ### 6.9 取消、超时、进程死亡
 
@@ -1442,7 +1444,7 @@ DSH 的架构原则是“模型可见的必须可记录”。本方案复用标�
 |---|---|---|---|
 | M0 | 契约冻结；fake ACP；adapter 骨架；projection + trailing 图标 | 能创建 ACP preset 会话并看到图标；fake 流能出文本 | 2–3 天 |
 | M1 | Codex CLI 端到端：spawn/initialize/session/new/prompt/cancel | 真实 Codex 会话能完成一轮文本；取消干净 | 3–5 天 |
-| M2 | `acp_tool` + permission + title 本地处理 | 工具卡片/审批/标题可用；replay 正确 | 3–4 天 |
+| M2 | `acp_tool` + permission + title 本地 fallback / 后端同步 | 工具卡片/审批/标题可用；replay 正确 | 3–4 天 |
 | M3 | resume/archive/fork/多会话/错误分类 | 重启后继续；archive 关进程；并发限制 | 3–4 天 |
 | M4 | Claude Code / antigravity；安全/文案/打包/验收 | 三个后端矩阵通过；文档/图标/配置齐全 | 3–5 天 |
 

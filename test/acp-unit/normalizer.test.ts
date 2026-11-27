@@ -3,9 +3,13 @@ import { AcpNormalizer, extractContentText } from '../../src/acp/normalizer'
 import { ToolCallTracker } from '../../src/acp/tool-tracker'
 import type { AcpEvent } from '../../src/acp/types'
 
-function normalizer(events: AcpEvent[] = []) {
+function normalizer(events: AcpEvent[] = [], onSessionInfo?: (sessionId: string, title: string) => void) {
   const tracker = new ToolCallTracker({ promptSeq: 1, emit: event => events.push(event) })
-  const instance = new AcpNormalizer({ emit: event => events.push(event), tracker })
+  const instance = new AcpNormalizer({
+    emit: event => events.push(event),
+    tracker,
+    ...onSessionInfo === undefined ? {} : { onSessionInfo },
+  })
   return { instance, events, tracker }
 }
 
@@ -62,6 +66,21 @@ describe('AcpNormalizer', () => {
     instance.handleUpdate(envelope({ sessionUpdate: 'usage_update', used: 10, size: 0 }))
     instance.handleUpdate(envelope({ sessionUpdate: 'usage_update', used: -1, size: 100 }))
     expect(onContextUsage).toHaveBeenCalledExactlyOnceWith('s1', { used: 10, size: 100 })
+    expect(events).toEqual([])
+  })
+
+  it('reports session_info_update titles even while replay is suppressed', () => {
+    const titles: Array<{ sessionId: string; title: string }> = []
+    const { instance, events } = normalizer([], (sessionId, title) => titles.push({ sessionId, title }))
+    instance.setReplaySuppression(true)
+    instance.handleUpdate(envelope({ sessionUpdate: 'session_info_update', title: 'Loaded title' }))
+    instance.handleUpdate(envelope({ sessionUpdate: 'session_info_update', title: '  ' }))
+    instance.handleUpdate(envelope({ sessionUpdate: 'session_info_update', title: null }))
+    instance.handleUpdate(envelope({ sessionUpdate: 'session_info_update', title: 'Live title' }))
+    expect(titles).toEqual([
+      { sessionId: 's1', title: 'Loaded title' },
+      { sessionId: 's1', title: 'Live title' },
+    ])
     expect(events).toEqual([])
   })
 
