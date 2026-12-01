@@ -1,7 +1,17 @@
 import type { InvocationDescriptor, TypertCodec, TypertRemoteContribution } from '@deepseek-ai/dsh-typert-protocol'
+import type { StructuredProblem } from './shared/error-catalog'
 
 export const composerNamespace = 'acpComposer'
 const composerPackage = '@local/dsh-acp-bridge'
+
+export type OptionCatalogStatus = 'ready' | 'loading' | 'unavailable' | 'error'
+export type ComposerActionKind =
+  | 'restart'
+  | 'restart_fresh'
+  | 'pause'
+  | 'resume'
+  | 'dismiss_notice'
+  | 'refresh_catalog'
 
 export interface ComposerOption {
   currentValue: string
@@ -12,20 +22,62 @@ export interface ComposerSettings {
   model?: ComposerOption
   mode?: ComposerOption
   thought_level?: ComposerOption
+  modelStatus?: OptionCatalogStatus
+  modeStatus?: OptionCatalogStatus
   source?: 'cache' | 'discovery' | 'session'
   paused?: true
-  problem?: { id: string; code: string; phase?: string; rpcCode?: number; message?: string }
+  problem?: StructuredProblem
 }
 export interface ComposerChange {
   category: 'model' | 'mode' | 'thought_level'
   value: string
 }
+export interface ComposerSessionState {
+  sessionId: string
+  backend: string
+  cwd: string
+  connectionPhase: string
+  turnPhase: string
+  activeTools: number
+  paused: boolean
+  processId?: number
+  acpSessionId?: string
+  agentInfo?: { name: string; version: string }
+  notice?: { reason: string; message: string; at: number }
+  selectedOptions?: { model?: string; mode?: string; thought_level?: string }
+  availableCommands?: readonly { name: string; description?: string; inputHint?: string }[]
+  activeToolTitles?: readonly string[]
+  plan?: readonly { content: string; status?: string; priority?: string }[]
+  contextUsage?: { used: number; size: number } | null
+}
+export interface ComposerActionResult {
+  ok: boolean
+  message?: string
+  state: ComposerSessionState
+}
+export interface ComposerDiagnosticsResult {
+  report: string
+}
+
+export type ComposerCodecKind =
+  | 'agent'
+  | 'backend'
+  | 'fresh'
+  | 'change'
+  | 'action'
+  | 'settings'
+  | 'context'
+  | 'sessionState'
+  | 'actionResult'
+  | 'diagnostics'
 
 export function composerRemoteWith(
-  codec: (kind: 'agent' | 'backend' | 'fresh' | 'change' | 'settings' | 'context', typeSymbol: string) => TypertCodec,
+  codec: (kind: ComposerCodecKind, typeSymbol: string) => TypertCodec,
 ): TypertRemoteContribution {
   function descriptor(
-    method: string, extra: InvocationDescriptor['parameters'] = [], output: 'settings' | 'context' = 'settings',
+    method: string,
+    extra: InvocationDescriptor['parameters'] = [],
+    output: 'settings' | 'context' | 'sessionState' | 'actionResult' | 'diagnostics' = 'settings',
   ): InvocationDescriptor {
     return {
       id: `${composerPackage}#${composerNamespace}/${method}`,
@@ -53,6 +105,12 @@ export function composerRemoteWith(
       descriptor('select', [
         { name: 'change', wire: 'change', source: 'json', codec: codec('change', `${composerPackage}#ComposerChange`) },
       ]),
+      descriptor('sessionState', [], 'sessionState'),
+      { ...descriptor('subscribeSession', [], 'sessionState'), mode: 'stream' },
+      descriptor('action', [
+        { name: 'action', wire: 'action', source: 'json', codec: codec('action', `${composerPackage}#ComposerActionKind`) },
+      ], 'actionResult'),
+      descriptor('diagnostics', [], 'diagnostics'),
     ],
   }
 }

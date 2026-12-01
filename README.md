@@ -15,9 +15,11 @@ ACP Bridge 将 **Codex CLI、Claude Code、Antigravity、OpenCode** 等遵循 [A
 - **后端即会话**：每个 ACP 后端注册一个 Agent preset；也可以从模型选择器直接选择 `ACP bridge → <backend>`。
 - **原生会话体验**：标准 DSH 用户/助手消息、工具卡片、审批弹窗、停止、排队和插话。
 - **侧边栏图标**：按后端显示 Codex / Claude / Antigravity / OpenCode 图标，悬停显示后端名。
-- **模型与权限**：在 Composer 中使用后端实际提供的模型、思考强度和权限模式；命令 `/acp-model`、`/acp-permissions` 同样可用。
+- **模型与权限**：在 Composer 中使用后端实际提供的模型、思考强度和权限模式，并在恢复/回收/重启及新建同后端会话时自动保留与继承选择；支持在一次选择中同时切换模型和思考强度；`/acp-model`、`/acp-effort`、`/acp-permissions` 同样可用。
+- **Kind 感知工具视图**：按 ACP `kind` 自动路由到 DSH 原生终端 / Diff / 代码阅读 / 搜索 / 网页 / 问答视图，并在原生视图不匹配时通过 ErrorBoundary 平滑降级。
+- **状态与诊断交互**：输入区上方 `AcpStatusDock` 自动提示未安装/未登录/暂停/工具运行与 `plan` 进度，会话头部 `AcpHeaderPill` 提供重启 CLI、重置上下文、暂停/恢复与一键复制诊断。
 - **附件与提问**：按握手能力发送图片和文件；ACP 结构化提问直接使用 DSH 原生表单。
-- **会话恢复**：支持 `session/resume` 或 `session/load`；取消后可安全恢复。
+- **会话恢复与配置继承**：支持 `session/resume` 或 `session/load`；非 Codex 方言取消回合后保留进程不误杀；默认开启 `includeBuiltins: true`（局部覆盖不丢内置后端），搭配四级可执行文件解析与可选 `shellPathProbe`。
 - **安装/登录引导**：`/acp-status`、Settings → General → ACP 后端，以及 preset/模型描述会在真正出错前显示安装与登录命令。
 - **后端标题**：后端推送的 `session_info_update.title` 会同步到 DSH 侧边栏；用户手动重命名后，后端标题不再覆盖。
 
@@ -39,6 +41,9 @@ ACP Bridge 将 **Codex CLI、Claude Code、Antigravity、OpenCode** 等遵循 [A
 在 DSH 插件管理器中安装本目录（bundle 的绝对路径），或用 CLI：
 
 ```bash
+node scripts/setup.mjs doctor
+node scripts/setup.mjs install --profile desktop
+# 或直接使用 DSH CLI：
 dsh plugin --profile <profile> add /absolute/path/to/dsh-acp-adapter
 ```
 
@@ -83,9 +88,13 @@ pnpm build
 | 命令 | 用途 |
 | --- | --- |
 | `/acp-status` | 查看所有 ACP 后端的安装、登录和验证状态；`refresh` 重新解析可执行文件，`check [backend]` 启动后端做一次 initialize/auth 检测。 |
-| `/acp-model` | 打开后端模型选择，或在命令后附模型 ID 直接切换。 |
-| `/acp-permissions` | 查看并选择后端提供的权限模式。单次审批仍走 DSH 审批窗口。 |
+| `/acp-model` | 打开后端模型选择，或在命令后附模型 ID 直接切换并持久化。 |
+| `/acp-effort` | 查看或切换后端思考强度（`thought_level`）并持久化。 |
+| `/acp-permissions` | 查看并选择后端提供的权限模式并持久化。单次审批仍走 DSH 审批窗口。 |
 | `/acp-pause` / `/acp-resume` | 暂停并保留排队项，或恢复派发。 |
+| `/acp-restart [--fresh]` | 重启 CLI 进程（`--fresh` 清空后端上下文并保留当前选择的模型与权限模式）。 |
+| `/acp-doctor [refresh\|check]` | 输出后端就绪度、当前绑定会话状态、已选项与脱敏诊断详情。 |
+| `/acp-cmd [list\|<cmd>]` | 列出或转发后端通过 `available_commands_update` 声明的斜杠命令。 |
 | `/acp-interrupt 新消息` | 停止当前回合并把这条消息优先安排到下一轮；可附图片和文件。 |
 
 ### 会话标题
@@ -105,19 +114,20 @@ pnpm build
 
 ## 配置
 
-插件的默认配置在 [`cordis.patch.yml`](cordis.patch.yml)。需要覆盖时，编辑当前 profile 的 `cordis.patch.yml`。注意 `config` 是整体替换而不是深度合并：
+插件的默认配置在 [`cordis.patch.yml`](cordis.patch.yml)（默认 `includeBuiltins: true`）。需要局部覆盖某一个内置后端或禁用它时，只需在当前 profile 的 `cordis.patch.yml` 写出想改的字段，其余内置后端与默认 `command` / `args` / 候选路径会自动继承：
 
 ```yaml
 - id: acp-bridge
   config:
+    includeBuiltins: true
+    sidebarIconPlacement: trailing   # 或 leading
+    shellPathProbe: false            # 若 Desktop PATH 与默认常见目录均未找到时可开启
+    catalogCacheTtlMs: 86400000
     backends:
       codex:
-        command: /Users/you/.local/bin/codex-acp
-        label: Codex CLI
         env:
           NO_BROWSER: '1'
           # OPENAI_API_KEY: sk-...
-        authHint: 'Run `codex login`, or set OPENAI_API_KEY in this backend env.'
 ```
 
 Desktop 进程的 PATH 通常比终端窄。建议用 `which codex-acp` / `which opencode` 的输出作为 `command` 绝对路径。完整字段、超时、resume 策略和自定义后端示例见 [DETAIL](docs/DETAIL.md#配置) 和 [后端安装与授权指南](docs/backend-setup.md)。

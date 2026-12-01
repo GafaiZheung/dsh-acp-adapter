@@ -10,7 +10,7 @@ export type { AcpErrorCode, AcpErrorOptions } from './errors'
 export { JsonRpcPeer, JsonRpcRemoteError, MethodNotSupportedError } from './jsonrpc'
 export { NdjsonFramer, encodeNdjson, DEFAULT_MAX_LINE_BYTES, DEFAULT_STARTUP_NOISE } from './ndjson'
 export { AcpEventQueue, DEFAULT_MAX_BYTES, DEFAULT_MAX_ITEMS, DEFAULT_LOW_WATERMARK } from './event-queue'
-export { ToolCallTracker, boundedRawInput, renderToolContent, safeStringify, truncateUtf8, RAW_INPUT_LIMIT, OUTPUT_TEXT_LIMIT } from './tool-tracker'
+export { ToolCallTracker, boundedRawInput, renderToolContent, safeStringify, truncateUtf8, RAW_INPUT_LIMIT, OUTPUT_TEXT_LIMIT, STRUCTURED_DIFF_LIMIT, MAX_DIFF_FILES } from './tool-tracker'
 export { PermissionGate, decideForApproval } from './permission-gate'
 export { AcpNormalizer, extractContentText } from './normalizer'
 export { AcpTransport } from './transport'
@@ -52,6 +52,7 @@ export type {
   AcpAuthMethod,
   AcpAuthState,
   AcpAuthStatus,
+  AcpAvailableCommand,
   AcpClient,
   AcpEvent,
   AcpInitializeResult,
@@ -64,6 +65,7 @@ export type {
   AcpSessionInfoUpdate,
   AcpSessionListItem,
   AcpSpawnSpec,
+  AcpToolDetails,
   AcpToolUpdateStatus,
   BackendSpec,
   DshApprovalOutcome,

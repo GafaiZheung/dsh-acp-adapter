@@ -37,7 +37,7 @@ export function registerAcpCommands(ctx: Context, bridge: AcpBridgeService): voi
       },
     }), `ACP command ${name}`)
   }
-  const setting = (category: 'model' | 'mode') => async ({ agent, rawInput, signal }: Invocation): Promise<string> => {
+  const setting = (category: 'model' | 'mode' | 'thought_level') => async ({ agent, rawInput, signal }: Invocation): Promise<string> => {
     const key = String(agent.session.id)
     if (activeSettings.has(key)) throw new Error('ACP settings are already open')
     activeSettings.add(key)
@@ -70,7 +70,9 @@ export function registerAcpCommands(ctx: Context, bridge: AcpBridgeService): voi
           value = choices.find(choice => choice.label === selected)?.value ?? ''
         }
         lifetime.throwIfAborted()
-        const updated = await client.selectOption(option, value, lifetime)
+        const updated = typeof (binding as { selectOption?: unknown }).selectOption === 'function'
+          ? await binding.selectOption(category, value, lifetime)
+          : await client.selectOption(option, value, lifetime)
         const label = updated.options.find(choice => choice.value === updated.currentValue)?.name
         return `${updated.name} · ${label ?? updated.currentValue}`
       })
@@ -107,6 +109,7 @@ export function registerAcpCommands(ctx: Context, bridge: AcpBridgeService): voi
   }, { hint: 'Optional: refresh, check, check <backend>, or help' })
   register('acp-model', 'Choose the model for this ACP session', setting('model'), { hint: 'Optional model ID' })
   register('acp-permissions', 'Choose the ACP backend permission mode', setting('mode'), { hint: 'Optional mode ID' })
+  register('acp-effort', 'Choose the reasoning effort level for this ACP session', setting('thought_level'), { hint: 'Optional effort level ID' })
   const control = (run: (input: Invocation) => Promise<string>) => async (input: Invocation): Promise<string> => {
     const id = String(input.agent.session.id)
     if (activeControls.has(id)) throw new Error('An ACP session action is still in progress')
@@ -114,6 +117,62 @@ export function registerAcpCommands(ctx: Context, bridge: AcpBridgeService): voi
     try { return await run(input) }
     finally { activeControls.delete(id) }
   }
+  register('acp-restart', 'Restart the ACP CLI process (--fresh resets the ACP context)', control(async ({ agent, rawInput }) => {
+    const fresh = rawInput.trim().split(/\s+/u).includes('--fresh')
+    const binding = await bridge.bindingForCommand(agent)
+    await binding.restart(fresh)
+    return fresh
+      ? `${binding.backend.label} restarted with a fresh ACP context (selected model and mode preserved)`
+      : `${binding.backend.label} CLI process restarted`
+  }), { hint: 'Optional: --fresh' })
+  register('acp-doctor', 'Inspect ACP installation, active session state, and recent diagnostics', async ({ agent, rawInput, signal }) => {
+    const arg = rawInput.trim()
+    if (arg === 'refresh') await bridge.refreshReadiness()
+    else if (arg === 'check') await bridge.checkBackends(undefined, signal)
+    const lines = [bridge.formatStatus()]
+    const current = agent.model.current()
+    const binding = current?.provider === 'acp' ? bridge.bindingFor(agent.session.id) : undefined
+    if (binding !== undefined) {
+      const snap = binding.sessionSnapshot()
+      lines.push('')
+      lines.push(`Active session: backend=${snap.backend} connection=${snap.fsm.connectionPhase} turn=${snap.fsm.turnPhase} activeTools=${String(snap.fsm.activeTools)} paused=${String(snap.paused)}`)
+      if (snap.acpSessionId !== undefined) lines.push(`  acpSessionId: ${snap.acpSessionId}`)
+      if (snap.processId !== undefined) lines.push(`  pid: ${String(snap.processId)}`)
+      if (Object.keys(snap.selectedOptions).length > 0) {
+        lines.push(`  selectedOptions: ${JSON.stringify(snap.selectedOptions)}`)
+      }
+      if (snap.fsm.notice !== undefined) {
+        lines.push(`  notice: [${snap.fsm.notice.reason}] ${snap.fsm.notice.message}`)
+      }
+    }
+    const recent = bridge.diagnosticsLog.recent(String(agent.session.id), 5)
+    if (recent.length > 0) {
+      lines.push('')
+      lines.push('Recent diagnostics:')
+      for (const entry of recent) {
+        lines.push(`  • ${entry.kind}${entry.code ? ` (${entry.code})` : ''}: ${entry.message}`)
+      }
+    }
+    return lines.join('\n')
+  }, { hint: 'Optional: refresh or check' })
+  register('acp-cmd', 'List or invoke an ACP backend-advertised slash command', control(async ({ agent, rawInput, signal }) => {
+    const binding = await bridge.bindingForCommand(agent)
+    const trimmed = rawInput.trim()
+    if (trimmed === '' || trimmed === 'list') {
+      const commands = binding.availableCommands
+      if (commands.length === 0) {
+        return `${binding.backend.label} has not advertised any ACP slash commands yet.`
+      }
+      return commands
+        .map(cmd => `/${cmd.name}${cmd.description ? ` — ${cmd.description}` : ''}${cmd.inputHint ? ` (${cmd.inputHint})` : ''}`)
+        .join('\n')
+    }
+    const outgoing = trimmed.startsWith('/') ? trimmed : `/${trimmed}`
+    await agent.whenIdle()
+    signal.throwIfAborted()
+    agent.followup(createUserMessage({ content: [{ type: 'text', text: outgoing }], source: { kind: 'user' } }))
+    return `Sent ACP command ${outgoing}`
+  }), { hint: 'Command name and arguments, or "list"' })
   register('acp-pause', 'Pause the ACP session and preserve queued messages', control(async ({ agent }) => {
     const binding = await bridge.bindingForCommand(agent)
     await binding.setPaused(true)

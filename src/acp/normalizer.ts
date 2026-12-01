@@ -14,7 +14,7 @@
  * `{ used, size }` is context-window occupancy, not this call's token delta.
  * Usage is emitted only from `PromptResponse.usage` (see client.ts).
  */
-import type { AcpContextUsage, AcpEvent, AcpLogger } from './types'
+import type { AcpAvailableCommand, AcpContextUsage, AcpEvent, AcpLogger } from './types'
 import { parseWith, sessionUpdateEnvelopeSchema } from './wire-schema'
 import type { SessionUpdate } from './wire-schema'
 import type { ToolCallTracker } from './tool-tracker'
@@ -30,6 +30,8 @@ export interface NormalizerOptions {
   readonly onContextUsage?: (sessionId: string, usage: AcpContextUsage) => void
   /** Backend-generated title from `session_info_update` (also during load replay). */
   readonly onSessionInfo?: (sessionId: string, title: string) => void
+  /** Backend-advertised slash commands from `available_commands_update`. */
+  readonly onAvailableCommands?: (commands: readonly AcpAvailableCommand[]) => void
 }
 
 type UpdateRecord = SessionUpdate & Record<string, unknown>
@@ -44,6 +46,7 @@ export class AcpNormalizer {
   private lastPlan: readonly unknown[] | undefined
   private configOptions: unknown
   private currentMode: string | undefined
+  private availableCommands: readonly AcpAvailableCommand[] = []
 
   constructor(private readonly options: NormalizerOptions) {
     this.logger = options.logger
@@ -79,6 +82,11 @@ export class AcpNormalizer {
   /** Current ACP mode id, when the backend reports one. */
   get currentModeId(): string | undefined {
     return this.currentMode
+  }
+
+  /** Most recent backend-advertised slash commands (`available_commands_update`). */
+  get lastAvailableCommands(): readonly AcpAvailableCommand[] {
+    return this.availableCommands
   }
 
   /** Handle an update and return its validated session ID. */
@@ -149,8 +157,39 @@ export class AcpNormalizer {
       case 'session_info_update':
         // Handled before dispatch (including during load replay).
         return
+      case 'available_commands_update': {
+        const rawList = Array.isArray(update['availableCommands'])
+          ? update['availableCommands']
+          : Array.isArray(update['commands'])
+            ? update['commands']
+            : []
+        const commands: AcpAvailableCommand[] = []
+        for (const entry of rawList) {
+          if (typeof entry !== 'object' || entry === null) continue
+          const rec = entry as Record<string, unknown>
+          const name = typeof rec['name'] === 'string' ? rec['name'].trim() : ''
+          if (name === '') continue
+          const desc = typeof rec['description'] === 'string' && rec['description'].trim() !== ''
+            ? rec['description'].trim()
+            : undefined
+          const inputObj = typeof rec['input'] === 'object' && rec['input'] !== null
+            ? rec['input'] as Record<string, unknown>
+            : undefined
+          const inputHint = typeof inputObj?.['hint'] === 'string' && inputObj['hint'].trim() !== ''
+            ? inputObj['hint'].trim()
+            : undefined
+          commands.push({
+            name,
+            ...(desc === undefined ? {} : { description: desc }),
+            ...(inputHint === undefined ? {} : { inputHint }),
+          })
+        }
+        this.availableCommands = commands
+        this.options.onAvailableCommands?.(commands)
+        this.logger?.debug(`${this.label}: recorded ${String(commands.length)} available commands`)
+        return
+      }
       case 'user_message_chunk':
-      case 'available_commands_update':
       case 'plan_update':
       case 'plan_removed':
       case 'compaction_update':

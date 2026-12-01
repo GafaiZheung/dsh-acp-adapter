@@ -113,45 +113,110 @@ export function fieldChoices(field: Pick<z.infer<typeof fieldSchema>, 'oneOf' | 
   })) ?? field.enum?.map((value, index) => ({ value, label: field.enumNames?.[index] ?? value, description: undefined })) ?? []
 }
 
-export function validateQuestionAnswer(question: AcpQuestion, answer: unknown): AcpQuestionDecision {
-  if (typeof answer !== 'object' || answer === null || Array.isArray(answer)) return { action: 'decline' }
+export type QuestionValidationResult =
+  | { readonly ok: true; readonly content: Record<string, string | number | boolean | string[]> }
+  | { readonly ok: false; readonly errors: readonly string[] }
+
+export function validateQuestionAnswerDetailed(question: AcpQuestion, answer: unknown): QuestionValidationResult {
+  if (typeof answer !== 'object' || answer === null || Array.isArray(answer)) {
+    return { ok: false, errors: ['Expected an object of answers'] }
+  }
   const submitted = answer as Record<string, unknown>
   const values: [string, string | number | boolean | string[]][] = []
+  const errors: string[] = []
   for (const [key, field] of Object.entries(question.requestedSchema.properties)) {
+    const labelName = field.title ?? key
     const value = Object.hasOwn(submitted, key) ? submitted[key] : undefined
     if (value === undefined) {
-      if (question.requestedSchema.required?.includes(key)) return { action: 'decline' }
+      if (question.requestedSchema.required?.includes(key)) {
+        errors.push(`${labelName}: required`)
+      }
       continue
     }
     switch (field.type) {
       case 'string': {
-        if (typeof value !== 'string' || value.length > (field.maxLength ?? 16_384) || value.length < (field.minLength ?? 0)) return { action: 'decline' }
+        if (typeof value !== 'string') {
+          errors.push(`${labelName}: expected a string`)
+          break
+        }
+        if (value.length < (field.minLength ?? 0)) {
+          errors.push(`${labelName}: must be at least ${String(field.minLength)} characters`)
+          break
+        }
+        if (value.length > (field.maxLength ?? 16_384)) {
+          errors.push(`${labelName}: exceeds maximum length ${String(field.maxLength ?? 16_384)}`)
+          break
+        }
         const choices = fieldChoices(field)
-        if (choices.length > 0 && !choices.some(choice => choice.value === value)) return { action: 'decline' }
-        if (field.format === 'email' && !z.email().safeParse(value).success) return { action: 'decline' }
-        if (field.format === 'uri' && !z.url().safeParse(value).success) return { action: 'decline' }
-        if (field.format === 'date' && !z.iso.date().safeParse(value).success) return { action: 'decline' }
-        if (field.format === 'date-time' && !z.iso.datetime({ offset: true }).safeParse(value).success) return { action: 'decline' }
+        if (choices.length > 0 && !choices.some(choice => choice.value === value)) {
+          errors.push(`${labelName}: must be one of the available options`)
+          break
+        }
+        if (field.format === 'email' && !z.email().safeParse(value).success) {
+          errors.push(`${labelName}: must be a valid email address`)
+          break
+        }
+        if (field.format === 'uri' && !z.url().safeParse(value).success) {
+          errors.push(`${labelName}: must be a valid URL`)
+          break
+        }
+        if (field.format === 'date' && !z.iso.date().safeParse(value).success) {
+          errors.push(`${labelName}: must be a valid YYYY-MM-DD date`)
+          break
+        }
+        if (field.format === 'date-time' && !z.iso.datetime({ offset: true }).safeParse(value).success) {
+          errors.push(`${labelName}: must be a valid ISO-8601 date-time with timezone offset`)
+          break
+        }
         values.push([key, value])
         break
       }
       case 'array': {
         const allowed = new Set(fieldChoices(field.items ?? {}).map(choice => choice.value))
-        if (!Array.isArray(value) || value.length < (field.minItems ?? 0) || value.length > (field.maxItems ?? 100)
-          || new Set(value).size !== value.length || !value.every(item => allowed.has(item))) return { action: 'decline' }
+        if (!Array.isArray(value)) {
+          errors.push(`${labelName}: expected a list of selections`)
+          break
+        }
+        if (value.length < (field.minItems ?? 0) || value.length > (field.maxItems ?? 100)) {
+          errors.push(`${labelName}: select between ${String(field.minItems ?? 0)} and ${String(field.maxItems ?? 100)} items`)
+          break
+        }
+        if (new Set(value).size !== value.length || !value.every(item => allowed.has(item))) {
+          errors.push(`${labelName}: contains invalid or duplicate selection`)
+          break
+        }
         values.push([key, value])
         break
       }
       case 'number':
       case 'integer':
-        if (typeof value !== 'number' || !Number.isFinite(value) || (field.type === 'integer' && !Number.isInteger(value))
-          || value < (field.minimum ?? -Infinity) || value > (field.maximum ?? Infinity)) return { action: 'decline' }
+        if (typeof value !== 'number' || !Number.isFinite(value)) {
+          errors.push(`${labelName}: must be a valid ${field.type}`)
+          break
+        }
+        if (field.type === 'integer' && !Number.isInteger(value)) {
+          errors.push(`${labelName}: must be an integer`)
+          break
+        }
+        if (value < (field.minimum ?? -Infinity) || value > (field.maximum ?? Infinity)) {
+          errors.push(`${labelName}: out of allowed range`)
+          break
+        }
         values.push([key, value])
         break
       case 'boolean':
-        if (typeof value !== 'boolean') return { action: 'decline' }
+        if (typeof value !== 'boolean') {
+          errors.push(`${labelName}: expected true or false`)
+          break
+        }
         values.push([key, value])
     }
   }
-  return { action: 'accept', content: Object.fromEntries(values) }
+  if (errors.length > 0) return { ok: false, errors }
+  return { ok: true, content: Object.fromEntries(values) }
+}
+
+export function validateQuestionAnswer(question: AcpQuestion, answer: unknown): AcpQuestionDecision {
+  const result = validateQuestionAnswerDetailed(question, answer)
+  return result.ok ? { action: 'accept', content: result.content } : { action: 'decline' }
 }

@@ -122,6 +122,12 @@ export class AcpEventQueue {
     return this.data.some((event: AcpEvent) => event.type !== 'done' && event.type !== 'error')
   }
 
+  /** Peek the next event type that `next()` would immediately return without blocking. */
+  peekNextType(): AcpEvent['type'] | undefined {
+    if (this.failure !== undefined || this.ended) return undefined
+    return this.control[0]?.type ?? this.data[0]?.type
+  }
+
   /** Enqueue one event. Throws `ACP_OUTPUT_OVERFLOW` past the hard byte cap. */
   push(event: AcpEvent): void {
     if (!this.accepting || this.ended) return

@@ -27,6 +27,7 @@ export interface AcpErrorOptions {
   readonly data?: unknown
   readonly cause?: unknown
   readonly phase?: AcpSetupPhase
+  readonly hint?: string
 }
 
 export class AcpError extends Error {
@@ -35,6 +36,7 @@ export class AcpError extends Error {
   readonly jsonRpcCode?: number
   readonly stderrTail?: string
   readonly data?: unknown
+  readonly hint?: string
   phase?: AcpSetupPhase
   diagnosticId?: string
 
@@ -44,6 +46,9 @@ export class AcpError extends Error {
     this.code = code
     this.recoverable = options.recoverable ?? false
     this.phase = options.phase
+    if (options.hint !== undefined && options.hint !== '') {
+      this.hint = options.hint
+    }
     if (options.jsonRpcCode !== undefined) {
       this.jsonRpcCode = options.jsonRpcCode
     }

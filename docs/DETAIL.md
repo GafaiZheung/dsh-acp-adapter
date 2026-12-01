@@ -160,8 +160,10 @@ ACP 后端独立管理系统提示词、历史和工具上下文。桥接层从 
 
 ### ACP 会话操作
 
-- `/acp-status` 可在任意会话运行；不带参数读取缓存，`refresh` 重新解析可执行文件，`check [backend]` 启动后端做 initialize 并读取可选 auth 状态。
-- `/acp-model` 和 `/acp-permissions` 使用后端确认的会话设置，适用于空闲回合。模型选项和权限模式由对应的 CLI 提供。
+- `/acp-status` 可在任意会话运行；不带参数读取缓存，`refresh` 重新解析可执行文件，`check [backend]` 启动后端做 initialize 并读取可选 auth 状态；`/acp-doctor` 进一步汇总当前会话 FSM 状态、已选项快照与最近 5 条脱敏诊断记录。
+- `/acp-model`、`/acp-effort`、`/acp-permissions` 使用 `binding.selectOption()` 修改并同步持久化到 `acp_bridge` 会话记录及 `acp_bridge_cache` 后端偏好，支持在恢复/`--fresh` 重启与新建同后端会话时自动重放。
+- `/acp-restart [--fresh]` 重启底层 CLI 进程（`--fresh` 重新建立 ACP 上下文同时保持用户所选模型/思考强度/权限模式）；`/acp-cmd` 可查看与发送 `available_commands_update` 广告的后端斜杠命令。
+- Composer Dock 与 Header Pill：通过 Typert `acpComposer/subscribeSession` 实时流推送工具标题、计划进度条（`plan`）、连接态与降级通知；当宿主不支持自定义流时自动退回受运行态约束的轮询机制。
 - `/acp-pause` 保留 DSH 队列和历史，并结算活动回合。`/acp-resume` 唤醒队列。`/acp-interrupt 消息` 走取消后下一轮优先发送的路径。
 - ACP 表单模式的提问映射到 DSH 原生问答。取消关联回合时撤回表单，提交结果回传同一反向 RPC。用户答案不会作为单独的聊天消息写入历史。
 - Codex 在选项题中声明的可选 `user_note` 使用同一道 DSH 问题的原生文本入口。只选选项即可提交。填写自定义答案时，桥接层把文本写回 Codex 对应的补充字段。

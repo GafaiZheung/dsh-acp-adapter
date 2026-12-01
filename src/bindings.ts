@@ -32,8 +32,10 @@ import type { StdioAcpClient } from './acp/client'
 import type { AcpSessionOption } from './acp/interaction'
 import type {
   AcpAuthStatus,
+  AcpAvailableCommand,
   AcpClient,
   AcpEvent,
+  AcpInitializeResult,
   AcpLogger,
   AcpPermissionOption,
   AcpProcessSpawner,
@@ -42,6 +44,11 @@ import type {
   DshApprovalOutcome,
 } from './acp/types'
 import { AcpEventQueue } from './acp/event-queue'
+import { resolveBackendDialect, shouldRecycleAfterCancel } from './backends/registry'
+import type { BackendDialect } from './backends/types'
+import { SessionDiagnostics } from './bridge/diagnostics'
+import { SessionFsm } from './bridge/session-fsm'
+import type { SessionFsmSnapshot, SessionNotice } from './bridge/session-fsm'
 import { toBackendSpec } from './config'
 import type { ResolvedBackend } from './config'
 import { ACP_TOOL_NAME } from './tools'
@@ -49,7 +56,8 @@ import type { AcpToolArguments, AcpToolResult } from './tools'
 import { askAcpQuestion } from './questions'
 import type { QuestionsFace } from './questions'
 import { BridgeError, toLlmFailure } from './errors'
-import type { AcpSessionRecord, AcpSessionStore } from './storage'
+import { formatPermissionSummary } from './shared/tool-presentation'
+import type { AcpCacheStore, AcpSelectedOptions, AcpSessionRecord, AcpSessionStore } from './storage'
 
 /** Approval service face used by the binding (fail-closed when absent). */
 export interface ApprovalFace {
@@ -70,6 +78,8 @@ export interface BindingOptions {
   readonly cwd: string
   readonly spawner: AcpProcessSpawner
   readonly storage: AcpSessionStore
+  readonly cacheStore?: AcpCacheStore
+  readonly diagnostics?: SessionDiagnostics
   readonly approval: ApprovalFace | undefined
   readonly questions?: QuestionsFace
   readonly logger: AcpLogger
@@ -79,10 +89,34 @@ export interface BindingOptions {
   /** Called whenever this binding starts or stops holding a live process. */
   readonly onClientStateChange: () => void
   readonly onImageCapability?: (supported: boolean) => void
+  readonly onPromptCapabilities?: (capabilities: NonNullable<AcpInitializeResult['promptCapabilities']>) => void
+  readonly onAvailableCommands?: (commands: readonly AcpAvailableCommand[]) => void
   /** Backend-pushed session title (already de-duplicated by the ACP client). */
   readonly onSessionTitle?: (title: string) => void
   /** Backend authentication state from initialize, auth/status, or updates. */
   readonly onAuthStatus?: (status: AcpAuthStatus) => void
+}
+
+export interface BindingPlanStep {
+  readonly content: string
+  readonly status?: string
+  readonly priority?: string
+}
+
+export interface BindingSessionSnapshot {
+  readonly sessionId: string
+  readonly backend: string
+  readonly cwd: string
+  readonly processId?: number
+  readonly acpSessionId?: string
+  readonly agentInfo?: { readonly name: string; readonly version: string }
+  readonly paused: boolean
+  readonly fsm: SessionFsmSnapshot
+  readonly selectedOptions: AcpSelectedOptions
+  readonly availableCommands: readonly AcpAvailableCommand[]
+  readonly activeToolTitles?: readonly string[]
+  readonly plan?: readonly BindingPlanStep[]
+  readonly contextUsage?: { readonly used: number; readonly size: number }
 }
 
 interface PendingTool {
@@ -102,6 +136,8 @@ export class AcpSessionBinding {
   readonly cwd: string
   private readonly spawner: AcpProcessSpawner
   private readonly storage: AcpSessionStore
+  private readonly cacheStore: AcpCacheStore | undefined
+  private readonly diagnostics: SessionDiagnostics | undefined
   private readonly approval: ApprovalFace | undefined
   private readonly questions: QuestionsFace | undefined
   private readonly logger: AcpLogger
@@ -109,8 +145,16 @@ export class AcpSessionBinding {
   private readonly maxConcurrentSessions: number
   private readonly onClientStateChange: () => void
   private readonly onImageCapability: BindingOptions['onImageCapability']
+  private readonly onPromptCapabilities: BindingOptions['onPromptCapabilities']
+  private readonly onAvailableCommandsCallback: BindingOptions['onAvailableCommands']
   private readonly onSessionTitle: BindingOptions['onSessionTitle']
   private readonly onAuthStatus: BindingOptions['onAuthStatus']
+  private readonly fsm = new SessionFsm()
+  private resolvedDialect: BackendDialect
+  private selectedOptions: AcpSelectedOptions = {}
+  private lastResetReason: string | undefined
+  private lastAgentInfo: { name: string; version: string } | undefined
+  private lastAvailableCommands: readonly AcpAvailableCommand[] = []
   private authStatusValue: AcpAuthStatus | undefined
   private pendingTitle: string | undefined
   private client: StdioAcpClient | undefined
@@ -130,7 +174,10 @@ export class AcpSessionBinding {
   private promptSettled = true
   private promptEndedNormally = false
   private readonly pendingTools = new Map<string, PendingTool>()
+  private readonly activeToolTitles = new Map<string, string>()
   private readonly toolResults = new Map<string, ToolResult>()
+  private readonly stateListeners = new Set<() => void>()
+  private lastPlanEntries: readonly BindingPlanStep[] = []
   private idleTimer: ReturnType<typeof setTimeout> | undefined
   private recycleTimer: ReturnType<typeof setTimeout> | undefined
   private disposed = false
@@ -143,6 +190,8 @@ export class AcpSessionBinding {
     this.cwd = options.cwd
     this.spawner = options.spawner
     this.storage = options.storage
+    this.cacheStore = options.cacheStore
+    this.diagnostics = options.diagnostics
     this.approval = options.approval
     this.questions = options.questions
     this.logger = options.logger
@@ -150,11 +199,36 @@ export class AcpSessionBinding {
     this.maxConcurrentSessions = options.maxConcurrentSessions
     this.onClientStateChange = options.onClientStateChange
     this.onImageCapability = options.onImageCapability
+    this.onPromptCapabilities = options.onPromptCapabilities
+    this.onAvailableCommandsCallback = options.onAvailableCommands
     this.onSessionTitle = options.onSessionTitle
     this.onAuthStatus = options.onAuthStatus
+    this.resolvedDialect = resolveBackendDialect({
+      backendId: options.backend.id,
+      explicitDialect: options.backend.dialect,
+    })
     const record = this.storage.get(String(this.sessionId))
-    if (record?.backend === options.backend.id && record.cwd === options.cwd) {
-      this.acpSessionId = record.acpSessionId
+    if (record?.backend === options.backend.id) {
+      if (record.selectedOptions !== undefined) {
+        this.selectedOptions = { ...record.selectedOptions }
+      }
+      this.lastAgentInfo = record.lastAgentInfo
+      this.lastResetReason = record.lastResetReason
+      if (record.cwd === options.cwd) {
+        this.acpSessionId = record.acpSessionId
+      } else if (record.acpSessionId !== undefined) {
+        this.lastResetReason = 'cwd_changed'
+        this.fsm.setNotice(
+          'context_reset',
+          `${options.backend.label}: working directory changed; a fresh ACP context will start while keeping your options.`,
+        )
+        this.diagnostics?.record({
+          backend: options.backend.id,
+          sessionId: String(this.sessionId),
+          kind: 'reset',
+          message: `Working directory changed from ${record.cwd} to ${options.cwd}; cleared acpSessionId`,
+        })
+      }
     }
   }
 
@@ -176,18 +250,66 @@ export class AcpSessionBinding {
     return this.storage.get(String(this.sessionId))?.paused === true
   }
 
-  async setPaused(paused: boolean): Promise<void> {
-    const id = String(this.sessionId)
-    const now = Date.now()
-    const existing = this.storage.get(id)
-    await this.storage.put(id, {
+  get dialect(): BackendDialect {
+    return this.resolvedDialect
+  }
+
+  get availableCommands(): readonly AcpAvailableCommand[] {
+    return this.client?.connected === true ? this.client.availableCommands : this.lastAvailableCommands
+  }
+
+  get notice(): SessionNotice | undefined {
+    return this.fsm.notice
+  }
+
+  dismissNotice(): void {
+    this.fsm.dismissNotice()
+    this.notifyStateChange()
+  }
+
+  onStateChange(listener: () => void): () => void {
+    this.stateListeners.add(listener)
+    return () => {
+      this.stateListeners.delete(listener)
+    }
+  }
+
+  private notifyStateChange(): void {
+    for (const listener of this.stateListeners) {
+      try {
+        listener()
+      } catch {
+        /* ignore subscriber failures */
+      }
+    }
+  }
+
+  get selectedOptionsSnapshot(): AcpSelectedOptions {
+    return { ...this.selectedOptions }
+  }
+
+  sessionSnapshot(): BindingSessionSnapshot {
+    const usage = this.contextUsage
+    return {
+      sessionId: String(this.sessionId),
       backend: this.backend.id,
       cwd: this.cwd,
-      createdAt: existing?.createdAt ?? now,
-      lastUsedAt: existing?.lastUsedAt ?? now,
+      ...(this.clientProcessId === undefined ? {} : { processId: this.clientProcessId }),
       ...(this.acpSessionId === undefined ? {} : { acpSessionId: this.acpSessionId }),
-      paused,
-    })
+      ...(this.lastAgentInfo === undefined ? {} : { agentInfo: this.lastAgentInfo }),
+      paused: this.paused,
+      fsm: this.fsm.snapshot(),
+      selectedOptions: { ...this.selectedOptions },
+      availableCommands: this.availableCommands,
+      ...(this.activeToolTitles.size === 0 ? {} : { activeToolTitles: [...this.activeToolTitles.values()].slice(0, 8) }),
+      ...(this.lastPlanEntries.length === 0 ? {} : { plan: this.lastPlanEntries }),
+      ...(usage === undefined ? {} : { contextUsage: usage }),
+    }
+  }
+
+  async setPaused(paused: boolean): Promise<void> {
+    await this.persistRecord({ paused })
+    this.notifyStateChange()
   }
 
   /** Whether this binding currently owns a connected CLI process. */
@@ -278,9 +400,13 @@ export class AcpSessionBinding {
     this.clearIdleTimer()
     this.clearRecycleTimer()
     this.toolResults.clear()
+    this.activeToolTitles.clear()
+    this.lastPlanEntries = []
     this.promptSettled = false
     this.promptEndedNormally = false
     this.cancelled = false
+    this.fsm.beginTurn()
+    this.notifyStateChange()
     const queue = new AcpEventQueue({ label: this.backend.label })
     this.streamQueue = queue
     this.promptTurn = turn
@@ -364,30 +490,38 @@ export class AcpSessionBinding {
           case 'tool-start': {
             const closed = closeOpen()
             if (closed !== undefined) yield closed
-            const args: AcpToolArguments = {
-              title: event.title,
-              ...event.kind === undefined ? {} : { kind: event.kind },
-              ...event.rawInput === undefined ? {} : { input: typeof event.rawInput === 'string' ? event.rawInput : undefined },
-            }
-            const argumentsJson = JSON.stringify(args)
-            const callIndex = index++
-            yield { type: 'block-start', index: callIndex, blockType: 'tool-call' }
-            yield {
-              type: 'tool-call-delta',
-              index: callIndex,
-              id: event.callId as unknown as ToolCallId,
-              name: ACP_TOOL_NAME,
-              argumentsDelta: argumentsJson,
-            }
-            yield {
-              type: 'block-end',
-              index: callIndex,
-              block: {
-                type: 'tool-call',
-                id: event.callId as unknown as ToolCallId,
+            let emitted = 0
+            let currentTool: Extract<AcpEvent, { type: 'tool-start' }> | undefined = event
+            while (currentTool !== undefined && emitted < 16) {
+              const args: AcpToolArguments = {
+                title: currentTool.title,
+                ...currentTool.kind === undefined ? {} : { kind: currentTool.kind },
+                ...currentTool.rawInput === undefined ? {} : { input: typeof currentTool.rawInput === 'string' ? currentTool.rawInput : undefined },
+              }
+              const argumentsJson = JSON.stringify(args)
+              const callIndex = index++
+              yield { type: 'block-start', index: callIndex, blockType: 'tool-call' }
+              yield {
+                type: 'tool-call-delta',
+                index: callIndex,
+                id: currentTool.callId as unknown as ToolCallId,
                 name: ACP_TOOL_NAME,
-                arguments: argumentsJson,
-              },
+                argumentsDelta: argumentsJson,
+              }
+              yield {
+                type: 'block-end',
+                index: callIndex,
+                block: {
+                  type: 'tool-call',
+                  id: currentTool.callId as unknown as ToolCallId,
+                  name: ACP_TOOL_NAME,
+                  arguments: argumentsJson,
+                },
+              }
+              emitted += 1
+              currentTool = emitted < 16 && queue.peekNextType() === 'tool-start'
+                ? await queue.next(signal) as Extract<AcpEvent, { type: 'tool-start' }>
+                : undefined
             }
             yield { type: 'finish', reason: { kind: 'tool-calls' } }
             return
@@ -481,12 +615,74 @@ export class AcpSessionBinding {
   /** Abort the active prompt and wait for the pump to stop; process may survive. */
   async cancel(reason = 'ACP prompt cancelled'): Promise<void> {
     this.cancelled = true
+    this.fsm.markCancelling()
     this.promptAbort?.abort(new Error(reason))
     this.settlePendingTools(new BridgeError('ACP_TOOL_FAILED', reason))
     const pump = this.pumpTask
     if (pump !== undefined) {
       await Promise.race([pump.catch(() => {}), sleep(2_000)])
     }
+  }
+
+  /** Restart the CLI process (`fresh = true` resets CLI session context while keeping options). */
+  async restart(fresh = false): Promise<void> {
+    if (this.disposed) throw new BridgeError('ACP_DISPOSED', 'The ACP bridge plugin is unloaded')
+    if (this.promptOpen) {
+      await this.cancel('ACP session restarted')
+    }
+    await this.shutdownClient()
+    if (fresh) {
+      this.acpSessionId = undefined
+      this.lastResetReason = 'manual_fresh_restart'
+      this.fsm.setNotice(
+        'manual_restart',
+        `${this.backend.label}: started a fresh ACP context; selected model and permission mode are preserved.`,
+      )
+      this.diagnostics?.record({
+        backend: this.backend.id,
+        sessionId: String(this.sessionId),
+        kind: 'restart',
+        message: 'Fresh ACP restart requested (cleared acpSessionId; preserved selectedOptions)',
+      })
+      await this.persistRecord({ clearAcpSessionId: true, lastUsedAt: Date.now() })
+    } else {
+      this.fsm.setNotice('manual_restart', `${this.backend.label}: CLI process restarted.`)
+      this.diagnostics?.record({
+        backend: this.backend.id,
+        sessionId: String(this.sessionId),
+        kind: 'restart',
+        message: 'ACP process restart requested',
+      })
+    }
+    this.notifyStateChange()
+  }
+
+  /** Apply one option category and persist both per-session and per-backend preferences. */
+  async selectOption(
+    category: 'model' | 'mode' | 'thought_level',
+    value: string,
+    signal: AbortSignal,
+  ): Promise<AcpSessionOption> {
+    const client = await this.ensureClient(signal)
+    const option = client.options.find(candidate => candidate.category === category)
+    if (option === undefined || option.mutable === false) {
+      throw new Error(`This backend does not advertise an ACP ${category} selector`)
+    }
+    const updated = await client.selectOption(option, value, signal)
+    const nextSelected: AcpSelectedOptions = { ...this.selectedOptions, [category]: updated.currentValue }
+    if (category === 'model') {
+      const effort = client.options.find(candidate => candidate.category === 'thought_level')
+      if (effort === undefined) {
+        delete nextSelected.thought_level
+      } else if (nextSelected.thought_level !== undefined && !effort.options.some(c => c.value === nextSelected.thought_level)) {
+        nextSelected.thought_level = effort.currentValue
+      }
+    }
+    this.selectedOptions = nextSelected
+    await this.persistRecord({ lastUsedAt: Date.now() })
+    await this.cacheStore?.putPreference(this.backend.id, nextSelected)
+    this.notifyStateChange()
+    return updated
   }
 
   /** Close the CLI process but keep storage mapping and the binding (archive/idle). */
@@ -502,6 +698,7 @@ export class AcpSessionBinding {
 
   private async closeClient(): Promise<void> {
     this.cancelled = true
+    this.fsm.transitionConnection('closing')
     this.promptAbort?.abort(new Error('ACP process recycled'))
     this.settlePendingTools(new BridgeError('ACP_TOOL_FAILED', 'ACP process closed'))
     const pump = this.pumpTask
@@ -526,7 +723,9 @@ export class AcpSessionBinding {
     }
     await Promise.allSettled([opening, creating])
     this.markPromptSettled()
+    this.fsm.transitionConnection('detached')
     this.onClientStateChange()
+    this.notifyStateChange()
   }
 
   /** Full disposal: cancel, close process, reject waiters. Idempotent. */
@@ -625,6 +824,7 @@ export class AcpSessionBinding {
     const questions = this.questions
     const diagnosticId = randomUUID().slice(0, 8)
     this.diagnosticId = diagnosticId
+    this.fsm.transitionConnection('connecting')
     const client = createAcpClient({
       backend: toBackendSpec(this.backend),
       cwd: this.cwd,
@@ -643,6 +843,11 @@ export class AcpSessionBinding {
           this.onAuthStatus?.(status)
         },
       },
+      onAvailableCommands: commands => {
+        this.lastAvailableCommands = commands
+        this.onAvailableCommandsCallback?.(commands)
+        this.notifyStateChange()
+      },
       ...(questions === undefined ? {} : {
         askQuestion: (question, signal) => askAcpQuestion(questions, this.agent, this.backend.label, question, signal, error => {
           const code = typeof error === 'object' && error !== null && 'code' in error ? String(error.code) : 'UNKNOWN'
@@ -654,19 +859,43 @@ export class AcpSessionBinding {
     this.onClientStateChange()
     try {
       const capabilities = await client.initialize(signal)
+      this.resolvedDialect = resolveBackendDialect({
+        backendId: this.backend.id,
+        explicitDialect: this.backend.dialect,
+        ...(capabilities.agentInfo === undefined ? {} : { agentInfo: capabilities.agentInfo }),
+      })
+      if (capabilities.agentInfo !== undefined) {
+        this.lastAgentInfo = { name: capabilities.agentInfo.name, version: capabilities.agentInfo.version }
+      }
       this.onImageCapability?.(capabilities.promptCapabilities?.image === true)
+      if (capabilities.promptCapabilities !== undefined) {
+        this.onPromptCapabilities?.(capabilities.promptCapabilities)
+      }
       if (capabilities.authStatus !== undefined) {
         this.authStatusValue = capabilities.authStatus
         this.onAuthStatus?.(capabilities.authStatus)
       }
       signal.throwIfAborted()
       this.assertAvailable()
+      this.fsm.transitionConnection('handshaked')
       this.scheduleIdleRecycle()
       return client
     } catch (error) {
       if (isAcpError(error)) error.diagnosticId ??= diagnosticId
+      this.diagnostics?.record({
+        backend: this.backend.id,
+        sessionId: String(this.sessionId),
+        kind: 'error',
+        ...(isAcpError(error) && error.phase !== undefined ? { phase: error.phase } : { phase: 'initialize' }),
+        code: isAcpError(error) ? error.code : 'ACP_CONNECT_FAILED',
+        message: errorMessage(error),
+        ...(isAcpError(error) && error.stderrTail !== undefined ? { details: error.stderrTail } : {}),
+      })
       await client.close().catch(() => {})
-      if (this.client === client) this.client = undefined
+      if (this.client === client) {
+        this.client = undefined
+        this.fsm.transitionConnection('detached')
+      }
       this.onClientStateChange()
       throw error
     }
@@ -677,51 +906,141 @@ export class AcpSessionBinding {
     this.clearIdleTimer()
     try {
       const record = this.storage.get(String(this.sessionId))
+      let isBrandNew = false
       if (this.backend.resume === 'auto' && record?.acpSessionId !== undefined && this.acpSessionId !== undefined) {
         try {
           const info = await client.resumeSession({ sessionId: this.acpSessionId, cwd: this.cwd, signal })
           this.logger.debug?.(`ACP: resumed ${this.backend.label} session ${info.acpSessionId}`)
         } catch (error) {
           if (!isAcpError(error) || error.code !== 'ACP_RESUME_UNAVAILABLE') throw error
+          this.lastResetReason = 'resume_unavailable'
+          this.fsm.setNotice(
+            'resume_fallback',
+            `${this.backend.label}: could not resume the previous CLI context; started a fresh session while keeping your selected options.`,
+          )
+          this.diagnostics?.record({
+            backend: this.backend.id,
+            sessionId: String(this.sessionId),
+            kind: 'reset',
+            ...(error.phase === undefined ? {} : { phase: error.phase }),
+            code: error.code,
+            message: error.message,
+          })
           this.logger.warn(
             `ACP: ${this.backend.label} could not resume the previous CLI context (${error.message}); `
             + 'starting a new ACP session — the CLI will not remember earlier turns',
           )
+          isBrandNew = Object.keys(this.selectedOptions).length === 0
           await this.createSession(client, signal)
         }
       } else {
+        isBrandNew = record?.acpSessionId === undefined && Object.keys(this.selectedOptions).length === 0
         await this.createSession(client, signal)
       }
+      await this.restoreSelectedOptions(client, signal, isBrandNew)
       signal.throwIfAborted()
       this.assertAvailable()
       this.connectionSignal(client)
       this.sessionClient = client
+      this.fsm.transitionConnection('session_ready')
+      this.notifyStateChange()
       this.scheduleIdleRecycle()
       await this.flushPendingTitle(client)
       return client
     } catch (error) {
       if (isAcpError(error)) error.diagnosticId ??= diagnosticId
+      this.diagnostics?.record({
+        backend: this.backend.id,
+        sessionId: String(this.sessionId),
+        kind: 'error',
+        ...(isAcpError(error) && error.phase !== undefined ? { phase: error.phase } : { phase: 'session' }),
+        code: isAcpError(error) ? error.code : 'ACP_SESSION_ERROR',
+        message: errorMessage(error),
+      })
       await client.close().catch(() => {})
-      if (this.client === client) this.client = undefined
+      if (this.client === client) {
+        this.client = undefined
+        this.fsm.transitionConnection('detached')
+      }
       this.onClientStateChange()
       throw error
     }
   }
 
+  private async restoreSelectedOptions(client: StdioAcpClient, signal: AbortSignal, isBrandNew: boolean): Promise<void> {
+    const desired: AcpSelectedOptions = { ...this.selectedOptions }
+    if (isBrandNew) {
+      const pref = this.cacheStore?.getPreference(this.backend.id)
+      if (pref?.model !== undefined && desired.model === undefined) desired.model = pref.model
+      if (pref?.thought_level !== undefined && desired.thought_level === undefined) desired.thought_level = pref.thought_level
+      if (pref?.mode !== undefined && desired.mode === undefined) desired.mode = pref.mode
+    }
+    const nextSelected: AcpSelectedOptions = { ...this.selectedOptions }
+    for (const category of ['model', 'thought_level', 'mode'] as const) {
+      const target = desired[category]
+      if (target === undefined) continue
+      const option = client.options.find(candidate => candidate.category === category)
+      if (option === undefined || option.mutable === false) continue
+      if (!option.options.some(choice => choice.value === target)) continue
+      if (option.currentValue !== target) {
+        try {
+          const updated = await client.selectOption(option, target, signal)
+          nextSelected[category] = updated.currentValue
+        } catch (error) {
+          this.logger.warn(`ACP: could not restore ${category}="${target}" on ${this.backend.label}: ${errorMessage(error)}`)
+          this.diagnostics?.record({
+            backend: this.backend.id,
+            sessionId: String(this.sessionId),
+            kind: 'error',
+            phase: 'restore_options',
+            message: `Failed to restore ${category}=${target}: ${errorMessage(error)}`,
+          })
+          continue
+        }
+      } else {
+        nextSelected[category] = target
+      }
+    }
+    this.selectedOptions = nextSelected
+    await this.persistRecord({ lastUsedAt: Date.now() })
+  }
+
   private async createSession(client: AcpClient, signal: AbortSignal): Promise<void> {
     const info = await client.newSession({ cwd: this.cwd, signal })
     this.acpSessionId = info.acpSessionId
+    await this.persistRecord({ acpSessionId: info.acpSessionId, lastUsedAt: Date.now() })
+  }
+
+  private async persistRecord(overrides: {
+    acpSessionId?: string
+    clearAcpSessionId?: boolean
+    paused?: boolean
+    lastUsedAt?: number
+  } = {}): Promise<void> {
+    const id = String(this.sessionId)
     const now = Date.now()
-    const existing = this.storage.get(String(this.sessionId))
+    const existing = this.storage.get(id)
+    const nextAcpSessionId = overrides.clearAcpSessionId
+      ? undefined
+      : overrides.acpSessionId ?? this.acpSessionId ?? existing?.acpSessionId
+    const nextPaused = overrides.paused ?? existing?.paused
+    const selectedEntries = Object.keys(this.selectedOptions).length > 0
+      ? this.selectedOptions
+      : existing?.selectedOptions
+    const resetReason = this.lastResetReason ?? existing?.lastResetReason
+    const agentInfo = this.lastAgentInfo ?? existing?.lastAgentInfo
     const record: AcpSessionRecord = {
       backend: this.backend.id,
-      acpSessionId: info.acpSessionId,
       cwd: this.cwd,
       createdAt: existing?.createdAt ?? now,
-      lastUsedAt: now,
-      ...(existing?.paused === undefined ? {} : { paused: existing.paused }),
+      lastUsedAt: overrides.lastUsedAt ?? existing?.lastUsedAt ?? now,
+      ...(nextAcpSessionId === undefined ? {} : { acpSessionId: nextAcpSessionId }),
+      ...(nextPaused === undefined ? {} : { paused: nextPaused }),
+      ...(selectedEntries === undefined || Object.keys(selectedEntries).length === 0 ? {} : { selectedOptions: selectedEntries }),
+      ...(resetReason === undefined ? {} : { lastResetReason: resetReason }),
+      ...(agentInfo === undefined ? {} : { lastAgentInfo: agentInfo }),
     }
-    await this.storage.put(String(this.sessionId), record)
+    await this.storage.put(id, record)
   }
 
   private async pump(
@@ -741,11 +1060,30 @@ export class AcpSessionBinding {
             this.handleToolUpdate(event)
             break
           default:
+            if (event.type === 'text' || event.type === 'thought') {
+              this.fsm.markStreaming()
+            } else if (event.type === 'tool-start') {
+              this.activeToolTitles.set(event.callId, event.title)
+              this.fsm.trackToolStart(event.callId)
+              this.notifyStateChange()
+            } else if (event.type === 'plan') {
+              this.lastPlanEntries = parsePlanEntries(event.entries)
+              this.notifyStateChange()
+            } else if (event.type === 'usage') {
+              this.notifyStateChange()
+            }
             queue.push(event)
             if (event.type === 'done') {
               if (event.stopReason === 'cancelled') this.scheduleCancelRecycle()
               this.markPromptSettled(event.stopReason === 'end_turn')
             } else if (event.type === 'error') {
+              this.diagnostics?.record({
+                backend: this.backend.id,
+                sessionId: String(this.sessionId),
+                kind: 'error',
+                code: event.code,
+                message: event.message,
+              })
               this.markPromptSettled()
             }
             break
@@ -758,6 +1096,14 @@ export class AcpSessionBinding {
         this.scheduleCancelRecycle()
         return
       }
+      this.diagnostics?.record({
+        backend: this.backend.id,
+        sessionId: String(this.sessionId),
+        kind: 'error',
+        ...(isAcpError(error) && error.phase !== undefined ? { phase: error.phase } : { phase: 'prompt' }),
+        code: isAcpError(error) ? error.code : 'ACP_ERROR',
+        message: errorMessage(error),
+      })
       queue.push({ type: 'error', code: isAcpError(error) ? error.code : 'ACP_ERROR', message: errorMessage(error) })
       queue.close()
       this.markPromptSettled()
@@ -767,7 +1113,16 @@ export class AcpSessionBinding {
   }
 
   private handleToolUpdate(event: Extract<AcpEvent, { type: 'tool-update' }>): void {
-    if (event.status !== 'completed' && event.status !== 'failed' && event.status !== 'cancelled') return
+    if (event.status !== 'completed' && event.status !== 'failed' && event.status !== 'cancelled') {
+      if (event.details?.title !== undefined && event.details.title.trim() !== '') {
+        this.activeToolTitles.set(event.callId, event.details.title)
+        this.notifyStateChange()
+      }
+      return
+    }
+    this.activeToolTitles.delete(event.callId)
+    this.fsm.trackToolEnd(event.callId)
+    this.notifyStateChange()
     const result = { text: event.text ?? '', ...(event.details === undefined ? {} : { details: event.details }) }
     this.toolResults.set(event.callId, { status: event.status, ...result })
     const pending = this.pendingTools.get(event.callId)
@@ -796,6 +1151,12 @@ export class AcpSessionBinding {
   ): Promise<void> {
     const requestSignal = AbortSignal.any([signal, event.signal])
     if (requestSignal.aborted) return
+    const summary = formatPermissionSummary({
+      backendLabel: this.backend.label,
+      title: event.title,
+      ...(event.kind === undefined ? {} : { kind: event.kind }),
+      ...(event.description === undefined ? {} : { description: event.description }),
+    })
     let outcome: DshApprovalOutcome
     if (this.approval === undefined) {
       outcome = 'unavailable'
@@ -806,8 +1167,8 @@ export class AcpSessionBinding {
           agent: this.agent,
           toolName: event.title,
           ...event.callId === undefined ? {} : { callId: event.callId as unknown as ToolCallId },
-          reason: event.description ?? event.title,
-          displayReason: { en: event.description ?? event.title, zh: event.description ?? event.title },
+          reason: summary.en,
+          displayReason: summary,
           signal: requestSignal,
         })
       } catch (error) {
@@ -818,10 +1179,21 @@ export class AcpSessionBinding {
       }
     }
     if (requestSignal.aborted) return
-    const decision = decideForApproval(outcome, event.options as readonly AcpPermissionOption[], message => this.logger.warn(`ACP: ${message}`))
+    const decision = decideForApproval(outcome, event.options as readonly AcpPermissionOption[], message => {
+      this.logger.warn(`ACP: ${message}`)
+      this.fsm.setNotice('permission_downgraded', message)
+      this.diagnostics?.record({
+        backend: this.backend.id,
+        sessionId: String(this.sessionId),
+        kind: 'permission_downgrade',
+        message,
+      })
+      this.notifyStateChange()
+    })
     client.respondPermission(event.requestId, decision)
     if (outcome === 'cancelled') {
       this.cancelled = true
+      this.fsm.markCancelling()
       this.promptAbort?.abort(new Error('ACP permission cancelled by the user'))
     }
   }
@@ -843,8 +1215,11 @@ export class AcpSessionBinding {
     if (this.promptSettled) return
     this.promptSettled = true
     this.promptEndedNormally = endedNormally
+    this.activeToolTitles.clear()
+    this.fsm.endTurn()
     this.streamQueue?.close()
     this.settlePendingTools(new BridgeError('ACP_TOOL_FAILED', 'ACP prompt settled before the tool returned a result'))
+    this.notifyStateChange()
     this.scheduleIdleRecycle()
   }
 
@@ -855,20 +1230,25 @@ export class AcpSessionBinding {
   }
 
   /**
-   * Recycle the CLI shortly after a cancelled prompt.
-   *
-   * Some real adapters (observed with `codex-acp 2.10.0`) can accept a new
-   * `session/prompt` after `session/cancel` but never answer it, wedging the
-   * turn until the prompt timeout. Recycling the process keeps the next turn
-   * healthy; the ACP session id stays in storage, so a backend with resume
-   * support restores the CLI context on reconnect.
+   * Recycle the CLI shortly after a cancelled prompt ONLY when the resolved
+   * dialect declares the post-cancel wedge quirk (e.g. `codex-acp`).
    */
   private scheduleCancelRecycle(): void {
     this.clearRecycleTimer()
     if (this.disposed) return
+    const version = this.lastAgentInfo?.version
+    if (!shouldRecycleAfterCancel(this.resolvedDialect, version)) return
+    const gen = this.fsm.connectionGen
     this.recycleTimer = setTimeout(() => {
       this.recycleTimer = undefined
-      if (this.disposed || !this.promptSettled) return
+      if (this.disposed || !this.promptSettled || this.fsm.connectionGen !== gen) return
+      this.fsm.setNotice('cancel_recycle', `${this.backend.label}: restarted after cancellation for stability; options are preserved.`)
+      this.diagnostics?.record({
+        backend: this.backend.id,
+        sessionId: String(this.sessionId),
+        kind: 'recycle',
+        message: `Recycled ${this.backend.label} (${version ?? 'unknown'}) after session/cancel`,
+      })
       this.logger.debug?.(`ACP: recycling ${this.backend.label} after a cancelled prompt`)
       void this.shutdownClient()
     }, 250)
@@ -887,9 +1267,17 @@ export class AcpSessionBinding {
     if (this.disposed) return
     const idleMs = this.backend.idleTimeoutMs
     if (!Number.isFinite(idleMs) || idleMs <= 0) return
+    const gen = this.fsm.connectionGen
     this.idleTimer = setTimeout(() => {
       this.idleTimer = undefined
-      if (this.disposed || !this.promptSettled) return
+      if (this.disposed || !this.promptSettled || this.fsm.connectionGen !== gen) return
+      this.fsm.setNotice('idle_recycle', `${this.backend.label}: idle process recycled; options will restore on next turn.`)
+      this.diagnostics?.record({
+        backend: this.backend.id,
+        sessionId: String(this.sessionId),
+        kind: 'recycle',
+        message: `Recycled idle ${this.backend.label} process after ${String(idleMs)}ms`,
+      })
       this.logger.debug?.(`ACP: recycling idle ${this.backend.label} process after ${String(idleMs)}ms`)
       void this.shutdownClient()
     }, idleMs)
@@ -911,9 +1299,8 @@ export class AcpSessionBinding {
   }
 
   private async persistUsage(): Promise<void> {
-    const existing = this.storage.get(String(this.sessionId))
-    if (existing === undefined) return
-    await this.storage.put(String(this.sessionId), { ...existing, lastUsedAt: Date.now() })
+    if (this.storage.get(String(this.sessionId)) === undefined && this.acpSessionId === undefined) return
+    await this.persistRecord({ lastUsedAt: Date.now() })
   }
 }
 
@@ -926,6 +1313,29 @@ function toTokenUsage(event: Extract<AcpEvent, { type: 'usage' }>): TokenUsage |
     outputTokens,
     ...event.totalTokens === undefined ? {} : { totalTokens: event.totalTokens },
   }
+}
+
+function parsePlanEntries(raw: readonly unknown[]): readonly BindingPlanStep[] {
+  const steps: BindingPlanStep[] = []
+  for (const item of raw) {
+    if (typeof item !== 'object' || item === null) continue
+    const rec = item as Record<string, unknown>
+    const content = typeof rec['content'] === 'string'
+      ? rec['content'].trim()
+      : typeof rec['title'] === 'string'
+        ? rec['title'].trim()
+        : ''
+    if (content === '') continue
+    const status = typeof rec['status'] === 'string' ? rec['status'] : undefined
+    const priority = typeof rec['priority'] === 'string' ? rec['priority'] : undefined
+    steps.push({
+      content,
+      ...(status === undefined ? {} : { status }),
+      ...(priority === undefined ? {} : { priority }),
+    })
+    if (steps.length >= 24) break
+  }
+  return steps
 }
 
 function errorMessage(error: unknown): string {

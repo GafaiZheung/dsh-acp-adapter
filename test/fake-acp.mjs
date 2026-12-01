@@ -508,6 +508,48 @@ const scenarios = {
     h.text(' flood done')
     h.finish('end_turn')
   },
+
+  async 'tool-concurrent-batch'(h) {
+    h.toolCall('batch_1', 'Read a.ts', { kind: 'read', rawInput: { file_path: 'a.ts' } })
+    h.toolCall('batch_2', 'Search pattern', { kind: 'search', rawInput: { pattern: 'foo', path: 'src' } })
+    await h.delay(20)
+    h.toolUpdate('batch_1', 'completed', { content: toolContentText('contents of a.ts') })
+    h.toolUpdate('batch_2', 'completed', { content: toolContentText('src/a.ts:1:foo') })
+    h.text('batch done')
+    h.finish('end_turn')
+  },
+
+  async 'structured-tools'(h) {
+    h.toolCall('st_exec', 'Run tests', { kind: 'execute', rawInput: { command: 'npm test', cwd: '/repo', description: 'Run suite' } })
+    h.toolUpdate('st_exec', 'completed', { content: toolContentText('ok'), rawOutput: { exitCode: 0 } })
+    h.toolCall('st_edit', 'Edit app.ts', { kind: 'edit', rawInput: { file_path: 'src/app.ts' } })
+    h.toolUpdate('st_edit', 'completed', {
+      content: [{ type: 'diff', path: 'src/app.ts', oldText: 'v1', newText: 'v2' }],
+    })
+    h.toolCall('st_fetch', 'Fetch docs', { kind: 'fetch', rawInput: { url: 'https://example.com/docs' } })
+    h.toolUpdate('st_fetch', 'completed', { content: toolContentText('<html>ok</html>'), rawOutput: { statusCode: 200 } })
+    h.text('structured done')
+    h.finish('end_turn')
+  },
+
+  async 'available-commands'(h) {
+    sendUpdate({
+      sessionUpdate: 'available_commands_update',
+      availableCommands: [
+        { name: 'plan', description: 'Create implementation plan' },
+        { name: 'review', description: 'Review diff', input: { hint: '[branch]' } },
+      ],
+    })
+    h.text('commands ready')
+    h.finish('end_turn')
+  },
+
+  async 'agy-inline-404'(h) {
+    h.text('Attempting upstream request...')
+    await h.delay(10)
+    h.text('⚠ NOT_FOUND (code 404): Requested entity was not found.\n')
+    h.finish('end_turn')
+  },
 }
 
 async function runPrompt(promptId, textValue, prompt) {
@@ -593,7 +635,9 @@ async function handleRequest(id, method, params) {
         protocolVersion: 1,
         agentInfo: MODE.startsWith('catalog-')
           ? { name: '@agentclientprotocol/codex-acp', title: 'Fake Codex ACP', version: '2.12.0' }
-          : { name: 'fake-acp', title: 'Fake ACP', version: '0.0.0' },
+          : MODE === 'agy-inline-404'
+            ? { name: 'antigravity', title: 'Antigravity', version: '1.5.17' }
+            : { name: 'fake-acp', title: 'Fake ACP', version: '0.0.0' },
         agentCapabilities: caps,
         authMethods: MODE === 'auth-required' ? [{ id: 'oauth-personal', name: 'OAuth personal', description: 'Sign in' }] : [],
       })
@@ -642,6 +686,11 @@ async function handleRequest(id, method, params) {
       if (MODE === 'load-only') {
         respondError(id, -32601, 'Method not found')
         return
+      }
+      if (MODE === 'resume-resets-options') {
+        state.model = 'small'
+        state.mode = 'ask'
+        state.effort = 'low'
       }
       state.sessionId = params?.sessionId ?? state.sessionId
       respond(id, { configOptions: configOptions() })

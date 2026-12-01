@@ -41,5 +41,20 @@
   "acpStatusNotRequired": "无需登录",
   "acpStatusInstall": "安装",
   "acpStatusLogin": "登录",
-  "acpStatusRunCheck": "运行“检测”读取登录状态"
+  "acpStatusRunCheck": "运行“检测”读取登录状态",
+  "acpStatusPaused": "已暂停",
+  "acpPhaseReady": "已就绪",
+  "acpPhaseConnecting": "连接中",
+  "acpPhaseIdle": "空闲",
+  "acpActionPause": "暂停",
+  "acpActionResume": "恢复",
+  "acpActionRestart": "重启 CLI",
+  "acpActionRestartFresh": "新开 ACP 上下文",
+  "acpActionRefresh": "刷新选项",
+  "acpActionDismiss": "关闭",
+  "acpCopyDiagnostics": "复制诊断信息",
+  "acpDockPaused": "{label} 会话已暂停",
+  "acpDockCancelling": "正在取消 {label} 轮次…",
+  "acpDockRunningTools": "{label}：正在执行 {count} 个工具",
+  "acpDockPlan": "计划"
 }

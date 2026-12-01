@@ -25,7 +25,10 @@ export async function acpPromptBlocks(
       outgoing = { type: 'text', text: block.text }
     } else if (block.type === 'image') {
       if (!capabilities?.image || block.offloaded) {
-        throw new BridgeError('ACP_UNSUPPORTED_CONTENT', 'This ACP backend cannot receive this image')
+        throw new BridgeError(
+          'ACP_UNSUPPORTED_CONTENT',
+          `This ACP backend cannot receive image "${block.attachment.name ?? 'image'}" (${block.offloaded ? 'offloaded' : 'image capability disabled'})`,
+        )
       }
       const image = await store.readImageRequest(block.attachment, {
         width: block.attachment.width,
@@ -33,7 +36,10 @@ export async function acpPromptBlocks(
         maxBytes: MAX_EMBEDDED_BYTES,
       }, signal)
       if (image.data.byteLength > MAX_EMBEDDED_BYTES) {
-        throw new BridgeError('ACP_UNSUPPORTED_CONTENT', 'The image exceeds the ACP attachment size limit')
+        throw new BridgeError(
+          'ACP_UNSUPPORTED_CONTENT',
+          `Image "${block.attachment.name ?? 'image'}" (${String(image.data.byteLength)} bytes) exceeds the ${String(MAX_EMBEDDED_BYTES)} byte ACP attachment limit`,
+        )
       }
       outgoing = { type: 'image', mimeType: image.mediaType, data: Buffer.from(image.data).toString('base64') }
     } else if (block.type === 'file') {
@@ -44,7 +50,12 @@ export async function acpPromptBlocks(
         let length = 0
         for await (const chunk of store.readFileStream(attachment, signal)) {
           length += chunk.byteLength
-          if (length > MAX_EMBEDDED_BYTES) throw new BridgeError('ACP_UNSUPPORTED_CONTENT', 'The file exceeds the ACP attachment size limit')
+          if (length > MAX_EMBEDDED_BYTES) {
+            throw new BridgeError(
+              'ACP_UNSUPPORTED_CONTENT',
+              `File "${attachment.name}" (${String(length)} bytes) exceeds the ${String(MAX_EMBEDDED_BYTES)} byte ACP attachment limit`,
+            )
+          }
           chunks.push(chunk)
         }
         const data = Buffer.concat(chunks, length)
@@ -59,13 +70,21 @@ export async function acpPromptBlocks(
       } else if (path !== undefined) {
         outgoing = { type: 'resource_link', uri: pathToFileURL(path).href, name: attachment.name, size: attachment.bytes }
       } else {
-        throw new BridgeError('ACP_UNSUPPORTED_CONTENT', `This ACP backend cannot access the attachment "${attachment.name}"`)
+        throw new BridgeError(
+          'ACP_UNSUPPORTED_CONTENT',
+          `This ACP backend cannot access attachment "${attachment.name}" (${String(attachment.bytes)} bytes; embeddedContext=${capabilities?.embeddedContext === true ? 'on' : 'off'})`,
+        )
       }
     } else {
       continue
     }
     bytes += Buffer.byteLength(JSON.stringify(outgoing)) + 1
-    if (bytes > MAX_PROMPT_BYTES) throw new BridgeError('ACP_UNSUPPORTED_CONTENT', 'The ACP message exceeds the total size limit')
+    if (bytes > MAX_PROMPT_BYTES) {
+      throw new BridgeError(
+        'ACP_UNSUPPORTED_CONTENT',
+        `ACP message payload (${String(bytes)} bytes) exceeds the ${String(MAX_PROMPT_BYTES)} byte total limit`,
+      )
+    }
     blocks.push(outgoing)
   }
   if (blocks.length === 0) throw new BridgeError('ACP_EMPTY_PROMPT', 'ACP prompt has no sendable content')

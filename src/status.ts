@@ -24,6 +24,8 @@ const readiness = z.object({
   resolvedPath: z.string().optional(),
   error: z.string().optional(),
   checkedAt: z.number().int().nonnegative(),
+  source: z.enum(['explicit', 'host-path', 'well-known', 'shell-path']).optional(),
+  fingerprint: z.string().optional(),
 })
 
 const auth = z.object({

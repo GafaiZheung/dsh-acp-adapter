@@ -1,79 +1,29 @@
-# Install this bridge as one bundle layer. Every backend is optional: a backend
-# whose CLI cannot be resolved still gets a preset whose description names the
-# install/sign-in command, so it is visible in the New Session picker before the
-# first prompt. Run `/acp-status` (any session) or open Settings → General →
-# ACP backends for the same guidance. Prefer absolute paths (`which codex-acp`)
-# in Desktop profiles, where the GUI process often inherits a narrower PATH than
-# a shell.
+# Install this bridge as one bundle layer. With `includeBuiltins: true`, all
+# built-in ACP backends (codex, claude-code, antigravity, opencode) are enabled
+# automatically using single-source-of-truth defaults and multi-tier Desktop PATH
+# discovery. Add entries under `backends:` only when you want to override a
+# built-in field (e.g. `enabled: false`, `command: /abs/path`, or `env:`), or
+# register a custom ACP CLI. Run `/acp-status` or open Settings → General →
+# ACP backends to verify installation and login status.
 - insert:
     - id: acp-bridge
       name: '@local/dsh-acp-bridge'
       config:
+        includeBuiltins: true
         registerPresets: true
+        sidebarIconPlacement: trailing
+        shellPathProbe: false
         maxConcurrentSessions: 4
-        backends:
-          codex:
-            enabled: true
-            label: Codex CLI
-            # https://www.npmjs.com/package/@agentclientprotocol/codex-acp
-            command: codex-acp
-            args: []
-            env:
-              # Never try to open a browser from a background agent process.
-              NO_BROWSER: '1'
-              # Optional: reuse a specific local `codex` binary.
-              # CODEX_PATH: /Users/you/.local/bin/codex
-            icon: codex
-            startupTimeoutMs: 20000
-            promptTimeoutMs: 600000
-            idleTimeoutMs: 600000
-            resume: auto
-            resumeStrategy: resume-or-load-drop-replay
-            authHint: 'Run `codex login` (or `codex login --device-auth`), or set CODEX_API_KEY / OPENAI_API_KEY in this backend env.'
-
-          claude-code:
-            enabled: true
-            label: Claude Code
-            # https://www.npmjs.com/package/@agentclientprotocol/claude-agent-acp
-            command: claude-agent-acp
-            args: []
-            env:
-              # Double-lock ACP v1 even if the adapter would negotiate v2.
-              CLAUDE_AGENT_ACP_PROTOCOL: 'v1'
-            icon: claude
-            startupTimeoutMs: 20000
-            promptTimeoutMs: 600000
-            idleTimeoutMs: 600000
-            resume: auto
-            resumeStrategy: resume-or-load-drop-replay
-            authHint: 'Run `claude auth login` (or `claude-agent-acp --cli auth login --claudeai`), or set ANTHROPIC_API_KEY / CLAUDE_CODE_OAUTH_TOKEN in this backend env.'
-
-          antigravity:
-            enabled: true
-            label: Antigravity
-            # Antigravity CLI (`agy`). The npm packages do not provide it;
-            # install it from the official Antigravity distribution.
-            command: agy
-            args: ['acp']
-            icon: antigravity
-            startupTimeoutMs: 20000
-            promptTimeoutMs: 600000
-            idleTimeoutMs: 600000
-            resume: auto
-            resumeStrategy: resume-or-load-drop-replay
-            authHint: 'Run `agy acp --login` (or `agy`) once in a terminal, or set GEMINI_API_KEY in this backend env.'
-
-          opencode:
-            enabled: true
-            label: OpenCode
-            # OpenCode 2.x CLI (`opencode acp`). Install from https://opencode.ai/docs/.
-            # Desktop: prefer the absolute path printed by `which opencode`.
-            command: opencode
-            args: ['acp']
-            icon: opencode
-            startupTimeoutMs: 30000
-            promptTimeoutMs: 600000
-            idleTimeoutMs: 600000
-            resume: auto
-            resumeStrategy: resume-or-load-drop-replay
-            authHint: 'Run `opencode auth login` in a terminal first.'
+        catalogCacheTtlMs: 86400000
+        backends: {}
+        # Example partial overrides (other built-in backends stay enabled):
+        # backends:
+        #   codex:
+        #     env:
+        #       CODEX_PATH: /Users/you/.local/bin/codex
+        #   antigravity:
+        #     enabled: false
+        #   my-custom-acp:
+        #     label: My Custom Agent
+        #     command: /usr/local/bin/my-acp
+        #     args: ['--stdio']

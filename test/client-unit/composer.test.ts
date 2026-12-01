@@ -56,10 +56,15 @@ describe('ACP native composer integration', () => {
       slots: {
         entries: () => [entry],
         subscribe: () => () => {},
-        inject: (key: string, callback: () => unknown) => { expect(key).toBe(permissionKey); callback() },
+        inject: (key: string, callback: () => unknown) => {
+          expect([permissionKey, 'conversation.input.dock', 'conversation.session.header.utilities']).toContain(key)
+          callback()
+        },
         register: (options: Record<string, unknown>, component: typeof render) => {
-          registration = options
-          render = component
+          if (options.name === permissionKey) {
+            registration = options
+            render = component
+          }
           return () => {}
         },
       },

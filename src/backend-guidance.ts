@@ -11,6 +11,8 @@
  * remote.
  */
 
+import type { ExecutableSource } from './backends/executable-resolver'
+
 /** Install, sign-in, verification, and documentation facts for one backend. */
 export interface BackendSetup {
   /** Install commands, most preferred first. */
@@ -34,6 +36,10 @@ export interface BackendReadiness {
   readonly status: BackendReadinessStatus
   /** Absolute executable path reported by the Host resolver. */
   readonly resolvedPath?: string
+  /** Where the executable was resolved (`explicit`, `host-path`, `well-known`, `shell-path`). */
+  readonly source?: ExecutableSource
+  /** Binary identity fingerprint (`resolvedPath:mtimeMs:size`) for catalog cache invalidation. */
+  readonly fingerprint?: string
   /** Resolution or handshake failure, when known. */
   readonly error?: string
   /** Unix epoch milliseconds of the last probe. */

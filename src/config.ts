@@ -1,17 +1,25 @@
 /**
  * Host plugin configuration: schemastery schema + defensive normalization.
  *
- * The schema is what the Cordis Loader validates before `apply`; `resolveConfig`
- * is the plugin's own guard for hand-built configs (tests, `--patch` overlays)
- * and for the invariants the schema cannot express: id shape, preset collisions,
- * and empty-command rejection.
+ * Supports two resolution modes:
+ * - `includeBuiltins: true` (default in Settings & `cordis.patch.yml`): starts
+ *   from all built-in backend descriptors and applies field-level partial
+ *   overrides (including `enabled: false` to disable one built-in) plus custom
+ *   backends, eliminating the "whole-dict overwrite" trap.
+ * - Explicit mode (`includeBuiltins` omitted/false in raw calls): resolves only
+ *   the entries declared in `backends` while still inheriting missing metadata
+ *   from built-in descriptors.
  */
 import z from '@deepseek-ai/schemastery'
 import { BUILTIN_BACKENDS } from './acp/presets'
+import { BUILTIN_DESCRIPTORS, findBuiltinDescriptor } from './backends/registry'
+import type { PlatformProbeCandidates } from './backends/types'
 import { defaultAuthHint, docsUrlOf, installHintOf } from './backend-guidance'
 import type { BackendSetup } from './backend-guidance'
 import type { BackendSpec } from './acp/types'
 import { BridgeError } from './errors'
+
+export type SidebarIconPlacement = 'leading' | 'trailing'
 
 /** One ACP agent backend. */
 export interface BackendConfig {
@@ -19,8 +27,8 @@ export interface BackendConfig {
   enabled?: boolean
   /** Display label for the preset picker and the sidebar tooltip. */
   label?: string
-  /** Executable path or bare PATH name (`which codex-acp`). */
-  command: string
+  /** Executable path or bare PATH name (`which codex-acp`). Optional when overriding a built-in backend. */
+  command?: string
   /** Arguments; never shell-interpreted. */
   args?: string[]
   /** Explicit environment overrides merged onto the host's scrubbed base. */
@@ -29,6 +37,8 @@ export interface BackendConfig {
   icon?: string
   /** Preset id override; defaults to `acp-<backend-id>`. */
   presetId?: string
+  /** Dialect override (`auto`, `codex`, `claude-code`, `antigravity`, `opencode`, `generic`). */
+  dialect?: string
   startupTimeoutMs?: number
   sessionSetupTimeoutMs?: number
   /** Maximum time without a session update while the backend is working. Zero disables it. */
@@ -51,27 +61,40 @@ export interface BackendConfig {
 
 /** Plugin configuration. */
 export interface BridgeConfig {
+  /** Automatically include all built-in backends and merge overrides on top (Schemastery default true). */
+  includeBuiltins?: boolean
   /** Backends keyed by backend id (`codex`, `claude-code`, `antigravity`, `opencode`, …). */
   backends?: Record<string, BackendConfig>
   /** Register one agent preset per runnable backend (default true). */
   registerPresets?: boolean
+  /** Sidebar icon placement: `leading` (before title when idle) or `trailing` (after timestamp). */
+  sidebarIconPlacement?: SidebarIconPlacement | 'auto'
+  /** Allow one-shot non-interactive login shell PATH probing if well-known directories miss the CLI. */
+  shellPathProbe?: boolean
   /** Upper bound of concurrently live ACP CLI processes (default 4). */
   maxConcurrentSessions?: number
+  /** Persistent catalog cache TTL in ms (default 86400000 = 24h; 0 disables persistent cache). */
+  catalogCacheTtlMs?: number
   /** Verbose diagnostics (default false). */
   debug?: boolean
 }
 
+const DEFAULT_CATALOG_CACHE_TTL_MS = 24 * 60 * 60 * 1000
+
 /** Schemastery schema exported as the plugin `Config`. */
 export const Config = z.object({
+  includeBuiltins: z.boolean().default(true)
+    .description('Automatically include built-in backends (Codex, Claude Code, Antigravity, OpenCode) and merge per-backend overrides.'),
   backends: z.dict(z.object({
     enabled: z.boolean().default(true).description('Enable this backend and list its preset.'),
     label: z.string().description('Display name in the preset picker, model picker, and sidebar.'),
-    command: z.string().required().description('Executable or absolute path. Desktop profiles should use `which <command>` output.'),
-    args: z.array(z.string()).default([]).description('Arguments passed to the CLI; never shell-interpreted.'),
+    command: z.string().description('Executable or absolute path (`which <command>`). Optional when overriding a built-in backend.'),
+    args: z.array(z.string()).description('Arguments passed to the CLI; never shell-interpreted.'),
     env: z.dict(z.string()).default({})
       .description('Explicit environment overrides. API keys must be set here because DSH scrubs inherited credentials.'),
     icon: z.string().description('Sidebar icon key: codex, claude, antigravity, opencode, or generic.'),
     presetId: z.string().description('Global preset id; defaults to acp-<backend-id>.'),
+    dialect: z.string().description('Optional dialect override (auto, codex, claude-code, antigravity, opencode, generic).'),
     startupTimeoutMs: z.natural().min(1).description('ACP initialize handshake timeout in milliseconds.'),
     sessionSetupTimeoutMs: z.natural().min(1).description('session/new, session/resume, and session/load timeout in milliseconds.'),
     promptTimeoutMs: z.natural().max(2_147_483_647)
@@ -85,9 +108,15 @@ export const Config = z.object({
     authHint: z.string().description('Actionable sign-in hint included in ACP_AUTH_REQUIRED errors and status.'),
     installHint: z.string().description('Install command(s) shown when the executable cannot be resolved.'),
     docsUrl: z.string().description('Official backend documentation URL.'),
-  })).default({}).description('ACP backends keyed by backend id.'),
+  })).default({}).description('ACP backend overrides (when includeBuiltins is true) or full backend definitions keyed by id.'),
   registerPresets: z.boolean().default(true).description('Register one ACP identity preset per enabled backend.'),
+  sidebarIconPlacement: z.union(['leading', 'trailing', 'auto'] as const).default('trailing')
+    .description('Sidebar session row icon placement: leading (before title when idle) or trailing (after time).'),
+  shellPathProbe: z.boolean().default(false)
+    .description('Probe login shell PATH once when Desktop GUI PATH and standard directories cannot find a CLI.'),
   maxConcurrentSessions: z.natural().min(1).default(4).description('Maximum concurrently live ACP CLI processes.'),
+  catalogCacheTtlMs: z.natural().max(7 * 24 * 60 * 60 * 1000).default(DEFAULT_CATALOG_CACHE_TTL_MS)
+    .description('Persistent model/mode catalog cache TTL in milliseconds (0 disables persistent catalog caching).'),
   debug: z.boolean().default(false).description('Enable verbose ACP protocol and lifecycle logs.'),
 })
 
@@ -100,6 +129,8 @@ export interface ResolvedBackend {
   readonly env: Readonly<Record<string, string>>
   readonly icon: string
   readonly presetId: string
+  readonly dialect?: string
+  readonly probeCandidates?: PlatformProbeCandidates
   readonly startupTimeoutMs: number | undefined
   readonly sessionSetupTimeoutMs: number | undefined
   readonly promptTimeoutMs: number | undefined
@@ -116,9 +147,13 @@ export interface ResolvedBackend {
 
 /** Fully normalized plugin configuration. */
 export interface ResolvedConfig {
+  readonly includeBuiltins: boolean
   readonly backends: readonly ResolvedBackend[]
   readonly registerPresets: boolean
+  readonly sidebarIconPlacement: SidebarIconPlacement
+  readonly shellPathProbe: boolean
   readonly maxConcurrentSessions: number
+  readonly catalogCacheTtlMs: number
   readonly debug: boolean
 }
 
@@ -126,17 +161,43 @@ const BACKEND_ID_PATTERN = /^[a-z0-9-]+$/
 
 /** Validate and normalize a (possibly parsed) plugin config. @throws BridgeError ACP_CONFIG_INVALID */
 export function resolveConfig(config: BridgeConfig | undefined): ResolvedConfig {
+  const includeBuiltins = config?.includeBuiltins === true
   const rawBackends = config?.backends ?? {}
+  const entries = new Map<string, BackendConfig>()
+
+  if (includeBuiltins) {
+    for (const descriptor of BUILTIN_DESCRIPTORS) {
+      entries.set(descriptor.id, {})
+    }
+    for (const [id, raw] of Object.entries(rawBackends)) {
+      if (!BACKEND_ID_PATTERN.test(id)) {
+        throw new BridgeError('ACP_CONFIG_INVALID', `backend id "${id}" must match ${BACKEND_ID_PATTERN.source}`)
+      }
+      const matched = BUILTIN_BACKENDS[id] ?? findBuiltinDescriptor(id)
+      const targetId = matched !== undefined && (id === matched.id || !Object.hasOwn(rawBackends, matched.id))
+        ? matched.id
+        : id
+      const prev = entries.get(targetId)
+      entries.set(targetId, prev === undefined ? raw : { ...prev, ...raw })
+    }
+  } else {
+    for (const [id, raw] of Object.entries(rawBackends)) {
+      entries.set(id, raw)
+    }
+  }
+
   const backends: ResolvedBackend[] = []
   const presetIds = new Set<string>()
   const diagnostics: string[] = []
 
-  for (const [id, raw] of Object.entries(rawBackends)) {
+  for (const [id, raw] of entries.entries()) {
     if (!BACKEND_ID_PATTERN.test(id)) {
       throw new BridgeError('ACP_CONFIG_INVALID', `backend id "${id}" must match ${BACKEND_ID_PATTERN.source}`)
     }
-    const builtin = BUILTIN_BACKENDS[id]
-    const command = typeof raw.command === 'string' ? raw.command.trim() : ''
+    const builtin = BUILTIN_BACKENDS[id] ?? findBuiltinDescriptor(id)
+    const command = raw.command !== undefined
+      ? (typeof raw.command === 'string' ? raw.command.trim() : '')
+      : (builtin !== undefined ? builtin.command : '')
     if (command === '') {
       throw new BridgeError('ACP_CONFIG_INVALID', `backend "${id}" must configure a non-empty command`)
     }
@@ -145,7 +206,7 @@ export function resolveConfig(config: BridgeConfig | undefined): ResolvedConfig 
     if (args.some(argument => typeof argument !== 'string')) {
       throw new BridgeError('ACP_CONFIG_INVALID', `backend "${id}" args must be strings`)
     }
-    const env: Record<string, string> = {}
+    const env: Record<string, string> = includeBuiltins && builtin?.env !== undefined ? { ...builtin.env } : {}
     for (const [key, value] of Object.entries(raw.env ?? {})) {
       if (typeof value !== 'string') {
         throw new BridgeError('ACP_CONFIG_INVALID', `backend "${id}" env "${key}" must be a string`)
@@ -188,6 +249,8 @@ export function resolveConfig(config: BridgeConfig | undefined): ResolvedConfig 
       env,
       icon: raw.icon ?? builtin?.icon ?? id,
       presetId,
+      ...(raw.dialect === undefined || raw.dialect.trim() === '' ? {} : { dialect: raw.dialect.trim() }),
+      ...(builtin?.probeCandidates === undefined ? {} : { probeCandidates: builtin.probeCandidates }),
       startupTimeoutMs: raw.startupTimeoutMs ?? builtin?.startupTimeoutMs,
       sessionSetupTimeoutMs: raw.sessionSetupTimeoutMs,
       promptTimeoutMs: raw.promptTimeoutMs ?? builtin?.promptTimeoutMs,
@@ -209,10 +272,21 @@ export function resolveConfig(config: BridgeConfig | undefined): ResolvedConfig 
     throw new BridgeError('ACP_CONFIG_INVALID', 'maxConcurrentSessions must be a positive integer')
   }
 
+  const catalogCacheTtlMs = config?.catalogCacheTtlMs ?? DEFAULT_CATALOG_CACHE_TTL_MS
+  if (!Number.isSafeInteger(catalogCacheTtlMs) || catalogCacheTtlMs < 0) {
+    throw new BridgeError('ACP_CONFIG_INVALID', 'catalogCacheTtlMs must be a non-negative integer')
+  }
+
+  const sidebarIconPlacement: SidebarIconPlacement = config?.sidebarIconPlacement === 'leading' ? 'leading' : 'trailing'
+
   return {
+    includeBuiltins,
     backends,
     registerPresets: config?.registerPresets !== false,
+    sidebarIconPlacement,
+    shellPathProbe: config?.shellPathProbe === true,
     maxConcurrentSessions,
+    catalogCacheTtlMs,
     debug: config?.debug === true,
   }
 }
@@ -230,6 +304,7 @@ export function toBackendSpec(backend: ResolvedBackend): BackendSpec {
     command: backend.command,
     args: backend.args,
     ...Object.keys(backend.env).length === 0 ? {} : { env: backend.env },
+    ...backend.dialect === undefined ? {} : { dialect: backend.dialect },
     ...backend.authMethodId === undefined ? {} : { authMethodId: backend.authMethodId },
     ...backend.authHint === undefined ? {} : { authHint: backend.authHint },
     ...backend.installHint === undefined ? {} : { installHint: backend.installHint },

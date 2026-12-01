@@ -1,18 +1,28 @@
 /**
- * Durable ACP session metadata (backend ↔ ACP session id) in the plugin's own
- * storage domain — never in the DSH session log.
+ * Durable ACP session metadata & persistent catalog/preference caches in
+ * plugin-owned storage domains — never in the DSH session log.
  *
- * The mapping only holds recovery metadata: backend id, the CLI's session id,
- * the working directory, and timestamps. Prompts, tool output, and stderr never
- * go here. When the host has no storage facility (`ctx.storageDomain` absent,
- * e.g. a minimal test composition), the store degrades to an in-memory map:
- * resume loses the ACP session id, the next turn creates a fresh CLI context, and
- * a warning says so.
+ * - `acp_bridge` (v1, unchanged table schema for 100% backward compatibility):
+ *   stores per-session recovery metadata (`backend`, `acpSessionId`, `cwd`,
+ *   `paused`, `selectedOptions`, `lastResetReason`, `lastAgentInfo`).
+ * - `acp_bridge_cache` (v1, separate domain so existing `acp_bridge.json`
+ *   tables are never disrupted): stores persistent `catalogs` (keyed by
+ *   `[backendId, executableFingerprint, cwd]`, LRU capped at 128) and
+ *   per-backend `preferences` (most recently selected `model`, `mode`,
+ *   `thought_level` to seed brand-new sessions).
  */
 import { z } from 'zod'
 import { defineDomain, domainTable } from '@deepseek-ai/dsh-storage-domain'
 import type { Domain } from '@deepseek-ai/dsh-storage-domain'
 import type { AcpLogger } from './acp/types'
+import type { ComposerOption } from './composer-contract'
+
+/** User-selected ACP options persisted per session (and per backend as default). */
+export interface AcpSelectedOptions {
+  model?: string
+  mode?: string
+  thought_level?: string
+}
 
 /** One session's recovery record (key = DSH session id). */
 export interface AcpSessionRecord {
@@ -27,7 +37,19 @@ export interface AcpSessionRecord {
   /** Last time this session prompted (epoch ms). */
   lastUsedAt: number
   paused?: boolean
+  /** Explicitly selected ACP session options (`model`, `mode`, `thought_level`). */
+  selectedOptions?: AcpSelectedOptions
+  /** Optional reason recorded when a fresh CLI context had to be started. */
+  lastResetReason?: string
+  /** Last observed `agentInfo` from `initialize`. */
+  lastAgentInfo?: { name: string; version: string }
 }
+
+const selectedOptionsSchema = z.object({
+  model: z.string().optional(),
+  mode: z.string().optional(),
+  thought_level: z.string().optional(),
+})
 
 const recordSchema = z.object({
   backend: z.string().min(1),
@@ -36,9 +58,12 @@ const recordSchema = z.object({
   createdAt: z.number(),
   lastUsedAt: z.number(),
   paused: z.boolean().optional(),
+  selectedOptions: selectedOptionsSchema.optional(),
+  lastResetReason: z.string().optional(),
+  lastAgentInfo: z.object({ name: z.string(), version: z.string() }).optional(),
 })
 
-/** The plugin's storage domain declaration. */
+/** The plugin's primary storage domain declaration (v1 kept intact). */
 export const acpDomainSpec = defineDomain({
   name: 'acp_bridge',
   version: 1,
@@ -49,9 +74,75 @@ export const acpDomainSpec = defineDomain({
 
 export type AcpDomain = Domain<typeof acpDomainSpec>
 
+const composerOptionSchema: z.ZodType<ComposerOption> = z.object({
+  currentValue: z.string(),
+  mutable: z.literal(false).optional(),
+  options: z.array(z.object({
+    value: z.string(),
+    name: z.string(),
+    description: z.string().nullish(),
+  })),
+})
+
+export interface AcpCatalogCacheEntry {
+  key: string
+  backend: string
+  executableFingerprint: string
+  cwd: string
+  model?: ComposerOption
+  mode?: ComposerOption
+  promptCapabilities?: { image: boolean; embeddedContext: boolean }
+  updatedAt: number
+  agentVersion?: string
+}
+
+export interface AcpBackendPreferenceRecord {
+  backend: string
+  model?: string
+  mode?: string
+  thought_level?: string
+  updatedAt: number
+}
+
+const catalogCacheSchema: z.ZodType<AcpCatalogCacheEntry> = z.object({
+  key: z.string().min(1),
+  backend: z.string().min(1),
+  executableFingerprint: z.string().min(1),
+  cwd: z.string().min(1),
+  model: composerOptionSchema.optional(),
+  mode: composerOptionSchema.optional(),
+  promptCapabilities: z.object({
+    image: z.boolean(),
+    embeddedContext: z.boolean(),
+  }).optional(),
+  updatedAt: z.number(),
+  agentVersion: z.string().optional(),
+})
+
+const preferenceSchema: z.ZodType<AcpBackendPreferenceRecord> = z.object({
+  backend: z.string().min(1),
+  model: z.string().optional(),
+  mode: z.string().optional(),
+  thought_level: z.string().optional(),
+  updatedAt: z.number(),
+})
+
+/** Auxiliary persistent cache domain (`acp_bridge_cache`). */
+export const acpCacheDomainSpec = defineDomain({
+  name: 'acp_bridge_cache',
+  version: 1,
+  tables: {
+    catalogs: domainTable<string, AcpCatalogCacheEntry>(catalogCacheSchema),
+    preferences: domainTable<string, AcpBackendPreferenceRecord>(preferenceSchema),
+  },
+})
+
+export type AcpCacheDomain = Domain<typeof acpCacheDomainSpec>
+
 /** Host storage facility subset this store needs. */
 export interface StorageDomainFacility {
   open(spec: typeof acpDomainSpec): Promise<AcpDomain>
+  open(spec: typeof acpCacheDomainSpec): Promise<AcpCacheDomain>
 }
 
 /** Recovery-metadata store with an in-memory fallback. */
@@ -132,6 +223,168 @@ export class AcpSessionStore {
         await domain.close()
       } catch (error) {
         this.logger?.warn(`acp-bridge: failed to close storage domain: ${errorMessage(error)}`)
+      }
+    }
+  }
+}
+
+const MAX_PERSISTENT_CATALOGS = 128
+
+/** Persistent L2 catalog and per-backend preference cache (`acp_bridge_cache`). */
+export class AcpCacheStore {
+  private domain: AcpCacheDomain | undefined
+  private opened = false
+  private closed = false
+  private readonly catalogs = new Map<string, AcpCatalogCacheEntry>()
+  private readonly preferences = new Map<string, AcpBackendPreferenceRecord>()
+  private readonly facility: StorageDomainFacility | undefined
+  private readonly logger: AcpLogger | undefined
+
+  constructor(facility: StorageDomainFacility | undefined, logger?: AcpLogger) {
+    this.facility = facility
+    this.logger = logger
+  }
+
+  get persistent(): boolean {
+    return this.domain !== undefined
+  }
+
+  async open(): Promise<void> {
+    if (this.opened) return
+    this.opened = true
+    if (this.facility === undefined) return
+    try {
+      this.domain = await this.facility.open(acpCacheDomainSpec)
+      const catalogTable = this.domain.table('catalogs')
+      const prefTable = this.domain.table('preferences')
+      if (typeof (catalogTable as unknown as { entries?: () => Iterable<[string, AcpCatalogCacheEntry]> }).entries === 'function') {
+        for (const [k, v] of (catalogTable as unknown as { entries: () => Iterable<[string, AcpCatalogCacheEntry]> }).entries()) {
+          this.catalogs.set(k, v)
+        }
+      }
+      if (typeof (prefTable as unknown as { entries?: () => Iterable<[string, AcpBackendPreferenceRecord]> }).entries === 'function') {
+        for (const [k, v] of (prefTable as unknown as { entries: () => Iterable<[string, AcpBackendPreferenceRecord]> }).entries()) {
+          this.preferences.set(k, v)
+        }
+      }
+    } catch (error) {
+      this.logger?.debug?.(`acp-bridge: persistent cache domain unavailable (${errorMessage(error)}); using memory cache`)
+      this.domain = undefined
+    }
+  }
+
+  getCatalog(key: string, ttlMs: number): AcpCatalogCacheEntry | undefined {
+    if (ttlMs <= 0) return undefined
+    let entry = this.catalogs.get(key)
+    if (entry === undefined && this.domain !== undefined) {
+      try {
+        entry = this.domain.table('catalogs').get(key)
+        if (entry !== undefined) this.catalogs.set(key, entry)
+      } catch {
+        return undefined
+      }
+    }
+    if (entry === undefined) return undefined
+    if (Date.now() - entry.updatedAt > ttlMs) {
+      void this.deleteCatalog(key)
+      return undefined
+    }
+    // Refresh LRU order.
+    this.catalogs.delete(key)
+    this.catalogs.set(key, entry)
+    return entry
+  }
+
+  async putCatalog(entry: AcpCatalogCacheEntry): Promise<void> {
+    if (this.closed) return
+    this.catalogs.delete(entry.key)
+    this.catalogs.set(entry.key, entry)
+    const evicted: string[] = []
+    while (this.catalogs.size > MAX_PERSISTENT_CATALOGS) {
+      const oldest = this.catalogs.keys().next().value
+      if (oldest === undefined) break
+      this.catalogs.delete(oldest)
+      evicted.push(oldest)
+    }
+    if (this.domain === undefined) return
+    try {
+      const table = this.domain.table('catalogs')
+      await table.put(entry.key, entry)
+      for (const oldKey of evicted) await table.delete(oldKey)
+    } catch (error) {
+      this.logger?.debug?.(`acp-bridge: failed to persist catalog cache: ${errorMessage(error)}`)
+    }
+  }
+
+  async deleteCatalog(key: string): Promise<void> {
+    this.catalogs.delete(key)
+    if (this.domain === undefined) return
+    try {
+      await this.domain.table('catalogs').delete(key)
+    } catch {
+      /* ignore cache deletion errors */
+    }
+  }
+
+  async invalidateBackend(backendId: string): Promise<void> {
+    const keys = [...this.catalogs.values()].filter(e => e.backend === backendId).map(e => e.key)
+    for (const key of keys) await this.deleteCatalog(key)
+  }
+
+  getPromptCapabilities(backendId: string): { image: boolean; embeddedContext: boolean } | undefined {
+    let latest: AcpCatalogCacheEntry | undefined
+    for (const entry of this.catalogs.values()) {
+      if (entry.backend === backendId && entry.promptCapabilities !== undefined) {
+        if (latest === undefined || entry.updatedAt > latest.updatedAt) latest = entry
+      }
+    }
+    return latest?.promptCapabilities
+  }
+
+  allCatalogEntries(): readonly AcpCatalogCacheEntry[] {
+    return [...this.catalogs.values()]
+  }
+
+  getPreference(backendId: string): AcpBackendPreferenceRecord | undefined {
+    const local = this.preferences.get(backendId)
+    if (local !== undefined) return local
+    try {
+      const stored = this.domain?.table('preferences').get(backendId)
+      if (stored !== undefined) this.preferences.set(backendId, stored)
+      return stored
+    } catch {
+      return undefined
+    }
+  }
+
+  async putPreference(backendId: string, selected: AcpSelectedOptions): Promise<void> {
+    if (this.closed) return
+    const record: AcpBackendPreferenceRecord = {
+      backend: backendId,
+      ...(selected.model === undefined ? {} : { model: selected.model }),
+      ...(selected.mode === undefined ? {} : { mode: selected.mode }),
+      ...(selected.thought_level === undefined ? {} : { thought_level: selected.thought_level }),
+      updatedAt: Date.now(),
+    }
+    this.preferences.set(backendId, record)
+    if (this.domain === undefined) return
+    try {
+      await this.domain.table('preferences').put(backendId, record)
+    } catch (error) {
+      this.logger?.debug?.(`acp-bridge: failed to persist backend preferences: ${errorMessage(error)}`)
+    }
+  }
+
+  async close(): Promise<void> {
+    if (this.closed) return
+    this.closed = true
+    const domain = this.domain
+    this.domain = undefined
+    if (domain !== undefined) {
+      try {
+        await domain.close()
+      } catch (error) {
+        this.logger?.debug?.(`acp-bridge: failed to close cache domain: ${errorMessage(error)}`)
       }
     }
   }

@@ -138,7 +138,8 @@ describe('client bundle registration', () => {
     const contribution = mount.mock.calls[0]?.[0]
     expect(contribution?.package).toBe('@local/dsh-acp-bridge')
     expect(contribution?.descriptors.map(({ namespace, method }) => `${namespace}/${method}`).sort()).toEqual([
-      'acpComposer/contextUsage', 'acpComposer/list', 'acpComposer/select', 'acpStatus/check', 'acpStatus/list', 'acpStatus/refresh',
+      'acpComposer/action', 'acpComposer/contextUsage', 'acpComposer/diagnostics', 'acpComposer/list', 'acpComposer/select', 'acpComposer/sessionState', 'acpComposer/subscribeSession',
+      'acpStatus/check', 'acpStatus/list', 'acpStatus/refresh',
     ])
     expect(dependencies).toEqual([['remote']])
     releaseMount()

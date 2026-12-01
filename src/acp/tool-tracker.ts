@@ -1,11 +1,11 @@
 /**
- * ACP tool-call state machine.
+ * ACP tool-call state machine with structured kind/diff/location extraction.
  *
  * The DSH `acp_tool` mirror depends on three guarantees from this tracker:
  *
  * 1. **stable ids** — the ACP `toolCallId` is used verbatim; a backend that
  *    omits one gets a deterministic synthetic id (`acp_call_<promptSeq>_<n>`);
- * 2. **upsert toleranance** — a `tool_call_update` for an unseen id synthesizes
+ * 2. **upsert tolerance** — a `tool_call_update` for an unseen id synthesizes
  *    the missing `tool-start` first, and a `tool_call` that is already terminal
  *    emits `tool-start` + `tool-update` back to back so an early-arriving result
  *    is cached for `acp_tool.execute()` instead of deadlocking it;
@@ -14,13 +14,28 @@
  *    outlive its prompt.
  *
  * Content rendering is bounded: `rawInput` is serialized (cycle/BigInt-safe) and
- * truncated to 16 KiB, rendered output text to 64 KiB.
+ * truncated to 16 KiB, rendered output text to 64 KiB, and structured diffs to
+ * 48 KiB / 8 files.
  */
+import type { BackendDialect } from '../backends/types'
+import {
+  extractKindMetadata,
+  extractToolLocations,
+  inferToolKind,
+  safeParseJsonRecord,
+} from '../shared/tool-presentation'
+import type {
+  AcpToolDetails,
+  AcpToolFileDiff,
+  AcpToolLocation,
+} from '../shared/tool-presentation'
 import type { AcpEvent, AcpLogger, AcpToolUpdateStatus } from './types'
 import { MAX_QUESTION_BYTES } from './interaction'
 
 export const RAW_INPUT_LIMIT = 16 * 1024
 export const OUTPUT_TEXT_LIMIT = 64 * 1024
+export const STRUCTURED_DIFF_LIMIT = 48 * 1024
+export const MAX_DIFF_FILES = 8
 
 type ContentItem = Record<string, unknown>
 
@@ -30,6 +45,11 @@ interface ToolRecord {
   kind: string | undefined
   status: AcpToolUpdateStatus
   rawInput: string | undefined
+  rawLocations: unknown[]
+  diffs: AcpToolFileDiff[]
+  diffBytes: number
+  rawOutput: unknown
+  lastUpdateRaw?: ContentItem
   /** Last rendered content text for this call. */
   text: string
   /** Bounded accumulated content across updates. */
@@ -44,6 +64,7 @@ export interface ToolCallTrackerOptions {
   readonly promptSeq: number
   readonly emit: (event: Extract<AcpEvent, { type: 'tool-start' | 'tool-update' }>) => void
   readonly logger?: AcpLogger
+  readonly dialect?: BackendDialect
 }
 
 /** Tracks every tool call observed during one ACP prompt. */
@@ -87,12 +108,19 @@ export class ToolCallTracker {
 
     const title = stringField(update['title']) ?? stringField(update['name']) ?? 'ACP tool'
     const kind = stringField(update['kind'])
+    const rawInput = boundedRawInput(update['rawInput'], kind === 'question' ? MAX_QUESTION_BYTES : RAW_INPUT_LIMIT)
+    const rawLocations = Array.isArray(update['locations']) ? [...update['locations']] : []
     const record: ToolRecord = {
       callId,
       title,
       kind,
       status: 'pending',
-      rawInput: boundedRawInput(update['rawInput'], kind === 'question' ? MAX_QUESTION_BYTES : RAW_INPUT_LIMIT),
+      rawInput,
+      rawLocations,
+      diffs: [],
+      diffBytes: 0,
+      rawOutput: undefined,
+      lastUpdateRaw: update,
       text: '',
       accumulated: '',
       terminal: false,
@@ -100,11 +128,13 @@ export class ToolCallTracker {
     }
     this.records.set(callId, record)
     this.order.push(callId)
+    const inferred = inferToolKind({ kind, title, rawInput })
+    const startKind = kind ?? (inferred !== 'other' ? inferred : undefined)
     this.options.emit({
       type: 'tool-start',
       callId,
       title,
-      ...kind === undefined ? {} : { kind },
+      ...startKind === undefined ? {} : { kind: startKind },
       ...record.rawInput === undefined ? {} : { rawInput: record.rawInput },
     })
     this.applyUpdate(record, update, false)
@@ -119,12 +149,20 @@ export class ToolCallTracker {
     }
     let record = this.records.get(callId)
     if (record === undefined) {
+      const title = stringField(update['title']) ?? stringField(update['name']) ?? 'ACP tool'
+      const kind = stringField(update['kind'])
+      const rawInput = boundedRawInput(update['rawInput'])
       record = {
         callId,
-        title: stringField(update['title']) ?? stringField(update['name']) ?? 'ACP tool',
-        kind: stringField(update['kind']),
+        title,
+        kind,
         status: 'pending',
-        rawInput: boundedRawInput(update['rawInput']),
+        rawInput,
+        rawLocations: Array.isArray(update['locations']) ? [...update['locations']] : [],
+        diffs: [],
+        diffBytes: 0,
+        rawOutput: undefined,
+        lastUpdateRaw: update,
         text: '',
         accumulated: '',
         terminal: false,
@@ -132,11 +170,13 @@ export class ToolCallTracker {
       }
       this.records.set(callId, record)
       this.order.push(callId)
+      const inferred = inferToolKind({ kind, title, rawInput })
+      const startKind = kind ?? (inferred !== 'other' ? inferred : undefined)
       this.options.emit({
         type: 'tool-start',
         callId,
         title: record.title,
-        ...record.kind === undefined ? {} : { kind: record.kind },
+        ...startKind === undefined ? {} : { kind: startKind },
         ...record.rawInput === undefined ? {} : { rawInput: record.rawInput },
       })
     }
@@ -151,12 +191,13 @@ export class ToolCallTracker {
       record.status = status
       record.terminal = true
       const fallback = text ?? (record.text !== '' ? record.text : record.accumulated !== '' ? record.accumulated : status === 'failed' ? 'Tool failed' : status === 'cancelled' ? 'Cancelled' : '')
+      const details = buildDetails(record, this.options.dialect)
       this.options.emit({
         type: 'tool-update',
         callId,
         status,
         ...fallback === '' ? {} : { text: truncateUtf8(fallback, OUTPUT_TEXT_LIMIT) },
-        ...updatedDetails(record),
+        ...(details === undefined ? {} : { details }),
       })
     }
   }
@@ -166,6 +207,7 @@ export class ToolCallTracker {
       this.options.logger?.debug(`ACP: ignoring late update for settled tool call ${record.callId}`)
       return
     }
+    record.lastUpdateRaw = update
     const previousTitle = record.title
     const previousKind = record.kind
     const previousInput = record.rawInput
@@ -179,15 +221,23 @@ export class ToolCallTracker {
       if (previousTitle !== record.title || previousKind !== record.kind || previousInput !== record.rawInput) {
         record.detailsChanged = true
       }
+      if (Array.isArray(update['locations']) && update['locations'].length > 0) {
+        record.rawLocations.push(...update['locations'])
+      }
     }
 
     const content = Array.isArray(update['content']) ? (update['content'] as ContentItem[]) : undefined
     if (content !== undefined) {
+      collectStructuredDiffs(content, record)
       const rendered = renderToolContent(content, OUTPUT_TEXT_LIMIT)
       if (rendered !== '') {
         record.text = rendered
         record.accumulated = truncateUtf8(record.accumulated === '' ? rendered : `${record.accumulated}\n${rendered}`, OUTPUT_TEXT_LIMIT)
       }
+    }
+
+    if (update['rawOutput'] !== undefined) {
+      record.rawOutput = update['rawOutput']
     }
 
     const rawStatus = stringField(update['status'])
@@ -203,13 +253,14 @@ export class ToolCallTracker {
       const rawOutputSerialized = update['rawOutput'] === undefined ? '' : boundedRawInput(update['rawOutput']) ?? ''
       const text = record.text !== '' ? record.text : record.accumulated !== '' ? record.accumulated : rawOutputSerialized
       const effective = text !== '' ? text : nextStatus === 'failed' ? 'Tool failed' : nextStatus === 'cancelled' ? 'Cancelled' : ''
+      const details = buildDetails(record, this.options.dialect)
       this.options.emit({
         type: 'tool-update',
         callId: record.callId,
         status: nextStatus,
         ...effective === '' ? {} : { text: truncateUtf8(effective, OUTPUT_TEXT_LIMIT) },
         ...update['rawOutput'] === undefined ? {} : { rawOutput: rawOutputSerialized },
-        ...updatedDetails(record),
+        ...(details === undefined ? {} : { details }),
       })
       return
     }
@@ -231,13 +282,71 @@ export class ToolCallTracker {
   }
 }
 
-function updatedDetails(record: ToolRecord) {
-  if (!record.detailsChanged) return {}
-  return { details: {
+function collectStructuredDiffs(content: readonly ContentItem[], record: ToolRecord): void {
+  for (const item of content) {
+    if (stringField(item['type']) !== 'diff') continue
+    if (record.diffs.length >= MAX_DIFF_FILES) break
+    const path = stringField(item['path'])
+    if (path === undefined || path === '') continue
+    const oldText = typeof item['oldText'] === 'string' ? item['oldText'] : null
+    const newText = typeof item['newText'] === 'string' ? item['newText'] : ''
+    const entryBytes = Buffer.byteLength(path, 'utf8')
+      + (oldText === null ? 0 : Buffer.byteLength(oldText, 'utf8'))
+      + Buffer.byteLength(newText, 'utf8')
+    if (record.diffBytes + entryBytes > STRUCTURED_DIFF_LIMIT) continue
+    record.diffBytes += entryBytes
+    record.diffs.push({ path, oldText, newText })
+  }
+}
+
+function buildDetails(record: ToolRecord, dialect: BackendDialect | undefined): AcpToolDetails | undefined {
+  const parsedIn = safeParseJsonRecord(record.rawInput)
+  const inferred = inferToolKind({
+    kind: record.kind,
     title: record.title,
-    ...(record.kind === undefined ? {} : { kind: record.kind }),
+    rawInput: record.rawInput,
+    hasDiffs: record.diffs.length > 0,
+  })
+  const locations: AcpToolLocation[] | undefined = extractToolLocations(
+    record.rawLocations.length > 0 ? record.rawLocations : undefined,
+    parsedIn,
+    record.diffs.length > 0 ? record.diffs : undefined,
+  )
+  const meta = extractKindMetadata({
+    kind: inferred,
+    title: record.title,
+    rawInput: record.rawInput,
+    rawOutput: record.rawOutput,
+    locations,
+    diffs: record.diffs.length > 0 ? record.diffs : undefined,
+  })
+  const hasStructured = locations !== undefined
+    || meta.diffs !== undefined
+    || meta.terminal !== undefined
+    || meta.read !== undefined
+    || meta.search !== undefined
+    || meta.web !== undefined
+    || (record.kind === undefined && inferred !== 'other')
+
+  if (!record.detailsChanged && !hasStructured && dialect?.normalizeToolCall === undefined) {
+    return undefined
+  }
+  const effectiveKind = record.kind ?? (inferred !== 'other' ? inferred : undefined)
+  let base: AcpToolDetails = {
+    title: record.title,
+    ...(effectiveKind === undefined ? {} : { kind: effectiveKind }),
     ...(record.rawInput === undefined ? {} : { rawInput: record.rawInput }),
-  } }
+    ...(locations === undefined ? {} : { locations }),
+    ...(meta.diffs === undefined ? {} : { diffs: meta.diffs }),
+    ...(meta.terminal === undefined ? {} : { terminal: meta.terminal }),
+    ...(meta.read === undefined ? {} : { read: meta.read }),
+    ...(meta.search === undefined ? {} : { search: meta.search }),
+    ...(meta.web === undefined ? {} : { web: meta.web }),
+  }
+  if (dialect?.normalizeToolCall !== undefined) {
+    base = dialect.normalizeToolCall(record.lastUpdateRaw ?? {}, base)
+  }
+  return base
 }
 
 /** Serialize arbitrary ACP input/output safely and truncate to 16 KiB. */

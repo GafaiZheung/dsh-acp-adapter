@@ -591,3 +591,52 @@ describe('ACP session titles and authentication state', () => {
     expect(spawner.messages.some(message => message.raw['method'] === 'auth/status')).toBe(true)
   })
 })
+
+describe('v2 contract scenarios', () => {
+  it('tool-concurrent-batch: delivers concurrent tool-start calls and settles both cleanly', async () => {
+    const { client, acpSessionId } = await open()
+    const events = await consumePrompt(client, acpSessionId, { text: '/scenario tool-concurrent-batch' })
+    const starts = events.filter(e => e.type === 'tool-start')
+    const updates = events.filter(e => e.type === 'tool-update')
+    expect(starts.map(s => s.callId)).toEqual(['batch_1', 'batch_2'])
+    expect(updates.filter(u => u.status === 'completed').map(u => u.callId).sort()).toEqual(['batch_1', 'batch_2'])
+    expect(events.at(-1)).toMatchObject({ type: 'done', stopReason: 'end_turn' })
+  })
+
+  it('structured-tools: attaches normalized kind, diffs, terminal, and web details', async () => {
+    const { client, acpSessionId } = await open()
+    const events = await consumePrompt(client, acpSessionId, { text: '/scenario structured-tools' })
+    const execUpdate = events.find(e => e.type === 'tool-update' && e.callId === 'st_exec')
+    const editUpdate = events.find(e => e.type === 'tool-update' && e.callId === 'st_edit')
+    const fetchUpdate = events.find(e => e.type === 'tool-update' && e.callId === 'st_fetch')
+    expect(execUpdate).toMatchObject({ type: 'tool-update', details: { kind: 'execute', terminal: { command: 'npm test', exitCode: 0 } } })
+    expect(editUpdate).toMatchObject({ type: 'tool-update', details: { kind: 'edit', diffs: [{ path: 'src/app.ts', oldText: 'v1', newText: 'v2' }] } })
+    expect(fetchUpdate).toMatchObject({ type: 'tool-update', details: { kind: 'fetch', web: { mode: 'fetch', url: 'https://example.com/docs', statusCode: 200 } } })
+  })
+
+  it('available-commands: captures advertised slash commands via available_commands_update', async () => {
+    const observed: Array<readonly { name: string }[]> = []
+    const { client, spawner } = createTestClient({ onAvailableCommands: cmds => observed.push(cmds) })
+    live.push({ client, spawner })
+    const signal = new AbortController().signal
+    await client.initialize(signal)
+    const { acpSessionId } = await client.newSession({ cwd: process.cwd(), signal })
+    await consumePrompt(client, acpSessionId, { text: '/scenario available-commands' })
+    expect(client.availableCommands.map(c => c.name)).toEqual(['plan', 'review'])
+    expect(observed.at(-1)?.map(c => c.name)).toEqual(['plan', 'review'])
+  })
+
+  it('agy-inline-404: turns antigravity in-band 404 warning before end_turn into a structured turn error', async () => {
+    const { client, acpSessionId } = await open({ FAKE_ACP_MODE: 'agy-inline-404' })
+    const events = await consumePrompt(client, acpSessionId, { text: '/scenario agy-inline-404' })
+    expect(client.dialect.id).toBe('antigravity')
+    expect(events.at(-1)).toMatchObject({
+      type: 'error',
+      code: 'ACP_AGENT_ERROR',
+      retryable: true,
+    })
+    const err = events.at(-1) as Extract<AcpEvent, { type: 'error' }>
+    expect(err.message).toContain('NOT_FOUND (code 404)')
+    expect(err.message).toContain('404 NOT_FOUND')
+  })
+})

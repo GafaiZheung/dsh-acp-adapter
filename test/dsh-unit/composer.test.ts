@@ -46,7 +46,8 @@ describe('ACP composer catalog', () => {
     })
     expect(register).toHaveBeenCalledTimes(1)
     expect(register.mock.calls[0]?.[0].invocations.map(item => `${item.namespace}/${item.method}`).sort()).toEqual([
-      'acpComposer/contextUsage', 'acpComposer/list', 'acpComposer/select', 'acpStatus/check', 'acpStatus/list', 'acpStatus/refresh',
+      'acpComposer/action', 'acpComposer/contextUsage', 'acpComposer/diagnostics', 'acpComposer/list', 'acpComposer/select', 'acpComposer/sessionState', 'acpComposer/subscribeSession',
+      'acpStatus/check', 'acpStatus/list', 'acpStatus/refresh',
     ])
     expect(ctx.get('acpStatus', false)).toBeDefined()
     const signal = new AbortController().signal
@@ -58,5 +59,57 @@ describe('ACP composer catalog', () => {
     expect(cached).toMatchObject({ source: 'cache', model: { currentValue: 'small' }, mode: { currentValue: 'ask' } })
     expect(cached).not.toHaveProperty('thought_level')
     expect((await service.list(second, 'fake', true, signal)).thought_level?.currentValue).toBe('low')
+  })
+
+  it('streams sessionState updates over acpComposer/subscribeSession', async () => {
+    const ctx = new Context()
+    const { agent } = createFakeAgent({ provider: 'acp', model: 'fake', sessionId: 'stream_1' })
+    const listeners = new Set<() => void>()
+    let phase = 'connecting'
+    const mockBinding = {
+      onStateChange: (fn: () => void) => {
+        listeners.add(fn)
+        return () => listeners.delete(fn)
+      },
+      sessionSnapshot: () => ({
+        sessionId: 'stream_1',
+        backend: 'fake',
+        cwd: '/work',
+        paused: false,
+        fsm: { connectionPhase: phase, turnPhase: 'streaming', connectionGen: 1, turnGen: 1, activeTools: 1 },
+        selectedOptions: { model: 'large' },
+        availableCommands: [],
+        activeToolTitles: ['Read README.md'],
+        plan: [{ content: 'Verify build', status: 'in_progress' }],
+        contextUsage: { used: 100, size: 1000 },
+      }),
+    }
+    const bridge = {
+      bindingFor: () => mockBinding,
+    } as unknown as AcpBridgeService
+    ctx.provide('typert', { register: () => () => {} } as unknown as Context['typert'])
+    registerAcpRemotes(ctx, bridge)
+    const service = await vi.waitFor(() => {
+      const remote = ctx.get('acpComposer', false)
+      expect(remote).toBeDefined()
+      return remote as {
+        subscribeSession(a: typeof agent, b: string, s: AbortSignal): AsyncGenerator<Record<string, unknown>>
+      }
+    })
+    const ac = new AbortController()
+    const stream = service.subscribeSession(agent, 'fake', ac.signal)
+    const firstItem = await stream.next()
+    expect(firstItem.value).toMatchObject({
+      connectionPhase: 'connecting',
+      activeToolTitles: ['Read README.md'],
+      plan: [{ content: 'Verify build', status: 'in_progress' }],
+      contextUsage: { used: 100, size: 1000 },
+    })
+    phase = 'session_ready'
+    for (const notify of listeners) notify()
+    const secondItem = await stream.next()
+    expect(secondItem.value).toMatchObject({ connectionPhase: 'session_ready' })
+    ac.abort()
+    await stream.return(undefined)
   })
 })

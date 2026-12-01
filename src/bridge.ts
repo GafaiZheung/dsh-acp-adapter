@@ -19,6 +19,9 @@ import { createDshProcessSpawner } from './acp/dsh-spawner'
 import { createAcpClient } from './acp/client'
 import type { AcpLogger, AcpProcessSpawner } from './acp/types'
 import { normalizeIconKey } from './acp/presets'
+import { ExecutableResolver } from './backends/executable-resolver'
+import type { PlatformProbeCandidates } from './backends/types'
+import { SessionDiagnostics, buildDiagnosticReport } from './bridge/diagnostics'
 import type { AcpStepInput, AdapterBridge } from './adapter'
 import { AcpLlmAdapter } from './adapter'
 import {
@@ -37,14 +40,15 @@ import type {
 import type { ApprovalFace, AcpSessionBinding } from './bindings'
 import { AcpSessionBinding as Binding } from './bindings'
 import { describeEmptyBackends, toBackendSpec } from './config'
-import type { ResolvedBackend, ResolvedConfig } from './config'
+import type { ResolvedBackend, ResolvedConfig, SidebarIconPlacement } from './config'
 import { BridgeError } from './errors'
 import { AcpPresetRegistrar } from './presets'
 import type { AgentPresetRegistryLike } from './presets'
 import { createAcpProjectionDefinition } from './projections'
 import type { AcpProjectionState } from './projections'
+import type { AcpToolArguments, AcpToolResult } from './tools'
 import { createAcpTool } from './tools'
-import { AcpSessionStore } from './storage'
+import { AcpCacheStore, AcpSessionStore } from './storage'
 import type { StorageDomainFacility } from './storage'
 import type { QuestionsFace } from './questions'
 import type { AttachmentFace } from './attachments'
@@ -89,6 +93,7 @@ export class AcpBridgeService implements AdapterBridge {
   private readonly backendById = new Map<string, ResolvedBackend>()
   private readonly backendByPreset = new Map<string, ResolvedBackend>()
   private readonly imageCapabilities = new Map<string, boolean>()
+  private readonly promptCapabilities = new Map<string, { image: boolean; embeddedContext: boolean }>()
   private readonly bindings = new Map<string, AcpSessionBinding>()
   private readonly restrictions = new Map<string, () => void>()
   private readonly attaching = new Map<string, Promise<void>>()
@@ -96,6 +101,9 @@ export class AcpBridgeService implements AdapterBridge {
   private readonly scheduledSteering = new Set<string>()
   private readonly steps = new WeakMap<AbortSignal, AcpStepInput & { sessionId: SessionId }>()
   private readonly storage: AcpSessionStore
+  private readonly cache: AcpCacheStore
+  private readonly diagnostics = new SessionDiagnostics(50)
+  private readonly resolver: ExecutableResolver | undefined
   private readonly spawner: AcpProcessSpawner
   private agentPresets: AgentPresetRegistryLike | undefined
   private readonly agents: AgentRegistryFace | undefined
@@ -129,10 +137,21 @@ export class AcpBridgeService implements AdapterBridge {
     }
     const subprocess = ctx.get('subprocess', false) as SubprocessFace | undefined
     const storageDomain = ctx.get('storageDomain', false) as StorageDomainFacility | undefined
-    this.spawner = subprocess === undefined
-      ? unavailableSpawner()
-      : createDshProcessSpawner(subprocess)
+    if (subprocess === undefined) {
+      this.spawner = unavailableSpawner()
+    } else {
+      this.resolver = new ExecutableResolver({
+        probe: subprocess,
+        logger: this.logger,
+        shellPathProbe: config.shellPathProbe,
+      })
+      this.spawner = this.resolver.wrapSpawner(
+        createDshProcessSpawner(subprocess),
+        command => this.probeCandidatesForCommand(command),
+      )
+    }
     this.storage = new AcpSessionStore(storageDomain, this.logger)
+    this.cache = new AcpCacheStore(storageDomain, this.logger)
     this.agentPresets = ctx.get('agentPresets', false) as AgentPresetRegistryLike | undefined
     this.agents = ctx.get('agents', false) as AgentRegistryFace | undefined
     this.approval = ctx.get('approval', false) as ApprovalFace | undefined
@@ -155,6 +174,71 @@ export class AcpBridgeService implements AdapterBridge {
     return this.backends
   }
 
+  get cacheStore(): AcpCacheStore {
+    return this.cache
+  }
+
+  get catalogCacheTtlMs(): number {
+    return this.config.catalogCacheTtlMs
+  }
+
+  get sidebarIconPlacement(): SidebarIconPlacement {
+    return this.config.sidebarIconPlacement
+  }
+
+  get diagnosticsLog(): SessionDiagnostics {
+    return this.diagnostics
+  }
+
+  readinessFingerprint(backendId: string): string {
+    return this.readiness.get(backendId)?.fingerprint ?? this.backendById.get(backendId)?.command ?? backendId
+  }
+
+  promptCapabilitiesFor(backendId: string): { image: boolean; embeddedContext: boolean } | undefined {
+    return this.promptCapabilities.get(backendId) ?? this.cache.getPromptCapabilities(backendId)
+  }
+
+  diagnosticsReport(sessionId?: string): string {
+    const backends = this.backends.map(backend => {
+      const r = this.readiness.get(backend.id)
+      const auth = this.authStatuses.get(backend.id)
+      return {
+        id: backend.id,
+        label: backend.label,
+        command: backend.command,
+        ...(r?.resolvedPath === undefined ? {} : { resolvedPath: r.resolvedPath }),
+        ...(r?.source === undefined ? {} : { source: r.source }),
+        ...(r?.fingerprint === undefined ? {} : { fingerprint: r.fingerprint }),
+        available: r?.status === 'ready',
+        ...(auth === undefined ? {} : { authenticated: auth.state === 'authenticated' || auth.state === 'not_required' }),
+        ...(r?.error === undefined ? {} : { summary: r.error }),
+      }
+    })
+    const sessions = [...this.bindings.values()]
+      .filter(b => sessionId === undefined || String(b.sessionId) === sessionId)
+      .map(binding => {
+        const snap = binding.sessionSnapshot()
+        return {
+          sessionId: snap.sessionId,
+          backend: snap.backend,
+          cwd: snap.cwd,
+          ...(snap.processId === undefined ? {} : { processId: snap.processId }),
+          ...(snap.acpSessionId === undefined ? {} : { acpSessionId: snap.acpSessionId }),
+          fsm: snap.fsm,
+          selectedOptions: snap.selectedOptions,
+        }
+      })
+    return buildDiagnosticReport({
+      backends,
+      sessions,
+      entries: this.diagnostics.recent(sessionId, 50),
+    })
+  }
+
+  private probeCandidatesForCommand(command: string): PlatformProbeCandidates | undefined {
+    return this.backends.find(backend => backend.command === command)?.probeCandidates
+  }
+
   /** Executable readiness for one backend, when it has been probed. */
   readinessFor(backendId: string): BackendReadiness | undefined {
     return this.readiness.get(backendId)
@@ -162,17 +246,50 @@ export class AcpBridgeService implements AdapterBridge {
 
   /** Re-resolve every enabled backend executable (no CLI handshake). */
   async refreshReadiness(): Promise<void> {
+    this.resolver?.invalidate()
     const probe = this.ctx.get('subprocess', false) as ExecutableProbeLike | undefined
     const results = await Promise.all(this.backends.map(async (backend) => {
-      const readiness = await probeBackend(probe, backend, { env: backend.env })
-      return [backend.id, readiness] as const
+      if (this.resolver === undefined || probe === undefined) {
+        const readiness = await probeBackend(probe, backend, { env: backend.env })
+        return [backend.id, readiness] as const
+      }
+      const controller = new AbortController()
+      const timer = setTimeout(() => controller.abort(new Error('probe timed out')), 5_000)
+      timer.unref?.()
+      try {
+        const info = await this.resolver.resolve(backend.command, {
+          env: backend.env,
+          candidates: backend.probeCandidates,
+          signal: controller.signal,
+          forceRefresh: true,
+        })
+        return [backend.id, {
+          status: 'ready' as const,
+          resolvedPath: info.resolvedPath,
+          source: info.source,
+          fingerprint: info.fingerprint,
+          checkedAt: info.checkedAt,
+        }] as const
+      } catch (error) {
+        return [backend.id, {
+          status: (controller.signal.aborted ? 'error' : 'missing') as 'error' | 'missing',
+          error: message(error),
+          checkedAt: Date.now(),
+        }] as const
+      } finally {
+        clearTimeout(timer)
+      }
     }))
     for (const [id, readiness] of results) {
+      const prevFingerprint = this.readiness.get(id)?.fingerprint
       this.readiness.set(id, readiness)
+      if (prevFingerprint !== undefined && prevFingerprint !== readiness.fingerprint) {
+        void this.cache.invalidateBackend(id)
+      }
       const backend = this.backendById.get(id)
       if (backend === undefined) continue
       if (readiness.status === 'ready') {
-        this.logger.debug?.(`acp-bridge: backend ${id} resolved to ${readiness.resolvedPath ?? backend.command}`)
+        this.logger.debug?.(`acp-bridge: backend ${id} resolved to ${readiness.resolvedPath ?? backend.command}${readiness.source === undefined ? '' : ` (${readiness.source})`}`)
       } else {
         this.logger.warn(backendMissingWarning(backend, readiness))
       }
@@ -229,8 +346,14 @@ export class AcpBridgeService implements AdapterBridge {
         this.readiness.set(backend.id, {
           status: 'ready',
           ...previous?.resolvedPath === undefined ? {} : { resolvedPath: previous.resolvedPath },
+          ...previous?.source === undefined ? {} : { source: previous.source },
+          ...previous?.fingerprint === undefined ? {} : { fingerprint: previous.fingerprint },
           checkedAt: Date.now(),
         })
+        if (handshake.promptCapabilities !== undefined) {
+          this.promptCapabilities.set(backend.id, handshake.promptCapabilities)
+          this.imageCapabilities.set(backend.id, handshake.promptCapabilities.image)
+        }
         if (handshake.agentInfo?.version !== undefined) {
           this.agentVersions.set(backend.id, handshake.agentInfo.version)
         }
@@ -252,6 +375,8 @@ export class AcpBridgeService implements AdapterBridge {
         this.readiness.set(backend.id, {
           status: 'error',
           ...previous?.resolvedPath === undefined ? {} : { resolvedPath: previous.resolvedPath },
+          ...previous?.source === undefined ? {} : { source: previous.source },
+          ...previous?.fingerprint === undefined ? {} : { fingerprint: previous.fingerprint },
           error: message(error),
           checkedAt: Date.now(),
         })
@@ -267,6 +392,14 @@ export class AcpBridgeService implements AdapterBridge {
     if (this.started) return
     this.started = true
     await this.storage.open()
+    await this.cache.open()
+    for (const backend of this.backends) {
+      const caps = this.cache.getPromptCapabilities(backend.id)
+      if (caps !== undefined) {
+        this.promptCapabilities.set(backend.id, caps)
+        this.imageCapabilities.set(backend.id, caps.image)
+      }
+    }
     if (this.backends.length === 0) this.logger.warn(`acp-bridge: ${describeEmptyBackends()}`)
     await this.refreshReadiness()
 
@@ -580,9 +713,9 @@ export class AcpBridgeService implements AdapterBridge {
   async completeTool(input: {
     agent: Agent
     callId: string
-    args: { title: string; kind?: string; input?: string }
+    args: AcpToolArguments
     exec: Parameters<AcpSessionBinding['completeTool']>[0]['exec']
-  }): Promise<{ text: string }> {
+  }): Promise<AcpToolResult> {
     const binding = this.bindings.get(String(input.agent.session.id))
     if (binding === undefined) {
       throw new BridgeError(
@@ -614,6 +747,7 @@ export class AcpBridgeService implements AdapterBridge {
       this.projectionHandle = undefined
     }
     await this.storage.close()
+    await this.cache.close()
   }
 
   // ----------------------------------------------------------------- internals
@@ -685,6 +819,8 @@ export class AcpBridgeService implements AdapterBridge {
       cwd,
       spawner: this.spawner,
       storage: this.storage,
+      cacheStore: this.cache,
+      diagnostics: this.diagnostics,
       approval: this.approval,
       questions: this.ctx.get('userQuestions', false) as QuestionsFace | undefined,
       logger: this.logger,
@@ -692,6 +828,10 @@ export class AcpBridgeService implements AdapterBridge {
       maxConcurrentSessions: this.config.maxConcurrentSessions,
       onClientStateChange: () => {},
       onImageCapability: supported => { this.imageCapabilities.set(backend.id, supported) },
+      onPromptCapabilities: caps => {
+        this.promptCapabilities.set(backend.id, caps)
+        this.imageCapabilities.set(backend.id, caps.image)
+      },
       onSessionTitle: title => { this.applyBackendTitle(agent, title) },
       onAuthStatus: status => {
         this.authStatuses.set(backend.id, { ...status, checkedAt: Date.now(), source: 'update' })

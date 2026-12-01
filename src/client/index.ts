@@ -24,6 +24,7 @@ import { statusNamespace } from '../status-contract'
 
 export const PLUGIN_ID = '@local/dsh-acp-bridge'
 export const LOCALE_NAMESPACE = 'acpBridge'
+export const LEADING_SLOT = 'sidebar.session.row.leading'
 export const TRAILING_SLOT = 'sidebar.session.row.trailing'
 export const HOVER_SLOT = 'sidebar.session.row.hover'
 
@@ -35,6 +36,15 @@ const ICON_THEME_STYLES = `
   body[data-ds-dark-theme] .acp-provider-icon { color: #a0aec4; }
   body[data-ds-dark-theme] .acp-provider-icon > .acp-provider-icon-light { display: none; }
   body[data-ds-dark-theme] .acp-provider-icon > .acp-provider-icon-dark { display: block; }
+  .acp-status-dock { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 6px 12px; font-size: 12px; border-radius: 8px; border: 1px solid rgba(127,127,127,0.22); background: rgba(127,127,127,0.08); margin-bottom: 6px; }
+  .acp-status-dock[data-acp-dock-tone="error"] { border-color: rgba(239,68,68,0.45); background: rgba(239,68,68,0.08); }
+  .acp-status-dock[data-acp-dock-tone="warn"] { border-color: rgba(245,158,11,0.45); background: rgba(245,158,11,0.08); }
+  .acp-header-pill { position: relative; display: inline-block; font-size: 12px; }
+  .acp-header-pill-summary { list-style: none; display: inline-flex; align-items: center; gap: 6px; padding: 2px 8px; border-radius: 999px; border: 1px solid rgba(127,127,127,0.28); cursor: pointer; user-select: none; }
+  .acp-header-pill-summary::-webkit-details-marker { display: none; }
+  .acp-header-dot { width: 7px; height: 7px; border-radius: 50%; flex: none; }
+  .acp-header-menu { position: absolute; right: 0; top: 100%; margin-top: 4px; z-index: 40; min-width: 190px; display: flex; flex-direction: column; gap: 4px; padding: 8px; border-radius: 8px; border: 1px solid rgba(127,127,127,0.25); background: var(--dsw-alias-bg-elevated, #ffffff); box-shadow: 0 8px 24px rgba(0,0,0,0.12); }
+  body[data-ds-dark-theme] .acp-header-menu { background: var(--dsw-alias-bg-elevated, #1e2430); }
 `
 
 /** ACP backend identity read from `projectionValues.acp`. */
@@ -194,8 +204,10 @@ export function createApply(requireFn: (id: string) => unknown): (ctx: ClientCon
       else installStyles()
     }
 
-    ctx.slots.inject(TRAILING_SLOT, () => ctx.slots.register({
-      name: TRAILING_SLOT,
+    const configObj = (ctx as { config?: { sidebarIconPlacement?: string } }).config
+    const rowSlot = configObj?.sidebarIconPlacement === 'leading' ? LEADING_SLOT : TRAILING_SLOT
+    ctx.slots.inject(rowSlot, () => ctx.slots.register({
+      name: rowSlot,
       id: 'acp-backend-icon',
       order: 20,
       locale: LOCALE_NAMESPACE,

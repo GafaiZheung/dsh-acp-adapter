@@ -41,5 +41,20 @@
   "acpStatusNotRequired": "No sign-in required",
   "acpStatusInstall": "Install",
   "acpStatusLogin": "Sign in",
-  "acpStatusRunCheck": "Run Check to read sign-in state"
+  "acpStatusRunCheck": "Run Check to read sign-in state",
+  "acpStatusPaused": "Paused",
+  "acpPhaseReady": "Ready",
+  "acpPhaseConnecting": "Connecting",
+  "acpPhaseIdle": "Idle",
+  "acpActionPause": "Pause",
+  "acpActionResume": "Resume",
+  "acpActionRestart": "Restart CLI",
+  "acpActionRestartFresh": "New ACP context",
+  "acpActionRefresh": "Refresh options",
+  "acpActionDismiss": "Dismiss",
+  "acpCopyDiagnostics": "Copy diagnostics",
+  "acpDockPaused": "{label} session is paused",
+  "acpDockCancelling": "Cancelling {label} turn…",
+  "acpDockRunningTools": "{label}: running {count} tool(s)",
+  "acpDockPlan": "Plan"
 }

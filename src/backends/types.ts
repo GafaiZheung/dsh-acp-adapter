@@ -1,0 +1,79 @@
+/**
+ * Backend Descriptor & Dialect SPI — single source of truth for built-in and
+ * custom ACP backends.
+ *
+ * Adding a new built-in backend only requires adding one descriptor module under
+ * `src/backends/builtins/` and registering it in `builtins/index.ts`.
+ */
+import type { BackendSetup } from '../backend-guidance'
+import type { ResumeStrategy } from '../acp/types'
+import type { CompanionFieldRule } from '../shared/question-model'
+import type { AcpToolDetails } from '../shared/tool-presentation'
+
+export interface DialectMatchContext {
+  readonly backendId: string
+  readonly agentInfo?: { readonly name: string; readonly version: string }
+}
+
+export interface BackendQuirks {
+  /**
+   * Whether the CLI process should be proactively recycled after a cancelled
+   * prompt (some adapters wedge subsequent prompts after `session/cancel`).
+   */
+  readonly recycleAfterCancel?: boolean | ((version: string | undefined) => boolean)
+  /** Benign stderr lines (e.g. Node experimental proxy warnings) filtered from error summaries. */
+  readonly stderrNoisePatterns?: readonly RegExp[]
+  /** Whether the backend supports sessionless `session/options` catalog discovery. */
+  readonly supportsSessionOptions?: (agentInfo?: { readonly name: string; readonly version: string }) => boolean
+}
+
+export interface BackendDialect {
+  readonly id: string
+  /** Match by configured backend id or negotiated `initialize.agentInfo`. */
+  matches(context: DialectMatchContext): boolean
+  readonly quirks?: BackendQuirks
+  /** Companion free-form text field folding rule for elicitation forms. */
+  readonly companionFieldRule?: CompanionFieldRule
+  /** Optional vendor-specific tool-call normalization hook. */
+  normalizeToolCall?(raw: Record<string, unknown>, base: AcpToolDetails): AcpToolDetails
+  /** Optional vendor-specific error hint enrichment. */
+  classifyError?(error: { readonly code?: number; readonly message: string; readonly stderrTail?: string }): {
+    readonly hint?: string
+    readonly retryable?: boolean
+  } | undefined
+  /**
+   * Detect an in-band executor error banner emitted right before `end_turn`
+   * (e.g. `agy acp` emitting `⚠ NOT_FOUND (code 404): Requested entity was not found.`).
+   */
+  detectTurnError?(lastTextChunk: string): {
+    readonly code: string
+    readonly message: string
+    readonly hint?: string
+    readonly retryable?: boolean
+  } | undefined
+}
+
+export interface PlatformProbeCandidates {
+  readonly darwin?: readonly string[]
+  readonly linux?: readonly string[]
+  readonly win32?: readonly string[]
+}
+
+export interface BackendDescriptor {
+  readonly id: string
+  readonly aliases?: readonly string[]
+  readonly label: string
+  readonly command: string
+  readonly args: readonly string[]
+  readonly env?: Readonly<Record<string, string>>
+  readonly icon: string
+  readonly authHint: string
+  readonly setup: BackendSetup
+  readonly resumeStrategy: ResumeStrategy
+  readonly startupTimeoutMs?: number
+  readonly sessionSetupTimeoutMs?: number
+  readonly promptTimeoutMs?: number
+  /** Extra absolute/home-relative binary paths checked when the host PATH misses the CLI. */
+  readonly probeCandidates?: PlatformProbeCandidates
+  readonly dialect?: BackendDialect
+}

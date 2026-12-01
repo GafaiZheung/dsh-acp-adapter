@@ -16,14 +16,18 @@ import { AcpEventQueue } from './event-queue'
 import { AcpError, createAbortError, isAbortError, isAcpError, mapJsonRpcError, measureSetup, redactSecrets } from './errors'
 import type { AcpSetupTrace, RpcErrorPhase } from './errors'
 import { InvalidParamsError, JsonRpcPeer, JsonRpcRemoteError, MethodNotSupportedError } from './jsonrpc'
-import { MAX_QUESTION_BYTES, questionSchema, sessionOptions, validateQuestionAnswer } from './interaction'
+import { MAX_QUESTION_BYTES, questionSchema, validateQuestionAnswer } from './interaction'
 import type { AcpQuestion, AcpQuestionDecision, AcpSessionOption } from './interaction'
+import { AcpOptionManager } from './option-manager'
 import { AcpNormalizer } from './normalizer'
 import { PermissionGate } from './permission-gate'
 import { boundedRawInput, ToolCallTracker, truncateUtf8 } from './tool-tracker'
 import { AcpTransport } from './transport'
+import { resolveBackendDialect } from '../backends/registry'
+import type { BackendDialect } from '../backends/types'
 import type {
   AcpAuthStatus,
+  AcpAvailableCommand,
   AcpClient,
   AcpContextUsage,
   AcpEvent,
@@ -92,6 +96,8 @@ export interface CreateAcpClientOptions {
   readonly onSessionTitle?: (update: { sessionId: string; title: string }) => void
   /** Authentication state from initialize, `auth/status`, or status updates. */
   readonly onAuthStatus?: (status: AcpAuthStatus) => void
+  /** Backend-pushed `available_commands_update`. */
+  readonly onAvailableCommands?: (commands: readonly AcpAvailableCommand[]) => void
 }
 
 interface PromptContext {
@@ -109,6 +115,8 @@ interface PromptContext {
   abortListener: (() => void) | undefined
   idleTimer: ReturnType<typeof setTimeout> | undefined
   timeoutError: AcpError | undefined
+  lastTextChunk: string | undefined
+  trailingText: string
 }
 
 interface Capabilities {
@@ -133,10 +141,12 @@ export class StdioAcpClient implements AcpClient {
   private readonly timeouts: AcpTimeoutBudget
   private readonly permissionGate: PermissionGate
   private readonly normalizer: AcpNormalizer
+  private readonly optionManager: AcpOptionManager
   private readonly askQuestion: CreateAcpClientOptions['askQuestion']
   private readonly onSessionTitle: CreateAcpClientOptions['onSessionTitle']
   private readonly onAuthStatus: CreateAcpClientOptions['onAuthStatus']
-  private sessionConfig: { options: readonly unknown[]; modes?: unknown; models?: unknown } = { options: [] }
+  private readonly onAvailableCommands: CreateAcpClientOptions['onAvailableCommands']
+  private resolvedDialect: BackendDialect
   private reportedContext?: { sessionId: string; usage: AcpContextUsage }
   private state: ClientState = 'new'
   private transport: AcpTransport | undefined
@@ -166,6 +176,11 @@ export class StdioAcpClient implements AcpClient {
     this.askQuestion = options.askQuestion
     this.onSessionTitle = options.onSessionTitle
     this.onAuthStatus = options.onAuthStatus
+    this.onAvailableCommands = options.onAvailableCommands
+    this.resolvedDialect = resolveBackendDialect({
+      backendId: options.backend.id,
+      explicitDialect: options.backend.dialect,
+    })
     this.timeouts = {
       resolveTimeoutMs: options.backend.resolveTimeoutMs ?? ACP_TIMEOUT_DEFAULTS.resolveTimeoutMs,
       startupTimeoutMs: options.backend.startupTimeoutMs ?? ACP_TIMEOUT_DEFAULTS.startupTimeoutMs,
@@ -176,24 +191,32 @@ export class StdioAcpClient implements AcpClient {
       eofExitGraceMs: options.backend.eofExitGraceMs ?? ACP_TIMEOUT_DEFAULTS.eofExitGraceMs,
       terminateWaitMs: options.backend.terminateWaitMs ?? ACP_TIMEOUT_DEFAULTS.terminateWaitMs,
     }
+    this.optionManager = new AcpOptionManager({
+      label: this.label,
+      cwd: this.cwd,
+      sessionSetupTimeoutMs: this.timeouts.sessionSetupTimeoutMs,
+      traceSetup: this.traceSetup,
+      logger: this.logger,
+      mapRpcError: (error, phase) => this.mapRpcError(error, phase),
+      onModelChanged: () => { this.reportedContext = undefined },
+    })
     this.permissionGate = new PermissionGate(this.logger)
     this.normalizer = new AcpNormalizer({
       logger: this.logger,
       label: this.label,
       emit: event => this.publish(event),
       tracker: this.makeDetachedTracker(),
-      onConfigOptions: configOptions => this.updateSessionConfig({ configOptions }),
+      onConfigOptions: configOptions => this.optionManager.updateSessionConfig({ configOptions }),
       onContextUsage: (sessionId, usage) => {
         if (this.sessionId === undefined || this.sessionId === sessionId) this.reportedContext = { sessionId, usage }
       },
-      onMode: mode => {
-        if (typeof this.sessionConfig.modes === 'object' && this.sessionConfig.modes !== null) {
-          this.sessionConfig.modes = { ...this.sessionConfig.modes, currentModeId: mode }
-        }
-      },
+      onMode: mode => this.optionManager.setModeFromUpdate(mode),
       onSessionInfo: (sessionId, title) => {
         this.titleSeen = true
         this.onSessionTitle?.({ sessionId, title })
+      },
+      onAvailableCommands: commands => {
+        this.onAvailableCommands?.(commands)
       },
     })
   }
@@ -232,6 +255,21 @@ export class StdioAcpClient implements AcpClient {
     return this.transport?.processId
   }
 
+  /** Resolved vendor dialect for this connection. */
+  get dialect(): BackendDialect {
+    return this.resolvedDialect
+  }
+
+  /** Latest backend-advertised slash commands (`available_commands_update`). */
+  get availableCommands(): readonly AcpAvailableCommand[] {
+    return this.normalizer.lastAvailableCommands
+  }
+
+  /** Latest ACP plan entries pushed via `session/update`. */
+  get lastPlan(): readonly unknown[] | undefined {
+    return this.normalizer.lastPlanEntries
+  }
+
   // ---------------------------------------------------------------- lifecycle
 
   async initialize(signal: AbortSignal): Promise<AcpInitializeResult> {
@@ -265,7 +303,7 @@ export class StdioAcpClient implements AcpClient {
     }
     const parsed = parseWith(newSessionResultSchema, result, `${this.label} session/new`)
     this.sessionId = parsed.sessionId
-    this.updateSessionConfig(parsed)
+    this.optionManager.updateSessionConfig(parsed)
     this.logger?.debug(`${this.label}: created ACP session ${parsed.sessionId}`)
     return {
       acpSessionId: parsed.sessionId,
@@ -298,7 +336,7 @@ export class StdioAcpClient implements AcpClient {
         const parsed = parseWith(resumeSessionResultSchema, result, `${this.label} session/resume`)
         this.sessionId = input.sessionId
         this.logger?.debug(`${this.label}: resumed ACP session ${input.sessionId}`)
-        this.updateSessionConfig(parsed)
+        this.optionManager.updateSessionConfig(parsed)
         return {
           acpSessionId: input.sessionId,
           ...parsed.configOptions === undefined ? {} : { configOptions: parsed.configOptions },
@@ -323,7 +361,7 @@ export class StdioAcpClient implements AcpClient {
         const parsed = parseWith(resumeSessionResultSchema, result, `${this.label} session/load`)
         this.sessionId = input.sessionId
         this.logger?.debug(`${this.label}: loaded ACP session ${input.sessionId} (replay suppressed)`)
-        this.updateSessionConfig(parsed)
+        this.optionManager.updateSessionConfig(parsed)
         return {
           acpSessionId: input.sessionId,
           ...parsed.configOptions === undefined ? {} : { configOptions: parsed.configOptions },
@@ -629,6 +667,11 @@ export class StdioAcpClient implements AcpClient {
         ...parsed.agentInfo.title === undefined ? {} : { title: parsed.agentInfo.title },
       } },
     }
+    this.resolvedDialect = resolveBackendDialect({
+      backendId: this.backend.id,
+      explicitDialect: this.backend.dialect,
+      ...(this.initializeResult.agentInfo === undefined ? {} : { agentInfo: this.initializeResult.agentInfo }),
+    })
 
     if (this.backend.authMethodId !== undefined) {
       const methodId = this.backend.authMethodId
@@ -703,6 +746,7 @@ export class StdioAcpClient implements AcpClient {
       queue,
       tracker: new ToolCallTracker({
         promptSeq: this.promptSeq,
+        dialect: this.resolvedDialect,
         ...this.logger === undefined ? {} : { logger: this.logger },
         emit: event => this.publish(event),
       }),
@@ -716,6 +760,8 @@ export class StdioAcpClient implements AcpClient {
       idleTimer: undefined,
       waitingForInput: new Map(),
       timeoutError: undefined,
+      lastTextChunk: undefined,
+      trailingText: '',
     }
     ctx.abortListener = () => this.beginPromptCancellation(ctx)
     signal.addEventListener('abort', ctx.abortListener, { once: true })
@@ -763,6 +809,10 @@ export class StdioAcpClient implements AcpClient {
       this.logger?.debug(`${this.label}: dropping ${event.type} event after prompt settlement`)
       return
     }
+    if (event.type === 'text') {
+      ctx.lastTextChunk = event.text
+      ctx.trailingText = (ctx.trailingText + event.text).slice(-2048)
+    }
     try {
       ctx.queue.push(event)
     } catch (error) {
@@ -781,6 +831,22 @@ export class StdioAcpClient implements AcpClient {
     try {
       const parsed = parseWith(promptResultSchema, result, `${this.label} session/prompt`)
       const cancelled = parsed.stopReason === 'cancelled'
+      if (!cancelled && this.resolvedDialect.detectTurnError !== undefined) {
+        const trailingLine = ctx.trailingText.trimEnd().split('\n').pop()?.trim() ?? ''
+        const detected = (ctx.lastTextChunk !== undefined ? this.resolvedDialect.detectTurnError(ctx.lastTextChunk) : undefined)
+          ?? (trailingLine !== '' ? this.resolvedDialect.detectTurnError(trailingLine) : undefined)
+        if (detected !== undefined) {
+          tracker.settleAll('failed', detected.message)
+          ctx.queue.push({
+            type: 'error',
+            code: detected.code,
+            message: detected.message,
+            ...(detected.hint === undefined ? {} : { hint: detected.hint }),
+            ...(detected.retryable === undefined ? {} : { retryable: detected.retryable }),
+          })
+          return
+        }
+      }
       // Settle mirrored tools BEFORE the prompt is marked settled so the final
       // tool updates are still accepted by the queue.
       tracker.settleAll(cancelled ? 'cancelled' : 'completed')
@@ -1017,27 +1083,13 @@ export class StdioAcpClient implements AcpClient {
   }
 
   get options(): readonly AcpSessionOption[] {
-    return sessionOptions(this.sessionConfig.options, this.sessionConfig.modes, this.sessionConfig.models)
+    return this.optionManager.options
   }
 
-  /** Read the Codex ACP catalog without creating or changing a session. */
+  /** Read the backend ACP catalog without creating or changing a session (when supported). */
   async discoverOptions(signal: AbortSignal): Promise<readonly AcpSessionOption[] | undefined> {
-    const { agentInfo } = await this.initialize(signal)
-    const version = agentInfo?.version.match(/^2\.(\d+)\.\d+$/u)
-    if (agentInfo?.name !== '@agentclientprotocol/codex-acp' || version == null || Number(version[1]) < 12) return undefined
-    try {
-      const result = await measureSetup('session/options', () => this.requirePeer().request('session/options', {
-        cwd: this.cwd,
-        mcpServers: [],
-      }, { signal, timeoutMs: this.timeouts.sessionSetupTimeoutMs, label: 'session/options' }), this.traceSetup)
-      const parsed = parseWith(resumeSessionResultSchema, result, `${this.label} session/options`)
-      return sessionOptions(parsed.configOptions ?? [], parsed.modes, parsed.models)
-    } catch (error) {
-      if (error instanceof JsonRpcRemoteError && (error.code === -32601 || error.code === -32602)) return undefined
-      const failure = this.mapRpcError(error, 'options')
-      failure.phase ??= 'session/options'
-      throw failure
-    }
+    const handshake = await this.initialize(signal)
+    return this.optionManager.discoverOptions(this.requirePeer(), handshake, this.resolvedDialect, signal)
   }
 
   get contextUsage(): AcpContextUsage | undefined {
@@ -1045,45 +1097,11 @@ export class StdioAcpClient implements AcpClient {
   }
 
   async selectOption(option: AcpSessionOption, value: string, signal: AbortSignal): Promise<AcpSessionOption> {
-    await this.setOption(option.id, value, signal)
-    const updated = this.options.find(candidate => candidate.id === option.id)
-    if (updated?.currentValue !== value) {
-      throw new InvalidParamsError(`The backend kept ${option.name} at ${updated?.currentValue ?? 'its default'}`)
-    }
-    return updated
+    return this.optionManager.selectOption(this.requirePeer(), this.sessionId, option, value, signal)
   }
 
   async setOption(id: string, value: string, signal: AbortSignal): Promise<void> {
-    const option = this.options.find(candidate => candidate.id === id)
-    const sessionId = this.sessionId
-    if (sessionId === undefined || option === undefined || option.mutable === false || !option.options.some(choice => choice.value === value)) {
-      throw new InvalidParamsError('The ACP option or value is unavailable')
-    }
-    const legacy = option.legacy === 'mode'
-    const result = await this.requirePeer().request(legacy ? 'session/set_mode' : 'session/set_config_option',
-      legacy ? { sessionId, modeId: value } : { sessionId, configId: id, value }, {
-        timeoutMs: this.timeouts.sessionSetupTimeoutMs,
-        signal,
-      })
-    if (legacy && typeof this.sessionConfig.modes === 'object' && this.sessionConfig.modes !== null) {
-      this.sessionConfig.modes = { ...this.sessionConfig.modes, currentModeId: value }
-    } else {
-      const parsed = parseWith(resumeSessionResultSchema, result, `${this.label} session/set_config_option`)
-      if (parsed.configOptions === undefined) throw new InvalidParamsError('The ACP agent did not confirm its settings')
-      this.updateSessionConfig(parsed)
-    }
-  }
-
-  private updateSessionConfig(session: { configOptions?: readonly unknown[]; modes?: unknown; models?: unknown }): void {
-    const previousModel = session.configOptions === undefined ? undefined : this.options.find(option => option.category === 'model')?.currentValue
-    this.sessionConfig = {
-      options: session.configOptions ?? this.sessionConfig.options,
-      modes: session.modes ?? this.sessionConfig.modes,
-      models: session.models ?? this.sessionConfig.models,
-    }
-    if (previousModel !== undefined && previousModel !== this.options.find(option => option.category === 'model')?.currentValue) {
-      this.reportedContext = undefined
-    }
+    await this.optionManager.setOption(this.requirePeer(), this.sessionId, id, value, signal)
   }
 
   private async handlePermissionRequest(params: unknown, id: JsonRpcId): Promise<unknown> {
@@ -1107,6 +1125,7 @@ export class StdioAcpClient implements AcpClient {
     }))
     const tracked = ctx.tracker.get(request.toolCall.toolCallId)
     const title = request.toolCall.title ?? tracked?.title ?? 'ACP tool'
+    const kind = request.toolCall.kind ?? tracked?.kind
     const details = boundedRawInput(request.toolCall.rawInput) ?? tracked?.rawInput
     const decision = await this.waitForInput(ctx, id, async signal => {
       const cancel = () => this.permissionGate.respond(requestId, { kind: 'cancelled' })
@@ -1117,6 +1136,7 @@ export class StdioAcpClient implements AcpClient {
           try {
             ctx.queue.push({
               type: 'permission', requestId, callId: request.toolCall.toolCallId, title, options, signal,
+              ...(kind === undefined ? {} : { kind }),
               ...(details === undefined ? {} : { description: truncateUtf8(redactSecrets(details), 2000) }),
             })
           } catch (error) {
@@ -1145,7 +1165,8 @@ export class StdioAcpClient implements AcpClient {
       return new AcpError('ACP_AGENT_ERROR', `${this.label}: prompt aborted`, { recoverable: true, cause: error })
     }
     if (error instanceof JsonRpcRemoteError) {
-      const failure = mapJsonRpcError(
+      const stderrTail = this.stderrTail()
+      const base = mapJsonRpcError(
         { code: error.code, message: error.message, data: error.data },
         {
           phase,
@@ -1153,9 +1174,30 @@ export class StdioAcpClient implements AcpClient {
           command: this.backend.command,
           ...this.backend.authHint === undefined ? {} : { authHint: this.backend.authHint },
           ...this.initializeResult?.authMethods === undefined ? {} : { authMethods: this.initializeResult.authMethods },
-          ...this.stderrTail() === '' ? {} : { stderrTail: this.stderrTail() },
+          ...stderrTail === '' ? {} : { stderrTail },
         },
       )
+      const classified = this.resolvedDialect.classifyError?.({
+        code: error.code,
+        message: error.message,
+        ...(stderrTail === '' ? {} : { stderrTail }),
+      })
+      const failure = classified === undefined
+        ? base
+        : new AcpError(
+            base.code,
+            classified.hint !== undefined && !base.message.includes(classified.hint)
+              ? `${base.message} — ${classified.hint}`
+              : base.message,
+            {
+              recoverable: classified.retryable ?? base.recoverable,
+              ...(base.jsonRpcCode === undefined ? {} : { jsonRpcCode: base.jsonRpcCode }),
+              ...(base.stderrTail === undefined ? {} : { stderrTail: base.stderrTail }),
+              ...(base.data === undefined ? {} : { data: base.data }),
+              ...(classified.hint === undefined ? {} : { hint: classified.hint }),
+              cause: error,
+            },
+          )
       if (phase === 'initialize' || phase === 'authenticate') failure.phase = phase
       if (phase === 'new' || phase === 'resume' || phase === 'load' || phase === 'options') failure.phase = `session/${phase}`
       return failure

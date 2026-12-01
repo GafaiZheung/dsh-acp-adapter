@@ -1,8 +1,35 @@
 import type { Readable, Writable } from 'node:stream'
+import type {
+  AcpToolDetails,
+  AcpToolFileDiff,
+  AcpToolLocation,
+  AcpToolReadMeta,
+  AcpToolSearchMeta,
+  AcpToolTerminalMeta,
+  AcpToolWebMeta,
+  NormalizedAcpToolKind,
+} from '../shared/tool-presentation'
+
+export type {
+  AcpToolDetails,
+  AcpToolFileDiff,
+  AcpToolLocation,
+  AcpToolReadMeta,
+  AcpToolSearchMeta,
+  AcpToolTerminalMeta,
+  AcpToolWebMeta,
+  NormalizedAcpToolKind,
+}
 
 export interface AcpContextUsage {
   readonly used: number
   readonly size: number
+}
+
+export interface AcpAvailableCommand {
+  readonly name: string
+  readonly description?: string
+  readonly inputHint?: string
 }
 
 export type AcpPromptBlock =
@@ -10,12 +37,6 @@ export type AcpPromptBlock =
   | { type: 'image'; mimeType: string; data: string }
   | { type: 'resource'; resource: { uri: string; mimeType?: string } & ({ text: string } | { blob: string }) }
   | { type: 'resource_link'; uri: string; name: string; size?: number; mimeType?: string }
-
-export interface AcpToolDetails {
-  readonly title: string
-  readonly kind?: string
-  readonly rawInput?: string
-}
 
 export type AcpPermissionDecision =
   | { kind: 'selected'; optionId: string }
@@ -57,6 +78,7 @@ export type AcpEvent =
       requestId: string
       callId?: string
       title: string
+      kind?: string
       description?: string
       options: readonly AcpPermissionOption[]
       signal: AbortSignal
@@ -72,7 +94,7 @@ export type AcpEvent =
       type: 'done'
       stopReason: 'end_turn' | 'max_tokens' | 'cancelled' | 'refusal' | string
     }
-  | { type: 'error'; code: string; message: string }
+  | { type: 'error'; code: string; message: string; hint?: string; retryable?: boolean }
 
 export type AcpAuthState = 'authenticated' | 'unauthenticated' | 'not_required' | 'unknown'
 
@@ -240,6 +262,7 @@ export interface BackendSpec {
   readonly terminateWaitMs?: number
   readonly resume?: ResumeMode
   readonly resumeStrategy?: ResumeStrategy
+  readonly dialect?: string
 }
 
 export interface AcpLogger {
