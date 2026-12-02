@@ -53,9 +53,38 @@ describe('acp projection definition', () => {
     expect(untouched).toBe(selected)
   })
 
+  it('updates on model/selection, request/header, and agent-preset/selected while preserving reference stability', () => {
+    const withModel = createAcpProjectionDefinition({
+      backendForPreset: presetId => (presetId === 'acp-codex'
+        ? { backend: 'codex', label: 'Codex CLI', icon: 'codex' }
+        : undefined),
+      backendForModel: model => (model === 'codex'
+        ? { backend: 'codex', label: 'Codex CLI', icon: 'codex' }
+        : undefined),
+    })
+    const initial = withModel.init(header({ agentPreset: 'deepseek' }) as never, 0 as never)
+    expect(initial).toBeNull()
+    const fromHeader = withModel.apply(initial, {
+      type: 'request/header',
+      data: { header: { config: { provider: 'acp', model: 'codex' } } },
+    } as never)
+    expect(fromHeader).toEqual({ backend: 'codex', label: 'Codex CLI', icon: 'codex' })
+    // Identical subsequent request/header returns the same object reference (zero downstream churn).
+    const sameHeader = withModel.apply(fromHeader, {
+      type: 'request/header',
+      data: { header: { config: { provider: 'acp', model: 'codex' } } },
+    } as never)
+    expect(sameHeader).toBe(fromHeader)
+    const leftViaModel = withModel.apply(fromHeader, {
+      type: 'model/selection',
+      data: { provider: 'deepseek-account', model: 'deepseek-chat' },
+    } as never)
+    expect(leftViaModel).toBeNull()
+  })
+
   it('declares a summary wire view validated by its schema', () => {
     expect(definition.wire?.summary).toBe(true)
-    expect(definition.stateVersion).toBe(4)
+    expect(definition.stateVersion).toBe(5)
     expect(definition.wire?.viewSchema.safeParse({ backend: 'codex', label: 'Codex CLI', icon: 'codex' }).success).toBe(true)
     expect(definition.wire?.viewSchema.safeParse(null).success).toBe(true)
     expect(definition.wire?.viewSchema.safeParse({ backend: 1 }).success).toBe(false)

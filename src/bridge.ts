@@ -664,14 +664,14 @@ export class AcpBridgeService implements AdapterBridge {
     // selection on acp/<old-backend> (otherwise the next turn still routes here).
     await this.detach(sessionId)
     const fallback = (this.ctx.get('agentDefaultModel', false) as AgentDefaultModelFace | undefined)?.currentSelection?.()
-    if (fallback !== undefined) {
+    if (fallback !== undefined && fallback.provider !== 'acp') {
       try {
         agent.model.select(fallback as unknown as Parameters<typeof agent.model.select>[0])
       } catch (error) {
         this.logger.warn(`acp-bridge: could not restore the default model selection: ${message(error)}`)
       }
     } else {
-      this.logger.warn('acp-bridge: session left ACP but no default model is available; reselect a model before prompting')
+      this.logger.warn('acp-bridge: session left ACP but no non-ACP default model is available; reselect a model before prompting')
     }
   }
 

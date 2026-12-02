@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from 'vitest'
-import { registerComposerControls } from '../../src/client/composer'
+import { Context, Service } from '@deepseek-ai/cordis'
+import { createComposerRemoteSource, registerComposerControls } from '../../src/client/composer'
 import type { NativeSlotEntry } from '../../src/client/composer'
+import type { ModelDirectory, ModelState } from '../../src/client/host-compat/model-directory-bridge'
 import type { ComposerSettings } from '../../src/composer-contract'
 
 describe('ACP native composer integration', () => {
@@ -247,5 +249,332 @@ describe('ACP native composer integration', () => {
     } finally {
       vi.useRealTimers()
     }
+  })
+
+  it('cleanly unwraps Cordis Service proxies, restores prototype on dispose, and reconnects open sessions on reload without breaking native sessions', async () => {
+    const root = new Context()
+    const nativeCatalogState: ModelState = {
+      current: { provider: 'deepseek-account', model: 'deepseek-chat' },
+      routable: true,
+      groups: [
+        { id: 'deepseek-account', name: 'DeepSeek', models: [{ id: 'deepseek-chat', name: 'DeepSeek Chat' }] },
+        { id: 'acp', name: 'ACP bridge', models: [{ id: 'antigravity', name: 'Antigravity' }] },
+      ],
+      failures: [],
+      status: 'ready',
+      pending: null,
+      error: null,
+    }
+    const nativeAcpState: ModelState = {
+      ...nativeCatalogState,
+      current: { provider: 'acp', model: 'antigravity' },
+    }
+
+    function makeNativeDir(sessionId: string, initial: ModelState) {
+      let current = initial
+      const listeners = new Set<() => void>()
+      const store = {
+        getSnapshot: () => current,
+        subscribe: (fn: () => void) => { listeners.add(fn); return () => listeners.delete(fn) },
+        set: (next: ModelState) => { current = next; for (const fn of [...listeners]) fn() },
+      }
+      const dir = {
+        sessionId,
+        store,
+        syncReadDuringInternal: undefined as ModelState | undefined,
+        load: vi.fn(async () => dir.store.getSnapshot()),
+        select: vi.fn(async () => ({ ok: true as const, value: undefined })),
+        syncInputs() {
+          dir.syncReadDuringInternal = dir.store.getSnapshot()
+        },
+        resetConnected() {
+          dir.syncInputs()
+        },
+      }
+      return dir
+    }
+
+    const sessionsTable = new Map<string, {
+      binding: {
+        session: {
+          getSnapshot: () => { running: boolean }
+          subscribe: (fn: () => void) => () => void
+          projections: { faceOf: (key: string) => { getSnapshot: () => unknown; subscribe: (fn: () => void) => () => void } }
+        }
+      }
+      scope: { get: () => undefined; effect: (cb: () => () => void) => () => void }
+    }>()
+
+    function addSession(id: string, acpProjection: unknown, modelSelProjection: unknown) {
+      const projValues = new Map<string, unknown>([['acp', acpProjection], ['modelSelection', modelSelProjection]])
+      const projListeners = new Map<string, Set<() => void>>()
+      const scopeCleanups: (() => void)[] = []
+      const scope = {
+        get: () => undefined,
+        effect: (cb: () => () => void) => {
+          const stop = cb()
+          scopeCleanups.push(stop)
+          return stop
+        },
+      }
+      const session = {
+        getSnapshot: () => ({ running: false }),
+        subscribe: () => () => {},
+        projections: {
+          faceOf(key: string) {
+            return {
+              getSnapshot: () => projValues.get(key),
+              subscribe: (fn: () => void) => {
+                const set = projListeners.get(key) ?? new Set()
+                set.add(fn)
+                projListeners.set(key, set)
+                return () => set.delete(fn)
+              },
+            }
+          },
+        },
+      }
+      sessionsTable.set(id, { binding: { session }, scope })
+    }
+
+    addSession('pre-existing-acp', { backend: 'antigravity', label: 'Antigravity' }, { next: { provider: 'acp', model: 'antigravity' } })
+    addSession('acp-1', { backend: 'antigravity', label: 'Antigravity' }, { next: { provider: 'acp', model: 'antigravity' } })
+    addSession('native-1', null, { next: { provider: 'deepseek-account', model: 'deepseek-chat' } })
+    addSession('native-2', null, { next: { provider: 'deepseek-account', model: 'deepseek-chat' } })
+
+    const selectModelSpy = vi.fn(async () => ({ ok: true as const, value: undefined }))
+    class FakeModelDirectoryResolver extends Service {
+      static inject = ['sessions', 'remoteSessionOnly']
+      readonly live = { directories: new Map<string, ReturnType<typeof makeNativeDir>>() }
+      constructor(ctx: Context) {
+        super(ctx, 'modelDirectories')
+      }
+      directoryFor(sessionId: string): ModelDirectory {
+        // Accessing a service our ACP plugin never injects verifies `this` preserves the caller's context.
+        const remoteSession = (this.ctx as unknown as { remoteSessionOnly?: { selectModel: typeof selectModelSpy } }).remoteSessionOnly
+        if (remoteSession === undefined) throw new Error('missing remoteSessionOnly on caller context')
+        let dir = this.live.directories.get(sessionId)
+        if (dir === undefined) {
+          dir = makeNativeDir(sessionId, sessionId.includes('acp') ? nativeAcpState : nativeCatalogState)
+          this.live.directories.set(sessionId, dir)
+        }
+        return dir as unknown as ModelDirectory
+      }
+    }
+
+    root.provide('remoteSessionOnly', { selectModel: selectModelSpy })
+    root.provide('sessions', {
+      binding: (id: string) => sessionsTable.get(id)?.binding,
+      scope: (id: string) => sessionsTable.get(id)?.scope,
+    })
+    root.provide('slots', {
+      entries: () => [],
+      subscribe: () => () => {},
+      inject: () => () => {},
+      register: () => () => {},
+    })
+    root.provide('locale', { register: () => () => {}, bind: () => (k: string) => k })
+    await root.plugin(FakeModelDirectoryResolver).await()
+
+    // Obtain a raw resolver reference and a caller-scoped proxy (simulating ui-model-selection).
+    const rawResolver = root.get('modelDirectories') as unknown as FakeModelDirectoryResolver & { [key: symbol]: FakeModelDirectoryResolver }
+    const unwrappedResolver = rawResolver[Symbol.for('cordis.original')] ?? rawResolver
+
+    // 1. Pre-existing session created BEFORE our plugin mounts (startup boot race).
+    const preExistingDir = root.get('modelDirectories')!.directoryFor('pre-existing-acp') as unknown as ReturnType<typeof makeNativeDir>
+    const preExistingStore = preExistingDir.store
+    const preExistingListener = vi.fn()
+    preExistingStore.subscribe(preExistingListener)
+    expect(preExistingStore.getSnapshot().current).toEqual({ provider: 'acp', model: 'antigravity' })
+
+    const makePlugin = (modelName: string) => ({
+      name: `acp-test-${modelName}`,
+      inject: ['sessions', 'modelDirectories', 'slots', 'locale'] as const,
+      apply(ctx: Context) {
+        const remoteSource = createComposerRemoteSource({
+          list: async () => ({
+            ok: true as const,
+            value: {
+              source: 'session' as const,
+              model: {
+                currentValue: modelName,
+                options: [{ value: modelName, name: modelName }],
+              },
+            },
+          }),
+          select: async () => ({ ok: true as const, value: {} }),
+          contextUsage: async () => ({ ok: true as const, value: null }),
+        })
+        registerComposerControls(
+          ctx as unknown as Parameters<typeof registerComposerControls>[0],
+          { createElement: () => null, useSyncExternalStore: <T>(_s: unknown, r: () => T) => r() },
+          'acpBridge',
+          undefined,
+          remoteSource,
+        )
+      },
+    })
+
+    // 2. Mount Generation 1.
+    const gen1 = root.plugin(makePlugin('gemini-gen1'))
+    await gen1.await()
+
+    // Pre-existing session is upgraded in-place, pre-existing React listener is woken, and syncInputs stays isolated.
+    await vi.waitFor(() => expect(preExistingStore.getSnapshot().current).toEqual({ provider: 'antigravity', model: 'gemini-gen1' }))
+    expect(preExistingListener).toHaveBeenCalled()
+    preExistingDir.syncInputs()
+    expect(preExistingDir.syncReadDuringInternal?.current).toEqual({ provider: 'acp', model: 'antigravity' })
+
+    // New ACP session opened under Gen 1 (simulating cached sessionInjectCache directory.store).
+    const acp1Dir = root.get('modelDirectories')!.directoryFor('acp-1')
+    const acp1Store = acp1Dir.store
+    const acp1Listener = vi.fn()
+    acp1Store.subscribe(acp1Listener)
+    await vi.waitFor(() => expect(acp1Store.getSnapshot().current).toEqual({ provider: 'antigravity', model: 'gemini-gen1' }))
+
+    // Native session opened under Gen 1 stays untouched and selects cleanly.
+    const native1Dir = root.get('modelDirectories')!.directoryFor('native-1')
+    expect(native1Dir.store.getSnapshot()).toBe(nativeCatalogState)
+    expect(await native1Dir.select({ provider: 'deepseek-account', model: 'deepseek-chat' })).toEqual({ ok: true, value: undefined })
+
+    // 3. Dispose Generation 1: prototype MUST be restored cleanly, native sessions MUST NOT throw!
+    await gen1.dispose()
+    expect(Object.prototype.hasOwnProperty.call(unwrappedResolver, 'directoryFor')).toBe(false)
+    expect(preExistingStore.getSnapshot().current).toEqual({ provider: 'acp', model: 'antigravity' })
+
+    // Opening a brand-new native session after plugin unload works without any inactive-context crash!
+    const native2Dir = root.get('modelDirectories')!.directoryFor('native-2')
+    expect(native2Dir.store.getSnapshot()).toBe(nativeCatalogState)
+
+    // 4. Reload Generation 2: already-mounted ACP session (`acp1Store`) AND pre-existing session reconnect seamlessly!
+    const gen2 = root.plugin(makePlugin('gemini-gen2'))
+    await gen2.await()
+    await vi.waitFor(() => expect(acp1Store.getSnapshot().current).toEqual({ provider: 'antigravity', model: 'gemini-gen2' }))
+    await vi.waitFor(() => expect(preExistingStore.getSnapshot().current).toEqual({ provider: 'antigravity', model: 'gemini-gen2' }))
+    expect(native1Dir.store.getSnapshot()).toBe(nativeCatalogState)
+    expect(native2Dir.store.getSnapshot()).toBe(nativeCatalogState)
+
+    await gen2.dispose()
+    expect(Object.prototype.hasOwnProperty.call(unwrappedResolver, 'directoryFor')).toBe(false)
+    await root.fiber.dispose()
+  })
+
+  it('waits cleanly for lazy remote mount and preserves ACP models across connection/reset and turn-end refresh', async () => {
+    const projValues = new Map<string, unknown>([
+      ['acp', { backend: 'antigravity', label: 'Antigravity' }],
+      ['modelSelection', { lastUsed: null, next: { provider: 'acp', model: 'antigravity' } }],
+    ])
+    const projListeners = new Map<string, Set<() => void>>()
+    const sessionListeners = new Set<() => void>()
+    let running = false
+
+    const emitProjection = (key: string, value: unknown) => {
+      projValues.set(key, value)
+      for (const fn of [...(projListeners.get(key) ?? [])]) fn()
+    }
+
+    const nativeState: ModelState = {
+      current: { provider: 'acp', model: 'antigravity' },
+      routable: true,
+      groups: [{ id: 'acp', name: 'ACP bridge', models: [{ id: 'antigravity', name: 'Antigravity' }] }],
+      failures: [],
+      status: 'ready',
+      pending: null,
+      error: null,
+    }
+    const nativeDirectory: ModelDirectory = {
+      store: { getSnapshot: () => nativeState, subscribe: () => () => {} },
+      load: vi.fn(async () => nativeState),
+      select: vi.fn(async () => ({ ok: true as const, value: undefined })),
+    }
+    const binding = {
+      session: {
+        getSnapshot: () => ({ running }),
+        subscribe: (fn: () => void) => { sessionListeners.add(fn); return () => sessionListeners.delete(fn) },
+        projections: {
+          faceOf: (key: string) => ({
+            getSnapshot: () => projValues.get(key),
+            subscribe: (fn: () => void) => {
+              const set = projListeners.get(key) ?? new Set()
+              set.add(fn)
+              projListeners.set(key, set)
+              return () => set.delete(fn)
+            },
+          }),
+        },
+      },
+    }
+    const scope = { get: () => undefined, effect: (cb: () => () => void) => cb() }
+    const remoteSource = createComposerRemoteSource()
+    const ctx = {
+      effect: (cb: () => () => void) => cb(),
+      slots: { entries: () => [], subscribe: () => () => {}, inject: () => {}, register: () => () => {} },
+      locale: { bind: () => (k: string) => k },
+      sessions: { scope: () => scope, binding: () => binding },
+      modelDirectories: { directoryFor: () => nativeDirectory },
+    } as unknown as Parameters<typeof registerComposerControls>[0]
+
+    registerComposerControls(
+      ctx,
+      { createElement: () => null, useSyncExternalStore: <T>(_s: unknown, r: () => T) => r() },
+      'acpBridge',
+      undefined,
+      remoteSource,
+    )
+
+    // Before remote.acpComposer mounts: ModelSelect sees ACP `loading`, NOT native `Antigravity`!
+    const dir = ctx.modelDirectories.directoryFor('sess-1')
+    expect(dir.store.getSnapshot()).toMatchObject({ status: 'loading', current: null, routable: null })
+
+    // Remote finishes mounting -> auto-loads ACP model list immediately.
+    const list = vi.fn()
+      .mockResolvedValueOnce({
+        ok: true as const,
+        value: {
+          source: 'session' as const,
+          model: {
+            currentValue: 'claude-sonnet-4-6',
+            options: [{ value: 'claude-sonnet-4-6', name: 'Claude Sonnet 4.6' }],
+          },
+        },
+      })
+      // Simulate turn-end refresh returning session settings without model field: confirmed model must stay!
+      .mockResolvedValueOnce({
+        ok: true as const,
+        value: { source: 'session' as const, modelStatus: 'unavailable' as const },
+      })
+    remoteSource.set({
+      list,
+      select: vi.fn(async () => ({ ok: true as const, value: {} })),
+      contextUsage: vi.fn(async () => ({ ok: true as const, value: null })),
+    })
+    await vi.waitFor(() => expect(dir.store.getSnapshot()).toMatchObject({
+      status: 'ready',
+      routable: true,
+      current: { provider: 'antigravity', model: 'claude-sonnet-4-6' },
+    }))
+
+    // Simulate connection/reset clearing BOTH projections to undefined: must NOT fall back to native `Antigravity`!
+    projValues.delete('acp')
+    projValues.delete('modelSelection')
+    for (const fn of [...(projListeners.get('acp') ?? [])]) fn()
+    for (const fn of [...(projListeners.get('modelSelection') ?? [])]) fn()
+    expect(dir.store.getSnapshot().current).toEqual({ provider: 'antigravity', model: 'claude-sonnet-4-6' })
+
+    // Baseline returns.
+    emitProjection('acp', { backend: 'antigravity', label: 'Antigravity' })
+    emitProjection('modelSelection', { lastUsed: { provider: 'acp', model: 'antigravity' }, next: { provider: 'acp', model: 'antigravity' } })
+
+    // Turn starts and finishes (`running: true -> false`) -> triggers refresh, confirmed model stays intact!
+    running = true
+    for (const fn of [...sessionListeners]) fn()
+    running = false
+    for (const fn of [...sessionListeners]) fn()
+    await vi.waitFor(() => expect(list).toHaveBeenCalledTimes(2))
+    expect(dir.store.getSnapshot().current).toEqual({ provider: 'antigravity', model: 'claude-sonnet-4-6' })
+
+    // Explicitly leaving ACP (`acp = null`) restores native `ModelDirectory` immediately.
+    emitProjection('acp', null)
+    expect(dir.store.getSnapshot()).toBe(nativeState)
   })
 })

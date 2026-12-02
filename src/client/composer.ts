@@ -25,7 +25,7 @@ import type { ClientContextLike } from './index'
 
 export type { NativeSlotEntry }
 
-interface ComposerRemote {
+export interface ComposerRemote {
   list(sessionId: string, backend: string, fresh: boolean, signal: AbortSignal): Promise<CallResult<ComposerSettings>>
   select(sessionId: string, backend: string, change: ComposerChange, signal: AbortSignal): Promise<CallResult<ComposerSettings>>
   contextUsage(sessionId: string, backend: string, signal: AbortSignal): Promise<CallResult<AcpContextUsage | null>>
@@ -33,6 +33,39 @@ interface ComposerRemote {
   subscribeSession?(sessionId: string, backend: string, signal: AbortSignal): AsyncIterable<ComposerSessionState>
   action?(sessionId: string, backend: string, action: ComposerActionKind, signal: AbortSignal): Promise<CallResult<ComposerActionResult>>
   diagnostics?(sessionId: string, backend: string, signal: AbortSignal): Promise<CallResult<ComposerDiagnosticsResult>>
+}
+
+/** Reactive handle for `remote.acpComposer` so composer bridges can install before `$mount()` finishes. */
+export interface ComposerRemoteSource {
+  get(): ComposerRemote | undefined
+  subscribe(notify: () => void): () => void
+}
+
+export interface MutableComposerRemoteSource extends ComposerRemoteSource {
+  set(next: ComposerRemote | undefined): void
+}
+
+export function createComposerRemoteSource(initial?: ComposerRemote): MutableComposerRemoteSource {
+  let current = initial
+  const listeners = new Set<() => void>()
+  return {
+    get: () => current,
+    set(next) {
+      if (current === next) return
+      current = next
+      for (const notify of [...listeners]) {
+        try {
+          notify()
+        } catch {
+          /* isolate subscriber failures */
+        }
+      }
+    },
+    subscribe(notify) {
+      listeners.add(notify)
+      return () => { listeners.delete(notify) }
+    },
+  }
 }
 
 interface Binding {
@@ -50,9 +83,9 @@ export interface ComposerContext {
     binding(sessionId: string): Binding | undefined
   }
   modelDirectories: { directoryFor(sessionId: string): ModelDirectory }
-  remote: {
-    $mount(contribution: typeof composerRemote): Promise<unknown>
-    [composerNamespace]: ComposerRemote
+  remote?: {
+    $mount?(contribution: typeof composerRemote): Promise<unknown>
+    [composerNamespace]?: ComposerRemote
   }
 }
 
@@ -69,7 +102,7 @@ type SettingsState = {
   sessionState?: ComposerSessionState
 }
 
-const INITIAL_MODEL: ModelState = { groups: [], current: null, status: 'idle', pending: null, failures: [], error: null }
+const INITIAL_MODEL: ModelState = { groups: [], current: null, routable: null, status: 'idle', pending: null, failures: [], error: null }
 const INITIAL: SettingsState = { model: INITIAL_MODEL }
 const CONTEXT_REFRESH_MS = 1000
 const SESSION_POLL_MS = 3000
@@ -86,11 +119,27 @@ function readRoute(value: unknown): Route | undefined {
   return { backend: value.backend, label: 'label' in value && typeof value.label === 'string' ? value.label : value.backend }
 }
 
+function readModelSelectionRoute(value: unknown, previous?: Route): Route | undefined {
+  if (typeof value !== 'object' || value === null || !('next' in value)) return undefined
+  const next = (value as { next?: unknown }).next
+  if (typeof next !== 'object' || next === null) return undefined
+  const provider = 'provider' in next ? (next as { provider?: unknown }).provider : undefined
+  const model = 'model' in next ? (next as { model?: unknown }).model : undefined
+  if (provider !== 'acp' || typeof model !== 'string' || model === '') return undefined
+  return { backend: model, label: previous?.backend === model ? previous.label : model }
+}
+
 function failure(error: unknown): CallResult<never> {
   return { ok: false, error: { code: 'acp/composer', message: error instanceof Error ? error.message : String(error) } }
 }
 
+function isRemoteSource(value: ComposerRemote | ComposerRemoteSource): value is ComposerRemoteSource {
+  return typeof (value as ComposerRemoteSource).get === 'function'
+    && typeof (value as ComposerRemoteSource).subscribe === 'function'
+}
+
 export class ComposerState {
+  private readonly remoteSource: ComposerRemoteSource
   private snapshot: SettingsState = INITIAL
   private pressure?: ContextPressure
   private sessionStateValue?: ComposerSessionState
@@ -103,22 +152,27 @@ export class ComposerState {
   private routeGeneration = 0
   private requestGeneration = 0
   private streamActive = false
+  private lastConnectedRemote?: ComposerRemote
   private readonly onSyncTimers: () => void
 
   constructor(
     private readonly sessionId: string,
-    private readonly remote: ComposerRemote,
+    remoteInput: ComposerRemote | ComposerRemoteSource,
     scope: ComposerScope,
     session: Binding['session'],
     owner: AbortSignal,
     private readonly t?: (key: string) => string,
   ) {
+    this.remoteSource = isRemoteSource(remoteInput) ? remoteInput : createComposerRemoteSource(remoteInput)
     const projection = session.projections.faceOf('acp')
+    const modelSelectionProjection = typeof session.projections.faceOf === 'function'
+      ? session.projections.faceOf('modelSelection')
+      : undefined
     let running = session.getSnapshot().running
     let contextTimer: ReturnType<typeof setInterval> | undefined
     let stateTimer: ReturnType<typeof setInterval> | undefined
     const syncTimers = () => {
-      if (running && this.snapshot.route !== undefined && !this.streamActive) {
+      if (running && this.snapshot.route !== undefined && !this.streamActive && this.remoteSource.get() !== undefined) {
         contextTimer ??= setInterval(() => { void this.refreshContext() }, CONTEXT_REFRESH_MS)
         stateTimer ??= setInterval(() => { void this.refreshSessionState() }, SESSION_POLL_MS)
       } else {
@@ -129,9 +183,45 @@ export class ComposerState {
       }
     }
     this.onSyncTimers = syncTimers
+
+    const startRouteWork = (route: Route, routeGen: number) => {
+      const remote = this.remoteSource.get()
+      if (remote === undefined) return
+      this.lastConnectedRemote = remote
+      syncTimers()
+      void this.load()
+      if (typeof remote.subscribeSession === 'function') {
+        void this.consumeSessionStream(remote, route, routeGen, this.routeLifetime.signal)
+      } else {
+        void this.refreshSessionState()
+      }
+    }
+
+    const resolveRoute = (): Route | undefined => {
+      const acpRaw = projection.getSnapshot()
+      const parsedAcp = readRoute(acpRaw)
+      if (parsedAcp !== undefined) return parsedAcp
+      // Explicit `null` means Host computed non-ACP for this session.
+      if (acpRaw === null) return undefined
+      // `acpRaw === undefined`: projection not seeded yet or temporarily cleared by `connection/reset`.
+      const modelSelRaw = modelSelectionProjection?.getSnapshot()
+      const fromModelSel = readModelSelectionRoute(modelSelRaw, this.snapshot.route)
+      if (fromModelSel !== undefined) return fromModelSel
+      // When both projections are simultaneously `undefined` (ProjectionValueStore.clear()
+      // on connection/reset), retain the active ACP route until the fresh baseline lands.
+      if (modelSelRaw === undefined && this.snapshot.route !== undefined) return this.snapshot.route
+      return undefined
+    }
+
     const sync = () => {
-      const route = readRoute(projection.getSnapshot())
-      if (route?.backend === this.snapshot.route?.backend) return
+      if (this.lifetime.signal.aborted) return
+      const route = resolveRoute()
+      if (route?.backend === this.snapshot.route?.backend) {
+        if (route !== undefined && this.snapshot.route !== undefined && route.label !== this.snapshot.route.label) {
+          this.publish(route, this.snapshot.settings, this.snapshot.model.status, this.snapshot.model.pending, this.snapshot.model.error)
+        }
+        return
+      }
       const routeGen = ++this.routeGeneration
       ++this.requestGeneration
       this.routeLifetime.abort()
@@ -141,20 +231,31 @@ export class ComposerState {
       this.pressure = undefined
       this.sessionStateValue = undefined
       this.streamActive = false
+      this.lastConnectedRemote = undefined
       this.publish(route, undefined, route === undefined ? 'idle' : 'loading')
       syncTimers()
       if (route !== undefined) {
-        void this.load()
-        if (typeof this.remote.subscribeSession === 'function') {
-          void this.consumeSessionStream(route, routeGen, this.routeLifetime.signal)
-        } else {
-          void this.refreshSessionState()
-        }
+        startRouteWork(route, routeGen)
       }
     }
+
+    const onRemoteChange = () => {
+      if (this.lifetime.signal.aborted) return
+      const remote = this.remoteSource.get()
+      syncTimers()
+      if (remote === undefined || remote === this.lastConnectedRemote) return
+      const route = this.snapshot.route
+      if (route === undefined) return
+      startRouteWork(route, this.routeGeneration)
+    }
+
     scope.effect(() => {
       const restoreContext = installAcpContextProjections(session.projections, this)
       const unsubscribeRoute = projection.subscribe(sync)
+      const unsubscribeModelSelection = modelSelectionProjection !== undefined && modelSelectionProjection !== projection
+        ? modelSelectionProjection.subscribe(sync)
+        : undefined
+      const unsubscribeRemote = this.remoteSource.subscribe(onRemoteChange)
       const unsubscribeSession = session.subscribe(() => {
         const previous = running
         running = session.getSnapshot().running
@@ -167,11 +268,14 @@ export class ComposerState {
       const dispose = () => {
         if (this.lifetime.signal.aborted) return
         this.lifetime.abort()
+        this.routeLifetime.abort()
         owner.removeEventListener('abort', dispose)
         clearInterval(contextTimer)
         clearInterval(stateTimer)
         restoreContext()
         unsubscribeRoute()
+        unsubscribeModelSelection?.()
+        unsubscribeRemote()
         unsubscribeSession()
         this.pressure = undefined
         this.sessionStateValue = undefined
@@ -190,6 +294,27 @@ export class ComposerState {
   subscribe = (notify: () => void): (() => void) => {
     this.listeners.add(notify)
     return () => { this.listeners.delete(notify) }
+  }
+
+  private waitForRemote(signal: AbortSignal): Promise<ComposerRemote | undefined> {
+    const existing = this.remoteSource.get()
+    if (existing !== undefined) return Promise.resolve(existing)
+    if (signal.aborted) return Promise.resolve(undefined)
+    return new Promise(resolve => {
+      const finish = (remote: ComposerRemote | undefined) => {
+        stop()
+        signal.removeEventListener('abort', onAbort)
+        resolve(remote)
+      }
+      const onAbort = () => finish(undefined)
+      const stop = this.remoteSource.subscribe(() => {
+        const next = this.remoteSource.get()
+        if (next !== undefined) finish(next)
+      })
+      signal.addEventListener('abort', onAbort, { once: true })
+      const immediate = this.remoteSource.get()
+      if (immediate !== undefined) finish(immediate)
+    })
   }
 
   load(fresh = this.snapshot.model.status === 'error'): Promise<CallResult<ComposerSettings>> {
@@ -222,13 +347,18 @@ export class ComposerState {
     }
   }
 
-  private async consumeSessionStream(route: Route, routeGen: number, routeSignal: AbortSignal): Promise<void> {
-    if (typeof this.remote.subscribeSession !== 'function') return
+  private async consumeSessionStream(
+    remote: ComposerRemote,
+    route: Route,
+    routeGen: number,
+    routeSignal: AbortSignal,
+  ): Promise<void> {
+    if (typeof remote.subscribeSession !== 'function') return
     const combinedSignal = AbortSignal.any([this.lifetime.signal, routeSignal])
     this.streamActive = true
     this.onSyncTimers()
     try {
-      for await (const nextState of this.remote.subscribeSession(this.sessionId, route.backend, combinedSignal)) {
+      for await (const nextState of remote.subscribeSession(this.sessionId, route.backend, combinedSignal)) {
         if (routeGen !== this.routeGeneration || combinedSignal.aborted) return
         this.sessionStateValue = nextState
         if (nextState.contextUsage !== undefined) {
@@ -238,6 +368,15 @@ export class ComposerState {
         }
         this.snapshot = { ...this.snapshot, sessionState: nextState }
         this.emit()
+        if (!this.changing && nextState.connectionPhase === 'session_ready') {
+          const settings = this.snapshot.settings
+          const selected = nextState.selectedOptions
+          const drifted = settings?.source !== 'session'
+            || (selected?.model !== undefined && settings?.model !== undefined && selected.model !== settings.model.currentValue)
+            || (selected?.thought_level !== undefined && settings?.thought_level !== undefined && selected.thought_level !== settings.thought_level.currentValue)
+            || (selected?.mode !== undefined && settings?.mode !== undefined && selected.mode !== settings.mode.currentValue)
+          if (drifted) void this.load()
+        }
       }
     } catch {
       /* stream unavailable or closed — fall back to running-only polling */
@@ -250,11 +389,12 @@ export class ComposerState {
   }
 
   async refreshSessionState(): Promise<void> {
+    const remote = this.remoteSource.get()
     const { route } = this.snapshot
     const routeGen = this.routeGeneration
-    if (route === undefined || this.lifetime.signal.aborted || typeof this.remote.sessionState !== 'function') return
+    if (remote === undefined || route === undefined || this.lifetime.signal.aborted || typeof remote.sessionState !== 'function') return
     try {
-      const res = await this.remote.sessionState(this.sessionId, route.backend, this.routeLifetime.signal)
+      const res = await remote.sessionState(this.sessionId, route.backend, this.routeLifetime.signal)
       if (!res.ok || routeGen !== this.routeGeneration || this.lifetime.signal.aborted) return
       this.sessionStateValue = res.value
       this.snapshot = { ...this.snapshot, sessionState: res.value }
@@ -265,12 +405,13 @@ export class ComposerState {
   }
 
   async runAction(kind: ComposerActionKind): Promise<CallResult<ComposerActionResult>> {
+    const remote = this.remoteSource.get()
     const { route } = this.snapshot
-    if (route === undefined || typeof this.remote.action !== 'function') {
+    if (remote === undefined || route === undefined || typeof remote.action !== 'function') {
       return failure('The ACP session is unavailable')
     }
     try {
-      const res = await this.remote.action(this.sessionId, route.backend, kind, this.routeLifetime.signal)
+      const res = await remote.action(this.sessionId, route.backend, kind, this.routeLifetime.signal)
       if (!res.ok) return res
       this.sessionStateValue = res.value.state
       this.snapshot = { ...this.snapshot, sessionState: res.value.state }
@@ -285,10 +426,11 @@ export class ComposerState {
   }
 
   async copyDiagnostics(): Promise<string> {
+    const remote = this.remoteSource.get()
     const { route } = this.snapshot
-    if (route === undefined || typeof this.remote.diagnostics !== 'function') return ''
+    if (remote === undefined || route === undefined || typeof remote.diagnostics !== 'function') return ''
     try {
-      const res = await this.remote.diagnostics(this.sessionId, route.backend, this.routeLifetime.signal)
+      const res = await remote.diagnostics(this.sessionId, route.backend, this.routeLifetime.signal)
       if (!res.ok) return ''
       const nav = (globalThis as { navigator?: { clipboard?: { writeText(text: string): Promise<void> } } }).navigator
       if (nav?.clipboard !== undefined) {
@@ -311,12 +453,16 @@ export class ComposerState {
         ? { provider: route.backend, model: settings.model.currentValue, reasoningEffort: change.value }
         : null
     this.publish(route, settings, change !== undefined ? 'selecting' : 'loading', pending)
+    const remote = await this.waitForRemote(signal)
+    if (remote === undefined || routeGen !== this.routeGeneration || reqGen !== this.requestGeneration || signal.aborted) {
+      return failure('The ACP backend for this session has changed')
+    }
     let result: CallResult<ComposerSettings>
     let erroredProblem: ComposerSettings['problem']
     try {
       result = change === undefined
-        ? await this.remote.list(this.sessionId, route.backend, fresh, signal)
-        : await this.remote.select(this.sessionId, route.backend, change, signal)
+        ? await remote.list(this.sessionId, route.backend, fresh, signal)
+        : await remote.select(this.sessionId, route.backend, change, signal)
     } catch (error) {
       result = failure(error)
     }
@@ -341,9 +487,16 @@ export class ComposerState {
       result = failure(parts.join('\n'))
     }
     if (result.ok) {
-      if (settings?.model?.currentValue !== result.value.model?.currentValue) this.pressure = undefined
-      this.publish(route, result.value, 'ready')
-      if (change === undefined && result.value.source !== 'cache') void this.refreshContext()
+      const nextSettings: ComposerSettings = change === undefined
+        && result.value.source === 'session'
+        && result.value.model === undefined
+        && settings?.source === 'session'
+        && settings.model !== undefined
+        ? { ...result.value, model: settings.model, modelStatus: settings.modelStatus ?? 'ready' }
+        : result.value
+      if (settings?.model?.currentValue !== nextSettings.model?.currentValue) this.pressure = undefined
+      this.publish(route, nextSettings, 'ready')
+      if (change === undefined && nextSettings.source !== 'cache') void this.refreshContext()
     } else {
       const withProblem = erroredProblem === undefined ? settings : { ...settings, problem: erroredProblem }
       this.publish(route, withProblem, 'error', null, result.error.message)
@@ -352,13 +505,14 @@ export class ComposerState {
   }
 
   private async refreshContext(): Promise<void> {
+    const remote = this.remoteSource.get()
     const { route } = this.snapshot
     const routeGen = this.routeGeneration
-    if (route === undefined || this.changing || this.lifetime.signal.aborted || this.contextInFlight) return
+    if (remote === undefined || route === undefined || this.changing || this.lifetime.signal.aborted || this.contextInFlight) return
     this.contextInFlight = true
     const signal = AbortSignal.any([this.lifetime.signal, this.routeLifetime.signal])
     try {
-      const result = await this.remote.contextUsage(this.sessionId, route.backend, signal)
+      const result = await remote.contextUsage(this.sessionId, route.backend, signal)
       if (!result.ok || routeGen !== this.routeGeneration || this.lifetime.signal.aborted) return
       const usage = result.value
       if (usage === null) {
@@ -377,7 +531,13 @@ export class ComposerState {
   }
 
   private emit(): void {
-    for (const notify of this.listeners) notify()
+    for (const notify of [...this.listeners]) {
+      try {
+        notify()
+      } catch {
+        /* isolate subscriber failures */
+      }
+    }
   }
 
   private publish(
@@ -393,12 +553,20 @@ export class ComposerState {
       // The explicitly reported value drives the selected row.
       defaultEffort: effort.currentValue,
     }
+    const current: Selection | null = route === undefined || model === undefined || settings?.source === 'cache' ? null : {
+      provider: route.backend, model: model.currentValue,
+      ...(reasoning === undefined ? {} : { reasoningEffort: effort?.currentValue }),
+    }
+    const routable: boolean | null = current === null || model === undefined
+      ? null
+      : model.options.some(choice => choice.value === current.model)
     this.snapshot = {
       route,
       settings,
       ...(this.sessionStateValue === undefined ? {} : { sessionState: this.sessionStateValue }),
       model: {
         status, pending, error, failures: [],
+        routable,
         groups: route === undefined || model === undefined ? [] : [{
           id: route.backend, name: route.label,
           models: model.options.map(choice => ({
@@ -408,10 +576,7 @@ export class ComposerState {
             ...(choice.value === model.currentValue && reasoning !== undefined ? { reasoning } : {}),
           })),
         }],
-        current: route === undefined || model === undefined || settings?.source === 'cache' ? null : {
-          provider: route.backend, model: model.currentValue,
-          ...(reasoning === undefined ? {} : { reasoningEffort: effort?.currentValue }),
-        },
+        current,
       },
     }
     this.emit()
@@ -423,17 +588,32 @@ export function registerComposerControls(
   React: ReactFace,
   locale: string,
   primitives?: DshUiPrimitives,
+  remoteSource?: ComposerRemoteSource,
 ): void {
-  const remote = ctx.remote[composerNamespace]
+  const source = remoteSource ?? createComposerRemoteSource(ctx.remote?.[composerNamespace])
   const states = new WeakMap<Binding, ComposerState>()
   const lifetime = new AbortController()
-  const stateFor = (id: string) => {
-    const binding = ctx.sessions?.binding?.(id)
-    const scope = ctx.sessions?.scope?.(id)
-    if (binding === undefined || scope === undefined) return
+  const safeTranslate = () => {
+    try {
+      return ctx.locale?.bind?.(locale)
+    } catch {
+      return undefined
+    }
+  }
+  const stateFor = (id: string): ComposerState | undefined => {
+    if (lifetime.signal.aborted) return undefined
+    let binding: Binding | undefined
+    let scope: ComposerScope | undefined
+    try {
+      binding = ctx.sessions?.binding?.(id)
+      scope = ctx.sessions?.scope?.(id)
+    } catch {
+      return undefined
+    }
+    if (binding === undefined || scope === undefined) return undefined
     let state = states.get(binding)
     if (state === undefined) {
-      state = new ComposerState(id, remote, scope, binding.session, lifetime.signal, ctx.locale.bind?.(locale))
+      state = new ComposerState(id, source, scope, binding.session, lifetime.signal, safeTranslate())
       states.set(binding, state)
     }
     return state
@@ -445,7 +625,7 @@ export function registerComposerControls(
   mountModelDirectoryBridge(ctx.modelDirectories, registerEffect, stateFor, () => lifetime.abort())
   mountPermissionSlotBridge(ctx, React, locale, stateFor)
 
-  const boundTranslate = ctx.locale.bind?.(locale)
+  const boundTranslate = safeTranslate()
   const StatusDock = createStatusDock(React, boundTranslate, primitives)
   const HeaderPill = createHeaderPill(React, boundTranslate, primitives)
   const h = React.createElement
@@ -455,7 +635,7 @@ export function registerComposerControls(
     id: 'acp-status-dock',
     order: 20,
     locale,
-    inject: (sessionId: string) => ({ store: stateFor(sessionId), tLocale: ctx.locale.bind?.(locale) }),
+    inject: (sessionId: string) => ({ store: stateFor(sessionId), tLocale: safeTranslate() }),
   }, props => renderWithErrorBoundary(React, StatusDock, props, () => h('span', null), props.sessionId)))
 
   ctx.slots.inject(HEADER_SLOT, () => ctx.slots.register({
@@ -463,6 +643,6 @@ export function registerComposerControls(
     id: 'acp-header-pill',
     order: 20,
     locale,
-    inject: (sessionId: string) => ({ store: stateFor(sessionId), tLocale: ctx.locale.bind?.(locale) }),
+    inject: (sessionId: string) => ({ store: stateFor(sessionId), tLocale: safeTranslate() }),
   }, props => renderWithErrorBoundary(React, HeaderPill, props, () => h('span', null), props.sessionId)))
 }

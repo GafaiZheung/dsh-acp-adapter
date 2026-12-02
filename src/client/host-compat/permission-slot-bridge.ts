@@ -150,11 +150,22 @@ export function mountPermissionSlotBridge(
         priority: PERMISSION_PRIORITY,
         locale: entry.locale,
         inject: (sessionId: string, actions?: unknown) => {
-          const scope = ctx.sessions.scope(sessionId)
-          const input = scope?.get('conversation')?.input.for(scope)
+          let input: { notify(kind: 'error' | 'info' | 'warning' | 'success', msg: string): void } | undefined
+          try {
+            const scope = ctx.sessions?.scope?.(sessionId)
+            input = scope?.get('conversation')?.input.for(scope)
+          } catch {
+            input = undefined
+          }
+          let settings: PermissionComposerState | undefined
+          try {
+            settings = stateFor(sessionId)
+          } catch {
+            settings = undefined
+          }
           return {
             ...entry.inject?.(sessionId, actions),
-            settings: stateFor(sessionId),
+            settings,
             notify: (message: string) => input?.notify('error', message),
           }
         },

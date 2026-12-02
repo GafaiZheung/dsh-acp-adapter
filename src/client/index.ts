@@ -15,7 +15,7 @@ import en from '../../locale/en.json'
 import zh from '../../locale/zh.json'
 import icons from './assets/provider-icons.json'
 import { createToolCard } from './tool-card'
-import { composerRemote, registerComposerControls } from './composer'
+import { composerRemote, createComposerRemoteSource, registerComposerControls } from './composer'
 import { statusRemote, registerStatusControls } from './status'
 import type { ComposerContext, NativeSlotEntry } from './composer'
 import type { StatusContext } from './status'
@@ -281,13 +281,35 @@ export function createApply(requireFn: (id: string) => unknown): (ctx: ClientCon
       locale: LOCALE_NAMESPACE,
     }, createToolCard(React, ctx)))
 
+    const composerRemoteSource = createComposerRemoteSource()
+
+    // Hook `modelDirectories` and composer controls synchronously so sessions
+    // rendered before `remote.$mount()` settles never latch onto raw native models.
+    ctx.inject?.(['sessions', 'modelDirectories'], composer => {
+      registerComposerControls(composer, React, LOCALE_NAMESPACE, primitives, composerRemoteSource)
+    })
+
     ctx.inject?.(['remote'], child => {
-      void child.remote.$mount({
+      let childDisposed = false
+      if (typeof child.effect === 'function') {
+        child.effect(() => () => {
+          childDisposed = true
+          composerRemoteSource.set(undefined)
+        }, 'acp-bridge: remote lifecycle')
+      }
+      void child.remote.$mount?.({
         package: PLUGIN_ID,
         descriptors: [...composerRemote.descriptors, ...statusRemote.descriptors],
       }).then(() => {
-        child.inject?.(['sessions', 'conversation', 'modelDirectories', `remote.${composerNamespace}`], composer => {
-          registerComposerControls(composer, React, LOCALE_NAMESPACE, primitives)
+        if (childDisposed) return
+        child.inject?.([`remote.${composerNamespace}`], remoteCtx => {
+          const remote = remoteCtx.remote?.[composerNamespace]
+          composerRemoteSource.set(remote)
+          if (typeof remoteCtx.effect === 'function') {
+            remoteCtx.effect(() => () => {
+              if (composerRemoteSource.get() === remote) composerRemoteSource.set(undefined)
+            }, 'acp-bridge: composer remote binding')
+          }
         })
         child.inject?.([`remote.${statusNamespace}`], status => {
           registerStatusControls(status, React, LOCALE_NAMESPACE, snapshot => {

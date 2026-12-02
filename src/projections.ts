@@ -15,7 +15,7 @@ import type { ProjectionDefinition } from '@deepseek-ai/dsh-session-projection'
 import type { SessionHeader } from '@deepseek-ai/dsh-session'
 
 /** Current projection state version (bump on field/semantic changes). */
-export const ACP_PROJECTION_STATE_VERSION = 4
+export const ACP_PROJECTION_STATE_VERSION = 5
 
 /** One session's ACP identity for the client. */
 export type AcpProjectionValue = { backend: string; label: string; icon: string } | null
@@ -64,11 +64,23 @@ export function createAcpProjectionDefinition(
     },
     apply(state, event) {
       if (state === 'hidden') return state
+      const same = (next: AcpProjectionValue): AcpProjectionState => {
+        if (next === null) return state === null ? state : null
+        if (state !== null && state.backend === next.backend && state.label === next.label && state.icon === next.icon) {
+          return state
+        }
+        return next
+      }
       if (event.type === 'model/selection' && options.backendForModel !== undefined) {
-        return event.data.provider === 'acp' ? options.backendForModel(event.data.model) ?? null : null
+        return same(event.data.provider === 'acp' ? options.backendForModel(event.data.model) ?? null : null)
+      }
+      if (event.type === 'request/header' && options.backendForModel !== undefined) {
+        const config = event.data.header?.config
+        if (config === undefined) return state
+        return same(config.provider === 'acp' ? options.backendForModel(config.model) ?? null : null)
       }
       if (event.type !== 'agent-preset/selected') return state
-      return lookup(event.data.agentPreset)
+      return same(lookup(event.data.agentPreset))
     },
     wire: {
       viewSchema: acpValueSchema,
