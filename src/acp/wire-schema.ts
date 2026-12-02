@@ -173,6 +173,7 @@ export const initializeResultSchema = z.looseObject({
       close: z.unknown().optional(),
       list: z.unknown().optional(),
       title: z.unknown().optional(),
+      additionalDirectories: z.unknown().optional(),
     }).optional(),
     auth: z.looseObject({
       logout: z.unknown().optional(),

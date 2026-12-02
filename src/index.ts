@@ -17,12 +17,14 @@ import type {} from '@deepseek-ai/dsh-session-projection'
 import type {} from '@deepseek-ai/dsh-system-prompt'
 import type {} from '@deepseek-ai/dsh-agent-preset-registry'
 import type {} from '@deepseek-ai/dsh-tools'
+import type {} from '@deepseek-ai/dsh-working-directory'
 import type {} from '@deepseek-ai/dsh-workspace'
 import { Config, resolveConfig } from './config'
 import type { BridgeConfig } from './config'
 import { AcpBridgeService } from './bridge'
 import { registerAcpRemotes } from './remotes'
 import { ACP_TOOL_NAME } from './tools'
+import { FORGE_WORKTREE_RECORD_TYPE } from './worktree'
 
 export const name = 'acp-bridge'
 
@@ -76,6 +78,10 @@ export async function apply(ctx: Context, config: BridgeConfig): Promise<void> {
   ctx.on('session/event', (session, event) => {
     if (event.type === 'model/selection') bridge.onModelSelected(session.id)
     if (event.type === 'session/title') bridge.onSessionTitleEvent(session, event)
+    if (event.type === 'working-directory/change') bridge.onWorkingDirectoryChanged(session.id, event.data.cwd)
+    if ((event as { type: string }).type === FORGE_WORKTREE_RECORD_TYPE) {
+      bridge.onForgeWorktreeEvent(session.id, (event as { data?: unknown }).data)
+    }
   })
   ctx.on('agent/pre-step', (step, next) => bridge.beforeStep(step.agent, step, step.messages, next), { prepend: true })
   ctx.on('system-prompt/assemble', async (_assembly, context, next) => {

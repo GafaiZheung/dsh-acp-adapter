@@ -53,9 +53,11 @@ import type { StorageDomainFacility } from './storage'
 import type { QuestionsFace } from './questions'
 import type { AttachmentFace } from './attachments'
 import { registerAcpCommands } from './commands'
+import { parseForgeWorktreeRecord } from './worktree'
 
 /** Working-directory service face. */
 interface WorkingDirectoryFace {
+  get?(session: Agent['session']): string
   ensure(agent: Agent, signal?: AbortSignal): Promise<string>
 }
 
@@ -840,9 +842,56 @@ export class AcpBridgeService implements AdapterBridge {
           this.logger.warn(`acp-bridge: backend ${backend.id} reports unauthenticated; ${backend.authHint ?? 'sign in with the backend CLI'}`)
         }
       },
+      resolveCurrentCwd: signal => this.resolveCurrentCwdForBinding(agent, signal),
     })
     this.bindings.set(String(sessionId), binding)
     this.logger.debug(`acp-bridge: attached ${String(sessionId)} to backend ${backend.id} (cwd ${cwd}); CLI starts lazily`)
+  }
+
+  /**
+   * `working-directory/change` listener: rebind the session's ACP CLI when DSH
+   * enters a new Git worktree, leaves a worktree back to the repository root,
+   * or changes working directory via `working_directory`.
+   */
+  onWorkingDirectoryChanged(sessionId: SessionId, nextCwd: string): void {
+    if (this.disposed || nextCwd.trim() === '') return
+    queueMicrotask(() => {
+      if (this.disposed) return
+      const binding = this.bindings.get(String(sessionId))
+      if (binding === undefined) return
+      void binding.syncWorkingDirectory(nextCwd).catch((error) => {
+        this.logger.warn(`acp-bridge: could not sync working directory for ${String(sessionId)}: ${message(error)}`)
+      })
+    })
+  }
+
+  /**
+   * Optional observer for `plugin:client-ui-forge/worktree` records: when a
+   * deleted worktree is restored at the same path, recycle any live CLI
+   * process so it opens the recreated directory inode while preserving session
+   * resume metadata and options.
+   */
+  onForgeWorktreeEvent(sessionId: SessionId, data: unknown): void {
+    if (this.disposed) return
+    const parsed = parseForgeWorktreeRecord(data)
+    if (parsed?.action !== 'restored') return
+    queueMicrotask(() => {
+      if (this.disposed) return
+      const binding = this.bindings.get(String(sessionId))
+      if (binding === undefined) return
+      void binding.handleWorktreeRestored().catch((error) => {
+        this.logger.debug?.(`acp-bridge: could not recycle CLI after worktree restoration for ${String(sessionId)}: ${message(error)}`)
+      })
+    })
+  }
+
+  /** Read the Session's current DSH working directory without filesystem I/O (diagnostics). */
+  currentWorkingDirectory(agent: Agent): string | undefined {
+    const wd = this.workingDirectory ?? (this.ctx.get('workingDirectory', false) as WorkingDirectoryFace | undefined)
+    const fromService = wd?.get?.(agent.session)
+    if (fromService !== undefined && fromService !== '') return fromService
+    const headerCwd = agent.session.header.cwd
+    return headerCwd !== undefined && headerCwd !== '' ? headerCwd : undefined
   }
 
   /**
@@ -923,9 +972,10 @@ export class AcpBridgeService implements AdapterBridge {
 
   private async resolveCwd(agent: Agent): Promise<string> {
     const signal = this.landingClient.signal
-    if (this.workingDirectory !== undefined) {
+    const wd = this.workingDirectory ?? (this.ctx.get('workingDirectory', false) as WorkingDirectoryFace | undefined)
+    if (wd !== undefined) {
       try {
-        const cwd = await this.workingDirectory.ensure(agent, signal)
+        const cwd = await wd.ensure(agent, signal)
         if (cwd !== undefined && cwd !== '') return cwd
       } catch (error) {
         this.logger.debug(`acp-bridge: workingDirectory.ensure failed, using session header cwd: ${message(error)}`)
@@ -934,6 +984,26 @@ export class AcpBridgeService implements AdapterBridge {
     const headerCwd = agent.session.header.cwd
     if (headerCwd !== undefined && headerCwd !== '') return headerCwd
     return process.cwd()
+  }
+
+  private async resolveCurrentCwdForBinding(agent: Agent, signal?: AbortSignal): Promise<string | undefined> {
+    const effectiveSignal = signal === undefined
+      ? this.landingClient.signal
+      : AbortSignal.any([this.landingClient.signal, signal])
+    const wd = this.workingDirectory ?? (this.ctx.get('workingDirectory', false) as WorkingDirectoryFace | undefined)
+    if (wd !== undefined) {
+      try {
+        const ensured = await wd.ensure(agent, effectiveSignal)
+        if (ensured !== undefined && ensured !== '') return ensured
+      } catch (error) {
+        if (signal?.aborted) throw error
+        const fallback = wd.get?.(agent.session)
+        if (fallback !== undefined && fallback !== '') return fallback
+        this.logger.debug(`acp-bridge: workingDirectory.ensure failed during cwd sync: ${message(error)}`)
+      }
+    }
+    const headerCwd = agent.session.header.cwd
+    return headerCwd !== undefined && headerCwd !== '' ? headerCwd : undefined
   }
 
   private projectionForPreset(presetId: string): { backend: string; label: string; icon: string } | undefined {

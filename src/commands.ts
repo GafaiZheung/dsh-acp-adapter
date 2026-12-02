@@ -5,6 +5,7 @@ import type { ContentBlock, FileBlock, ImageBlock } from '@deepseek-ai/dsh-llm'
 import type { AcpBridgeService } from './bridge'
 import { acpPromptBlocks } from './attachments'
 import type { QuestionsFace } from './questions'
+import { inspectLinkedWorktree } from './worktree'
 
 interface Invocation {
   agent: Agent
@@ -136,6 +137,16 @@ export function registerAcpCommands(ctx: Context, bridge: AcpBridgeService): voi
       const snap = binding.sessionSnapshot()
       lines.push('')
       lines.push(`Active session: backend=${snap.backend} connection=${snap.fsm.connectionPhase} turn=${snap.fsm.turnPhase} activeTools=${String(snap.fsm.activeTools)} paused=${String(snap.paused)}`)
+      lines.push(`  cwd: ${snap.cwd}`)
+      const worktree = inspectLinkedWorktree(snap.cwd)
+      if (worktree !== undefined) {
+        lines.push(`  worktree: ${worktree.worktreeRoot}${worktree.repositoryRoot === undefined ? '' : ` (repo: ${worktree.repositoryRoot})`}`)
+        lines.push(`  gitCommonDir: ${worktree.commonDir}`)
+      }
+      const hostCwd = bridge.currentWorkingDirectory?.(agent)
+      if (hostCwd !== undefined && hostCwd !== snap.cwd) {
+        lines.push(`  dshWorkingDirectory: ${hostCwd} (will sync before next turn)`)
+      }
       if (snap.acpSessionId !== undefined) lines.push(`  acpSessionId: ${snap.acpSessionId}`)
       if (snap.processId !== undefined) lines.push(`  pid: ${String(snap.processId)}`)
       if (Object.keys(snap.selectedOptions).length > 0) {

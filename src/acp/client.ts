@@ -125,6 +125,7 @@ interface Capabilities {
   readonly load: boolean
   readonly list: boolean
   readonly title: boolean
+  readonly additionalDirectories: boolean
 }
 
 type ClientState = 'new' | 'starting' | 'ready' | 'closing' | 'closed'
@@ -152,7 +153,14 @@ export class StdioAcpClient implements AcpClient {
   private transport: AcpTransport | undefined
   private peer: JsonRpcPeer | undefined
   private initializeResult: AcpInitializeResult | undefined
-  private capabilities: Capabilities = { resume: false, close: false, load: false, list: false, title: false }
+  private capabilities: Capabilities = {
+    resume: false,
+    close: false,
+    load: false,
+    list: false,
+    title: false,
+    additionalDirectories: false,
+  }
   private authStatusValue: AcpAuthStatus | undefined
   private titleSeen = false
   private titleSyncStarted = false
@@ -282,15 +290,22 @@ export class StdioAcpClient implements AcpClient {
 
   async newSession(input: {
     cwd: string
+    additionalDirectories?: readonly string[]
     mcpServers?: readonly unknown[]
     signal: AbortSignal
   }): Promise<AcpSessionInfo> {
     await this.ensureStarted(input.signal)
     const peer = this.requirePeer()
+    const extraDirs = this.capabilities.additionalDirectories
+      && input.additionalDirectories !== undefined
+      && input.additionalDirectories.length > 0
+      ? { additionalDirectories: [...input.additionalDirectories] }
+      : {}
     let result: unknown
     try {
       result = await measureSetup('session/new', () => peer.request('session/new', {
         cwd: input.cwd,
+        ...extraDirs,
         mcpServers: input.mcpServers ?? [],
       }, {
         timeoutMs: this.timeouts.sessionSetupTimeoutMs,
@@ -314,6 +329,7 @@ export class StdioAcpClient implements AcpClient {
   async resumeSession(input: {
     sessionId: string
     cwd: string
+    additionalDirectories?: readonly string[]
     signal: AbortSignal
   }): Promise<AcpSessionInfo> {
     await this.ensureStarted(input.signal)
@@ -321,11 +337,17 @@ export class StdioAcpClient implements AcpClient {
       throw new AcpError('ACP_RESUME_UNAVAILABLE', `${this.label}: resume is disabled by configuration`, { recoverable: true })
     }
     const peer = this.requirePeer()
+    const extraDirs = this.capabilities.additionalDirectories
+      && input.additionalDirectories !== undefined
+      && input.additionalDirectories.length > 0
+      ? { additionalDirectories: [...input.additionalDirectories] }
+      : {}
     if (this.directResume) {
       try {
         const result = await measureSetup('session/resume', () => peer.request('session/resume', {
           sessionId: input.sessionId,
           cwd: input.cwd,
+          ...extraDirs,
           mcpServers: [],
         }, {
           timeoutMs: this.timeouts.sessionSetupTimeoutMs,
@@ -351,6 +373,7 @@ export class StdioAcpClient implements AcpClient {
         const result = await measureSetup('session/load', () => peer.request('session/load', {
           sessionId: input.sessionId,
           cwd: input.cwd,
+          ...extraDirs,
           mcpServers: [],
         }, {
           timeoutMs: this.timeouts.sessionSetupTimeoutMs,
@@ -631,6 +654,7 @@ export class StdioAcpClient implements AcpClient {
     const closeCapability = supportsCapability(sessionCapabilities.close)
     const loadCapability = agentCapabilities.loadSession === true
     const strategy = this.backend.resumeStrategy ?? 'resume-or-load-drop-replay'
+    const additionalDirectoriesCapability = supportsCapability(sessionCapabilities.additionalDirectories)
     this.directResume = resumeCapability
     this.capabilities = {
       resume: strategy === 'resume-only' ? resumeCapability : resumeCapability || loadCapability,
@@ -638,6 +662,7 @@ export class StdioAcpClient implements AcpClient {
       load: strategy === 'resume-only' ? false : loadCapability,
       list: supportsCapability(sessionCapabilities.list),
       title: supportsCapability(sessionCapabilities.title),
+      additionalDirectories: additionalDirectoriesCapability,
     }
     const authStatusCapability = agentCapabilities.auth?.status !== undefined
     this.initializeResult = {
@@ -648,6 +673,7 @@ export class StdioAcpClient implements AcpClient {
         list: this.capabilities.list,
         title: this.capabilities.title,
         authStatus: authStatusCapability,
+        additionalDirectories: this.capabilities.additionalDirectories,
       },
       ...(agentCapabilities.promptCapabilities === undefined ? {} : { promptCapabilities: {
         image: agentCapabilities.promptCapabilities['image'] === true,

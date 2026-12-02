@@ -19,6 +19,7 @@ import type {
 } from './composer-contract'
 import { categorizeErrorCode, isRetryableProblemCode } from './shared/error-catalog'
 import type { StructuredProblem } from './shared/error-catalog'
+import { inspectLinkedWorktree } from './worktree'
 
 const option: z.ZodType<ComposerOption> = z.object({
   currentValue: z.string(),
@@ -155,6 +156,14 @@ export class AcpComposerService extends TypertRemoteService {
     return restored
   }
 
+  private readCachedSettingsForCwd(backend: string, cwd: string): ComposerSettings | undefined {
+    const direct = this.readCachedSettings(this.cacheKey(backend, cwd).key)
+    if (direct !== undefined) return direct
+    const repoRoot = inspectLinkedWorktree(cwd)?.repositoryRoot
+    if (repoRoot === undefined || repoRoot === cwd) return undefined
+    return this.readCachedSettings(this.cacheKey(backend, repoRoot).key)
+  }
+
   async list(agent: Agent, backend: string, fresh: boolean, signal: AbortSignal): Promise<ComposerSettings> {
     this.assertBackend(agent, backend)
     const start = performance.now()
@@ -163,10 +172,10 @@ export class AcpComposerService extends TypertRemoteService {
       signal.throwIfAborted()
       const binding = await this.bridge.bindingForCommand(agent)
       resolvedBinding = binding
+      await binding.syncLatestCwd?.(signal)
       signal.throwIfAborted()
       this.assertBackend(agent, backend)
-      const { key, fingerprint } = this.cacheKey(backend, binding.cwd)
-      const cached = this.readCachedSettings(key)
+      const cached = this.readCachedSettingsForCwd(backend, binding.cwd)
       if (binding.paused) {
         return { ...(cached ?? {}), source: 'cache', paused: true }
       }
@@ -179,7 +188,8 @@ export class AcpComposerService extends TypertRemoteService {
       signal.throwIfAborted()
       this.assertBackend(agent, backend)
       const settings = settingsOf(options, confirmed ? 'session' : 'discovery')
-      this.cache(key, backend, fingerprint, binding.cwd, settings)
+      const resolvedCache = this.cacheKey(backend, binding.cwd)
+      this.cache(resolvedCache.key, backend, resolvedCache.fingerprint, binding.cwd, settings)
       return settings
     } catch (error) {
       if (signal.aborted || isAbortError(error)) throw error

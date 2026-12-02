@@ -639,4 +639,23 @@ describe('v2 contract scenarios', () => {
     expect(err.message).toContain('NOT_FOUND (code 404)')
     expect(err.message).toContain('404 NOT_FOUND')
   })
+
+  it('additionalDirectories: sends additionalDirectories only when advertised and validates against ACP schema', async () => {
+    const extraDir = process.cwd()
+    const { client, spawner } = createTestClient({
+      env: { FAKE_ACP_CAPS: JSON.stringify({ sessionCapabilities: { additionalDirectories: {}, resume: {} } }) },
+    })
+    live.push({ client, spawner })
+    const signal = new AbortController().signal
+    const handshake = await client.initialize(signal)
+    expect(handshake.capabilities.additionalDirectories).toBe(true)
+
+    const { acpSessionId } = await client.newSession({ cwd: process.cwd(), additionalDirectories: [extraDir], signal })
+    await client.resumeSession({ sessionId: acpSessionId, cwd: process.cwd(), additionalDirectories: [extraDir], signal })
+
+    const newMsg = spawner.messages.find(m => m.raw['method'] === 'session/new')
+    const resumeMsg = spawner.messages.find(m => m.raw['method'] === 'session/resume')
+    expect((newMsg?.raw['params'] as Record<string, unknown>)['additionalDirectories']).toEqual([extraDir])
+    expect((resumeMsg?.raw['params'] as Record<string, unknown>)['additionalDirectories']).toEqual([extraDir])
+  })
 })

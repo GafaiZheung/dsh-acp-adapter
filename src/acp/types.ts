@@ -140,6 +140,7 @@ export interface AcpInitializeResult {
     list?: boolean
     title?: boolean
     authStatus?: boolean
+    additionalDirectories?: boolean
   }
   authMethods?: readonly AcpAuthMethod[]
   authStatus?: AcpAuthStatus
@@ -158,6 +159,7 @@ export interface AcpClient {
 
   newSession(input: {
     cwd: string
+    additionalDirectories?: readonly string[]
     mcpServers?: readonly unknown[]
     signal: AbortSignal
   }): Promise<AcpSessionInfo>
@@ -165,6 +167,7 @@ export interface AcpClient {
   resumeSession?(input: {
     sessionId: string
     cwd: string
+    additionalDirectories?: readonly string[]
     signal: AbortSignal
   }): Promise<AcpSessionInfo>
 

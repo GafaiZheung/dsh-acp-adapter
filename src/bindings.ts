@@ -58,6 +58,7 @@ import type { QuestionsFace } from './questions'
 import { BridgeError, toLlmFailure } from './errors'
 import { formatPermissionSummary } from './shared/tool-presentation'
 import type { AcpCacheStore, AcpSelectedOptions, AcpSessionRecord, AcpSessionStore } from './storage'
+import { resolveWorktreeAdditionalDirectories } from './worktree'
 
 /** Approval service face used by the binding (fail-closed when absent). */
 export interface ApprovalFace {
@@ -95,6 +96,8 @@ export interface BindingOptions {
   readonly onSessionTitle?: (title: string) => void
   /** Backend authentication state from initialize, auth/status, or updates. */
   readonly onAuthStatus?: (status: AcpAuthStatus) => void
+  /** Resolve the Session's current effective working directory (e.g. after worktree checkout). */
+  readonly resolveCurrentCwd?: (signal?: AbortSignal) => Promise<string | undefined>
 }
 
 export interface BindingPlanStep {
@@ -133,7 +136,7 @@ export class AcpSessionBinding {
   readonly sessionId: SessionId
   readonly agent: Agent
   readonly backend: ResolvedBackend
-  readonly cwd: string
+  private currentCwd: string
   private readonly spawner: AcpProcessSpawner
   private readonly storage: AcpSessionStore
   private readonly cacheStore: AcpCacheStore | undefined
@@ -149,6 +152,7 @@ export class AcpSessionBinding {
   private readonly onAvailableCommandsCallback: BindingOptions['onAvailableCommands']
   private readonly onSessionTitle: BindingOptions['onSessionTitle']
   private readonly onAuthStatus: BindingOptions['onAuthStatus']
+  private readonly resolveCurrentCwd: BindingOptions['resolveCurrentCwd']
   private readonly fsm = new SessionFsm()
   private resolvedDialect: BackendDialect
   private selectedOptions: AcpSelectedOptions = {}
@@ -180,6 +184,9 @@ export class AcpSessionBinding {
   private lastPlanEntries: readonly BindingPlanStep[] = []
   private idleTimer: ReturnType<typeof setTimeout> | undefined
   private recycleTimer: ReturnType<typeof setTimeout> | undefined
+  private cwdSyncChain: Promise<void> = Promise.resolve()
+  private pendingCwdChange: string | undefined
+  private pendingWorktreeRestore = false
   private disposed = false
   private cancelled = false
 
@@ -187,7 +194,7 @@ export class AcpSessionBinding {
     this.sessionId = options.sessionId
     this.agent = options.agent
     this.backend = options.backend
-    this.cwd = options.cwd
+    this.currentCwd = options.cwd
     this.spawner = options.spawner
     this.storage = options.storage
     this.cacheStore = options.cacheStore
@@ -203,6 +210,7 @@ export class AcpSessionBinding {
     this.onAvailableCommandsCallback = options.onAvailableCommands
     this.onSessionTitle = options.onSessionTitle
     this.onAuthStatus = options.onAuthStatus
+    this.resolveCurrentCwd = options.resolveCurrentCwd
     this.resolvedDialect = resolveBackendDialect({
       backendId: options.backend.id,
       explicitDialect: options.backend.dialect,
@@ -217,11 +225,13 @@ export class AcpSessionBinding {
       if (record.cwd === options.cwd) {
         this.acpSessionId = record.acpSessionId
       } else if (record.acpSessionId !== undefined) {
-        this.lastResetReason = 'cwd_changed'
-        this.fsm.setNotice(
-          'context_reset',
-          `${options.backend.label}: working directory changed; a fresh ACP context will start while keeping your options.`,
-        )
+        if (this.hasConversationHistory()) {
+          this.lastResetReason = 'cwd_changed'
+          this.fsm.setNotice(
+            'context_reset',
+            `${options.backend.label}: working directory changed; a fresh ACP context will start while keeping your options.`,
+          )
+        }
         this.diagnostics?.record({
           backend: options.backend.id,
           sessionId: String(this.sessionId),
@@ -230,6 +240,11 @@ export class AcpSessionBinding {
         })
       }
     }
+  }
+
+  /** Effective working directory this binding spawns and creates ACP sessions in. */
+  get cwd(): string {
+    return this.currentCwd
   }
 
   /** Whether a prompt is currently open (steering is unsupported in v1). */
@@ -392,6 +407,22 @@ export class AcpSessionBinding {
     if (this.recycleTimer !== undefined) {
       this.clearRecycleTimer()
       await this.shutdownClient()
+    }
+    // Synchronize the effective DSH working directory before connecting so a
+    // just-checked-out worktree (created in holdTurn or pre-step) takes effect
+    // for this turn, and clear notices from prior turns while allowing a fresh
+    // `resume_fallback` raised during `ensureClient` below to remain visible.
+    await this.syncLatestCwd(signal)
+    signal.throwIfAborted()
+    if (this.fsm.clearNoticeIf([
+      'idle_recycle',
+      'cancel_recycle',
+      'manual_restart',
+      'context_reset',
+      'resume_fallback',
+      'permission_downgraded',
+    ])) {
+      this.notifyStateChange()
     }
     const client = await this.ensureClient(signal)
     signal.throwIfAborted()
@@ -681,8 +712,145 @@ export class AcpSessionBinding {
     this.selectedOptions = nextSelected
     await this.persistRecord({ lastUsedAt: Date.now() })
     await this.cacheStore?.putPreference(this.backend.id, nextSelected)
+    if (this.promptSettled) this.scheduleIdleRecycle()
     this.notifyStateChange()
     return updated
+  }
+
+  /**
+   * Rebind this session to a new DSH working directory (e.g. a newly checked-out
+   * Git worktree or returning to the project directory). Closes any live CLI
+   * process bound to the old directory and preserves user-selected options.
+   */
+  async syncWorkingDirectory(nextCwd: string): Promise<void> {
+    const normalized = nextCwd.trim()
+    if (this.disposed || normalized === '') return
+    const task = this.cwdSyncChain.then(() => this.applyWorkingDirectoryChange(normalized))
+    this.cwdSyncChain = task.catch(() => {})
+    await task
+  }
+
+  /**
+   * Recycle a live CLI process after DSH restores a previously deleted worktree
+   * at the exact same directory path, so the fresh process opens the new inode
+   * while preserving `acpSessionId` and `selectedOptions`.
+   */
+  async handleWorktreeRestored(): Promise<void> {
+    if (this.disposed) return
+    const task = this.cwdSyncChain.then(() => this.applyWorktreeRestored())
+    this.cwdSyncChain = task.catch(() => {})
+    await task
+  }
+
+  /** Pull the latest committed DSH working directory and drain any queued cwd sync. */
+  async syncLatestCwd(signal?: AbortSignal): Promise<void> {
+    if (this.disposed) return
+    await (signal === undefined ? this.cwdSyncChain : waitFor(this.cwdSyncChain, signal))
+    signal?.throwIfAborted()
+    if (!this.promptSettled) return
+    if (this.pendingCwdChange !== undefined) {
+      const target = this.pendingCwdChange
+      this.pendingCwdChange = undefined
+      await this.syncWorkingDirectory(target)
+      signal?.throwIfAborted()
+    }
+    if (this.pendingWorktreeRestore) {
+      this.pendingWorktreeRestore = false
+      await this.handleWorktreeRestored()
+      signal?.throwIfAborted()
+    }
+    if (this.resolveCurrentCwd === undefined) return
+    let latest: string | undefined
+    try {
+      latest = await this.resolveCurrentCwd(signal)
+    } catch (error) {
+      if (signal?.aborted || isAbortError(error)) throw error
+      this.logger.debug?.(`ACP: resolveCurrentCwd failed during sync: ${errorMessage(error)}`)
+      return
+    }
+    if (latest !== undefined && latest !== '' && latest !== this.currentCwd) {
+      await this.syncWorkingDirectory(latest)
+    }
+  }
+
+  private async applyWorkingDirectoryChange(nextCwd: string): Promise<void> {
+    if (this.disposed) return
+    if (nextCwd === this.currentCwd) {
+      if (this.pendingCwdChange === nextCwd) this.pendingCwdChange = undefined
+      return
+    }
+    if (!this.promptSettled) {
+      this.pendingCwdChange = nextCwd
+      return
+    }
+    const prevCwd = this.currentCwd
+    const hadHistory = this.hasConversationHistory()
+    const hadRecord = this.acpSessionId !== undefined || this.storage.get(String(this.sessionId)) !== undefined
+    this.pendingCwdChange = undefined
+    this.pendingWorktreeRestore = false
+    this.clearIdleTimer()
+    this.clearRecycleTimer()
+    await this.shutdownClient()
+    if (this.disposed) return
+    this.currentCwd = nextCwd
+    this.acpSessionId = undefined
+    if (hadHistory) {
+      this.lastResetReason = 'cwd_changed'
+      this.fsm.setNotice(
+        'context_reset',
+        `${this.backend.label}: working directory changed; a fresh ACP context will start while keeping your options.`,
+      )
+      this.diagnostics?.record({
+        backend: this.backend.id,
+        sessionId: String(this.sessionId),
+        kind: 'reset',
+        message: `Working directory changed from ${prevCwd} to ${nextCwd}; cleared acpSessionId`,
+      })
+    } else {
+      this.fsm.clearNoticeIf(['idle_recycle', 'cancel_recycle', 'context_reset'])
+      this.diagnostics?.record({
+        backend: this.backend.id,
+        sessionId: String(this.sessionId),
+        kind: 'reset',
+        message: `Working directory updated from ${prevCwd} to ${nextCwd} before first turn`,
+      })
+    }
+    if (hadRecord) {
+      await this.persistRecord({ clearAcpSessionId: true, lastUsedAt: Date.now() })
+    }
+    this.notifyStateChange()
+  }
+
+  private async applyWorktreeRestored(): Promise<void> {
+    if (this.disposed) return
+    if (!this.promptSettled) {
+      this.pendingWorktreeRestore = true
+      return
+    }
+    this.pendingWorktreeRestore = false
+    if (!this.hasLiveClient) return
+    this.clearIdleTimer()
+    this.clearRecycleTimer()
+    this.diagnostics?.record({
+      backend: this.backend.id,
+      sessionId: String(this.sessionId),
+      kind: 'recycle',
+      message: `Recycled ${this.backend.label} process after worktree restoration at ${this.currentCwd}`,
+    })
+    this.logger.debug?.(`ACP: recycling ${this.backend.label} after worktree restoration at ${this.currentCwd}`)
+    await this.shutdownClient()
+    this.notifyStateChange()
+  }
+
+  private hasConversationHistory(): boolean {
+    if (this.fsm.turnGen > 0) return true
+    try {
+      return this.agent.session.deriveMessages().some(
+        msg => msg.role === 'assistant' || msg.role === 'tool',
+      )
+    } catch {
+      return false
+    }
   }
 
   /** Close the CLI process but keep storage mapping and the binding (archive/idle). */
@@ -740,6 +908,10 @@ export class AcpSessionBinding {
   // ------------------------------------------------------------------ internals
 
   async ensureClient(signal: AbortSignal): Promise<StdioAcpClient> {
+    if (this.promptSettled) {
+      await this.syncLatestCwd(signal)
+      signal.throwIfAborted()
+    }
     const client = await this.ensureConnection(signal)
     signal.throwIfAborted()
     this.assertAvailable()
@@ -755,8 +927,15 @@ export class AcpSessionBinding {
   }
 
   async loadOptions(signal: AbortSignal): Promise<{ options: readonly AcpSessionOption[]; confirmed: boolean }> {
+    if (this.promptSettled) {
+      await this.syncLatestCwd(signal)
+      signal.throwIfAborted()
+    }
     const confirmed = this.confirmedOptions
-    if (confirmed !== undefined) return { options: confirmed, confirmed: true }
+    if (confirmed !== undefined) {
+      if (this.promptSettled) this.scheduleIdleRecycle()
+      return { options: confirmed, confirmed: true }
+    }
     const client = await this.ensureConnection(signal)
     if (this.acpSessionId === undefined && this.openingSession === undefined) {
       if (this.discovery === undefined) {
@@ -906,10 +1085,16 @@ export class AcpSessionBinding {
     this.clearIdleTimer()
     try {
       const record = this.storage.get(String(this.sessionId))
+      const additionalDirectories = resolveWorktreeAdditionalDirectories(this.currentCwd)
       let isBrandNew = false
       if (this.backend.resume === 'auto' && record?.acpSessionId !== undefined && this.acpSessionId !== undefined) {
         try {
-          const info = await client.resumeSession({ sessionId: this.acpSessionId, cwd: this.cwd, signal })
+          const info = await client.resumeSession({
+            sessionId: this.acpSessionId,
+            cwd: this.currentCwd,
+            ...(additionalDirectories.length === 0 ? {} : { additionalDirectories }),
+            signal,
+          })
           this.logger.debug?.(`ACP: resumed ${this.backend.label} session ${info.acpSessionId}`)
         } catch (error) {
           if (!isAcpError(error) || error.code !== 'ACP_RESUME_UNAVAILABLE') throw error
@@ -931,17 +1116,18 @@ export class AcpSessionBinding {
             + 'starting a new ACP session — the CLI will not remember earlier turns',
           )
           isBrandNew = Object.keys(this.selectedOptions).length === 0
-          await this.createSession(client, signal)
+          await this.createSession(client, signal, additionalDirectories)
         }
       } else {
         isBrandNew = record?.acpSessionId === undefined && Object.keys(this.selectedOptions).length === 0
-        await this.createSession(client, signal)
+        await this.createSession(client, signal, additionalDirectories)
       }
       await this.restoreSelectedOptions(client, signal, isBrandNew)
       signal.throwIfAborted()
       this.assertAvailable()
       this.connectionSignal(client)
       this.sessionClient = client
+      this.fsm.clearNoticeIf(['idle_recycle', 'cancel_recycle'])
       this.fsm.transitionConnection('session_ready')
       this.notifyStateChange()
       this.scheduleIdleRecycle()
@@ -1005,8 +1191,16 @@ export class AcpSessionBinding {
     await this.persistRecord({ lastUsedAt: Date.now() })
   }
 
-  private async createSession(client: AcpClient, signal: AbortSignal): Promise<void> {
-    const info = await client.newSession({ cwd: this.cwd, signal })
+  private async createSession(
+    client: AcpClient,
+    signal: AbortSignal,
+    additionalDirectories: readonly string[] = resolveWorktreeAdditionalDirectories(this.currentCwd),
+  ): Promise<void> {
+    const info = await client.newSession({
+      cwd: this.currentCwd,
+      ...(additionalDirectories.length === 0 ? {} : { additionalDirectories }),
+      signal,
+    })
     this.acpSessionId = info.acpSessionId
     await this.persistRecord({ acpSessionId: info.acpSessionId, lastUsedAt: Date.now() })
   }
@@ -1220,6 +1414,17 @@ export class AcpSessionBinding {
     this.streamQueue?.close()
     this.settlePendingTools(new BridgeError('ACP_TOOL_FAILED', 'ACP prompt settled before the tool returned a result'))
     this.notifyStateChange()
+    if (this.pendingCwdChange !== undefined) {
+      const target = this.pendingCwdChange
+      this.pendingCwdChange = undefined
+      queueMicrotask(() => { void this.syncWorkingDirectory(target) })
+      return
+    }
+    if (this.pendingWorktreeRestore) {
+      this.pendingWorktreeRestore = false
+      queueMicrotask(() => { void this.handleWorktreeRestored() })
+      return
+    }
     this.scheduleIdleRecycle()
   }
 
@@ -1271,7 +1476,10 @@ export class AcpSessionBinding {
     this.idleTimer = setTimeout(() => {
       this.idleTimer = undefined
       if (this.disposed || !this.promptSettled || this.fsm.connectionGen !== gen) return
-      this.fsm.setNotice('idle_recycle', `${this.backend.label}: idle process recycled; options will restore on next turn.`)
+      // Routine idle process reclamation is lossless and transparent (options and
+      // acpSessionId are persisted and restored automatically on next use, while
+      // the header pill reflects Idle). Record to diagnostics without raising a
+      // persistent composer dock banner.
       this.diagnostics?.record({
         backend: this.backend.id,
         sessionId: String(this.sessionId),

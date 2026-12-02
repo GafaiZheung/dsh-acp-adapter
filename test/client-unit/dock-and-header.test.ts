@@ -103,6 +103,40 @@ describe('AcpStatusDock, AcpHeaderPill, and simultaneous model+effort selection'
     }
     expect(Dock({ sessionId: 's1', store })).toBeNull()
 
+    // Routine idle_recycle notices stay quiet in the dock (Header Pill already reflects Idle).
+    snapshot = {
+      route: { backend: 'antigravity', label: 'Antigravity' },
+      settings: {},
+      model: { status: 'ready', error: null },
+      sessionState: {
+        connectionPhase: 'detached',
+        turnPhase: 'idle',
+        activeTools: 0,
+        paused: false,
+        notice: {
+          reason: 'idle_recycle',
+          message: 'Antigravity: idle process recycled; options will restore on next turn.',
+          at: Date.now(),
+        },
+      },
+    }
+    expect(Dock({ sessionId: 's1', store })).toBeNull()
+
+    // Actionable context_reset notices still render as warning banners with Dismiss.
+    snapshot = {
+      ...snapshot,
+      sessionState: {
+        ...(snapshot['sessionState'] as Record<string, unknown>),
+        notice: {
+          reason: 'context_reset',
+          message: 'Antigravity: working directory changed; a fresh ACP context will start while keeping your options.',
+          at: Date.now(),
+        },
+      },
+    }
+    const resetDock = Dock({ sessionId: 's1', store }) as FakeElement
+    expect(resetDock.props['data-acp-dock-tone']).toBe('warn')
+
     // Structured error surfaces DSH Button actions and error tone.
     snapshot = {
       ...snapshot,

@@ -136,6 +136,14 @@ export class SessionFsm {
     this.currentNotice = undefined
   }
 
+  /** Clear the active notice only when its reason is in `reasons`. Returns true if cleared. */
+  clearNoticeIf(reasons: readonly SessionNoticeReason[]): boolean {
+    if (this.currentNotice === undefined) return false
+    if (!reasons.includes(this.currentNotice.reason)) return false
+    this.currentNotice = undefined
+    return true
+  }
+
   snapshot(): SessionFsmSnapshot {
     return {
       connectionPhase: this.connPhase,

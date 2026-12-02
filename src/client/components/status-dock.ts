@@ -7,7 +7,7 @@
  * genuinely needed:
  * - an error/problem occurs (structured hint, Retry, Copy diagnostics),
  * - the ACP session is paused (Resume affordance),
- * - a lifecycle notice is active (idle/cancel recycle, cwd reset, permission downgrade),
+ * - an actionable lifecycle notice is active (cancel recycle, cwd reset, permission downgrade; routine idle_recycle stays quiet),
  * - a turn is actively cancelling,
  * - or the backend published an active multi-step plan.
  *
@@ -73,7 +73,8 @@ export function createStatusDock(
     const problem = snap.settings?.problem
     const paused = snap.settings?.paused === true || snap.sessionState?.paused === true
     const session = snap.sessionState
-    const notice = session?.notice
+    const rawNotice = session?.notice
+    const notice = rawNotice?.reason === 'idle_recycle' ? undefined : rawNotice
     const plan = session?.plan ?? []
     const hasIncompletePlan = plan.some(step => step.status !== 'completed')
     const showPlan = plan.length > 0 && ((session?.turnPhase !== undefined && session.turnPhase !== 'idle') || hasIncompletePlan)
