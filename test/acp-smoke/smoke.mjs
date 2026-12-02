@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Real-backend ACP smoke: S0–S8 from `docs/acp-execution-plan.md` §11.4.
+ * Real-backend ACP smoke harness (S0–S8 lifecycle checks).
  *
  *   npx tsx test/acp-smoke/smoke.mjs [backend ...] [--json] [--allow] [--out file]
  *

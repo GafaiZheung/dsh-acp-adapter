@@ -12,16 +12,15 @@ import { join } from 'node:path'
 import { createAcpClient } from '../../src/acp/index.ts'
 import { createNodeProcessSpawner } from '../node-spawner.ts'
 
-export const HERMES = '/Users/gafai/.local/bin/hermes-acp'
+export const HERMES = 'hermes-acp'
 
 /** Backend catalogue used by the smoke harness. */
 export function backendCatalogue() {
-  const toolBin = '/tmp/acp-tools/node_modules/.bin'
   return {
     'dsh-acp': {
       id: 'dsh-acp',
       label: 'DSH ACP server (loopback)',
-      command: process.env.ACP_SMOKE_DSH_BIN ?? '/usr/local/bin/dsh',
+      command: process.env.ACP_SMOKE_DSH_BIN ?? 'dsh',
       args: ['--profile', 'acp'],
       versionArgs: ['--version'],
       env: { DSH_HOME: mkdtempSync(join(tmpdir(), 'dshhome-acp-loop-')) },
@@ -35,13 +34,13 @@ export function backendCatalogue() {
       args: [],
       versionArgs: ['--version'],
       env: {},
-      note: 'Third-party real ACP v1 server installed on this machine.',
+      note: 'Optional third-party ACP v1 server (override path with ACP_SMOKE_HERMES_BIN).',
       promptCapable: true,
     },
     codex: {
       id: 'codex',
       label: 'Codex ACP adapter',
-      command: process.env.ACP_SMOKE_CODEX_BIN ?? join(toolBin, 'codex-acp'),
+      command: process.env.ACP_SMOKE_CODEX_BIN ?? 'codex-acp',
       args: [],
       versionArgs: ['--version'],
       env: {
@@ -56,7 +55,7 @@ export function backendCatalogue() {
     'claude-code': {
       id: 'claude-code',
       label: 'Claude Agent ACP adapter',
-      command: process.env.ACP_SMOKE_CLAUDE_BIN ?? join(toolBin, 'claude-agent-acp'),
+      command: process.env.ACP_SMOKE_CLAUDE_BIN ?? 'claude-agent-acp',
       args: [],
       versionArgs: ['--version'],
       env: { CLAUDE_AGENT_ACP_PROTOCOL: 'v1' },

@@ -2,8 +2,8 @@
 /**
  * Zero-dependency fake ACP v1 agent used by the contract and integration tests.
  *
- * It speaks NDJSON JSON-RPC 2.0 on stdio and implements the T1–T16 scenario
- * catalogue from `docs/acp-execution-plan.md` §10.2.
+ * It speaks NDJSON JSON-RPC 2.0 on stdio and implements the T1–T16 contract
+ * scenarios verified by `test/acp-contract/contract.test.ts`.
  *
  * Driving:
  * - `FAKE_ACP_MODE=<scenario>` selects the scenario for every prompt when the

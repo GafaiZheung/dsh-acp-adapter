@@ -1,0 +1,88 @@
+# ACP Bridge — 功能与配置参考
+
+[English](DETAIL.md) | 中文
+
+`@local/dsh-acp-bridge` 将外部 Agent Client Protocol（ACP）v1 agent CLI —— **Codex CLI**、**Claude Code**、**Antigravity**、**OpenCode** 以及自定义 ACP v1 CLI —— 接入 DeepSeek Harness（DSH），作为普通 DSH 会话使用。
+
+各后端 CLI 的安装、登录与错误码排错见 [后端安装与授权指南](backend-setup.zh.md)；内部架构与扩展点说明见 [架构说明](architecture.zh.md)。
+
+## DSH 中的使用入口
+
+1. **新建会话的 preset 选择器（推荐）**：在 hero 区的 preset 控件选择 `Codex CLI`、`Claude Code`、`Antigravity` 或 `OpenCode`。未安装的后端仍会显示，并在描述中给出安装命令。
+2. **模型选择器**：选择 `ACP bridge → <backend>`，插件会在首轮自动绑定。
+3. **Settings → General → ACP 后端**：查看已解析的可执行文件并点击**检测**执行 `initialize` 与登录状态读取，或在任意会话运行 `/acp-status`。
+
+## 配置参考
+
+默认 [`cordis.patch.yml`](../cordis.patch.yml) 开启 `includeBuiltins: true`。在 profile 的 `cordis.patch.yml` 中局部覆盖某个内置后端或新增自定义后端时，只需填写需要改动的字段，其余内置后端和默认值会自动继承。
+
+### 顶层配置项
+
+| 字段 | 默认值 | 说明 |
+|---|---|---|
+| `includeBuiltins` | `true` | 自动启用全部内置后端（`codex`、`claude-code`、`antigravity`、`opencode`），并将 `backends` 中的配置按字段合并覆盖。 |
+| `backends` | `{}` | 后端配置映射（键须匹配 `^[a-z0-9-]+$`）；`includeBuiltins: true` 时只需写覆盖项或自定义后端。 |
+| `registerPresets` | `true` | 是否为每个启用的后端注册 `acp-<id>` 身份 preset。 |
+| `sidebarIconPlacement` | `trailing` | 侧边栏后端图标位置：`leading`（空闲时位于标题前）或 `trailing`（位于时间后）。 |
+| `shellPathProbe` | `false` | 当 Desktop `PATH` 与常见目录均未找到 CLI 时，是否执行一次非交互登录 shell `PATH` 探测。 |
+| `maxConcurrentSessions` | `4` | 同时存活的外部 ACP CLI 进程上限（超出返回 `ACP_SESSION_LIMIT`）。 |
+| `catalogCacheTtlMs` | `86400000` | 持久化模型/权限模式目录缓存有效期（毫秒，默认 24 小时；`0` 关闭持久缓存）。 |
+| `debug` | `false` | 是否输出详细 ACP 协议与生命周期日志。 |
+
+### 单后端配置项（`backends.<id>`）
+
+| 字段 | 默认值 | 说明 |
+|---|---|---|
+| `enabled` | `true` | 设为 `false` 可禁用某个内置后端并隐藏其 preset。 |
+| `label` | 内置值或 `<id>` | 在 preset 选择器、模型选择器和侧边栏悬停提示中显示的名称。 |
+| `command` | 内置值（自定义必填） | 可执行文件名或绝对路径（`which <command>`）。 |
+| `args` | 内置值或 `[]` | 传给 CLI 的参数数组，绝不经过 shell。 |
+| `env` | 内置值或 `{}` | 在宿主清洗凭据后合并的显式环境变量（仍会过滤 `DSH_*` 与 `DEEPSEEK_*`）。 |
+| `icon` | 内置值或 `<id>` | `codex`、`claude`、`antigravity`、`opencode` 或 `generic`（未知键回退 `generic`）。 |
+| `presetId` | `acp-<id>` | 全局唯一的 DSH agent preset ID。 |
+| `dialect` | `auto` | 可选方言覆盖（`auto`、`codex`、`claude-code`、`antigravity`、`opencode`、`generic`）。 |
+| `startupTimeoutMs` | `20000`（OpenCode 为 `30000`） | ACP `initialize` 握手超时（毫秒）。 |
+| `sessionSetupTimeoutMs` | `20000` | `session/new`、`session/resume` 或 `session/load` 超时（毫秒）。 |
+| `promptTimeoutMs` | `600000` | 回合内连续无会话更新的超时时限（`0` 关闭）；等待审批或提问期间自动暂停计时。 |
+| `cancelGraceMs` | `3000` | 发送 `session/cancel` 后回收 CLI 进程前的宽限时间（毫秒）。 |
+| `idleTimeoutMs` | `600000` | 空闲 CLI 进程回收间隔；保留持久化 ACP session ID 以便后续恢复。 |
+| `resume` | `auto` | `auto` 按后端能力恢复；`never` 每次开启全新 ACP 上下文。 |
+| `resumeStrategy` | `resume-or-load-drop-replay` | 优先 `session/resume`，不可用时回退抑制回放的 `session/load`；或设为 `resume-only`。 |
+| `authMethodId` | — | 可选：握手后主动调用 `authenticate` 的 ACP auth method ID。 |
+| `authHint` | 内置值 | 在 `ACP_AUTH_REQUIRED` 与状态视图中展示的可操作登录提示。 |
+| `installHint` | 内置值 | 找不到可执行文件时展示的安装命令。 |
+| `docsUrl` | 内置值 | 在状态与诊断信息中展示的官方文档链接。 |
+
+## 会话交互与界面行为
+
+- **模型、思考强度与权限模式**：Composer 控件及 `/acp-model`、`/acp-effort`、`/acp-permissions` 展示后端确认的当前值，并按会话与后端持久化，在空闲回收、`--fresh` 重启与新建同后端会话时自动重放。
+- **Kind 感知原生工具视图**：镜像的 `acp_tool` 按 ACP `kind` 路由至 DSH 原生终端、Diff、代码阅读、搜索、网页、问答与通用降级视图，并由 `ErrorBoundary` 兜底。
+- **状态条与头部胶囊**：`AcpStatusDock` 提示缺失 CLI、登录引导、暂停状态、运行中工具和 ACP `plan` 进度；`AcpHeaderPill` 提供重启 CLI、重置上下文、暂停/恢复、刷新选项与一键复制脱敏诊断。
+- **结构化提问**：ACP 表单提问渲染为 DSH 原生问答表单，并将厂商补充字段（Codex `user_note`、Antigravity `_other`、OpenCode `_custom`）折叠为原题的自定义文本入口。
+- **附件**：图片和文件在发送前按握手 `promptCapabilities`（`image`、`embeddedContext`）与 7 MiB 出站预算校验；`/acp-interrupt` 会在取消当前回合前先完成附件预检。
+- **会话标题**：后端 `session_info_update.title` 通过 `ctx.sessionTitle.rename()` 写入（不推送标题的后端在首轮后执行 `session/list` 回退）；用户手动改名后不再被覆盖，且后端声明 `sessionCapabilities.title` 时回写 `session/set_title`。
+- **Worktree 与空闲回收**：自动识别 linked Git worktree，在下一回合前同步 DSH Forge worktree 切换，并静默回收空闲 CLI 进程而不影响 DSH 历史记录。
+
+## 安全与保真概要
+
+- 外部 ACP CLI 以 DSH Host 用户权限运行，**不受 DSH sandbox 覆盖**。
+- 绝不向外部 CLI 传递 DSH 模型 API key、`DSH_*` 或 `DEEPSEEK_*` 变量。
+- 审批严格 fail-closed（`allowed-once` 仅对应 `allow_once`；取消或关闭时立即将全部未决权限回写为 `cancelled`）。
+- DSH 会话日志记录用户消息、助手文本/思考、镜像工具卡片/结果与审批；外部 CLI 的系统提示词与私有历史由后端自行管理。
+
+## 排错速查
+
+| 现象 | 处理 |
+|---|---|
+| 不确定哪个后端未安装或未登录 | 运行 `/acp-status`，或打开 **Settings → General → ACP 后端**。 |
+| `ACP_BINARY_NOT_FOUND` | 按 [后端安装与授权指南](backend-setup.zh.md) 安装 CLI，或用 `which <command>` 的绝对路径覆盖 `command`。 |
+| `ACP_AUTH_REQUIRED` | 按报错中的登录命令执行，或在 `backends.<id>.env` 显式配置 API key。 |
+| Claude Code 在 macOS Desktop 登录失败 | 在 `backends.claude-code.env` 中显式设置 `CLAUDE_CODE_OAUTH_TOKEN` 或 `ANTHROPIC_API_KEY`。 |
+| `ACP_PROTOCOL_ERROR` | 避免用 `npx` 包装导致下载日志混入 stdout，改用固定二进制。 |
+| `ACP_RESUME_UNAVAILABLE` | 后端拒绝恢复；下一轮会新建 ACP 上下文，DSH 历史仍在。 |
+| `ACP_SESSION_LIMIT` | 调大 `maxConcurrentSessions`，或关闭/归档其他 ACP 会话。 |
+| 回合疑似卡住 | 运行 `/acp-doctor`、开启 `debug: true`，或通过 `/acp-restart` 重启进程。 |
+
+## 卸载
+
+通过 DSH 插件管理器移除，或运行 `dsh plugin --profile <profile> remove @local/dsh-acp-bridge`。卸载时插件会拒绝新请求、取消活动回合、关闭全部 CLI 子进程、注销 preset 与 `acp` projection，并关闭存储域（保留磁盘映射便于后续重装恢复）。

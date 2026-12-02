@@ -2,9 +2,8 @@
  * Layer 2 — process-level ACP contract tests.
  *
  * Each test drives the real `StdioAcpClient` against `test/fake-acp.mjs` over
- * real pipes, covering the T1–T16 scenario catalogue from
- * `docs/acp-execution-plan.md` §10.2. Two system-level assertions run across the
- * suite:
+ * real pipes, covering the T1–T16 ACP v1 protocol and lifecycle scenarios. Two
+ * system-level assertions run across the suite:
  *
  * - **no orphan processes** — after `close()`, `kill(pid, 0)` reports `ESRCH`;
  * - **wire conformance** — every outbound request/notification's `params` is

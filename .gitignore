@@ -1,6 +1,9 @@
 node_modules/
 .pnpm-store/
+.dist/
 /index.js
 /client.js
+*.tgz
 .DS_Store
 *.tsbuildinfo
+test/acp-smoke/results-*.json

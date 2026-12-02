@@ -4,7 +4,7 @@
   "meta": {
     "title": "ACP 桥接",
     "description": "把 Codex CLI、Claude Code、Antigravity、OpenCode 等外部 ACP agent 接入 DSH。安装并登录后端 CLI 后，在 New Session 里选择对应 preset；运行 /acp-status 可查看安装与登录状态。",
-    "detail": "docs/DETAIL.md"
+    "detail": "docs/DETAIL.zh.md"
   },
   "acpIconTitle": "ACP · {label}",
   "acpHoverLabel": "后端 · {label}",

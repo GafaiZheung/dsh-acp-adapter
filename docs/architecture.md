@@ -1,0 +1,102 @@
+# Architecture
+
+English | [中文](architecture.zh.md)
+
+Read this document before changing `src/`. `dsh-acp-adapter` (`@local/dsh-acp-bridge`) integrates external Agent Client Protocol (ACP) v1 agent CLIs into DeepSeek Harness (DSH) as ordinary DSH sessions without replacing the host `AgentFactory`, adding custom `SessionEvent` types, or routing through subagents.
+
+## Core design
+
+The plugin registers a custom `LlmAdapter` under provider `acp` so the standard DSH agent loop continues to own session persistence, timeline replay, cancellation, inbox queuing, archiving, and approvals. Each ACP session corresponds to at most one live child CLI process spawned lazily on demand.
+
+```mermaid
+flowchart TB
+  subgraph Backends["Backend Registry & SPI (src/backends/)"]
+    Desc["BackendDescriptor & BackendDialect\n(builtins/codex, claude-code, antigravity, opencode)"]
+    Resolver["ExecutableResolver\n(L1 explicit → L2 PATH → L3 well-known → L4 login shell)"]
+  end
+
+  subgraph AcpCore["Zero-SDK ACP v1 Client (src/acp/)"]
+    Transport["AcpTransport (ctx.subprocess)\n+ NdjsonFramer + JsonRpcPeer"]
+    Client["StdioAcpClient + AcpOptionManager\n+ AcpNormalizer + ToolCallTracker + PermissionGate"]
+    Queue["AcpEventQueue\n(control lane prioritized over data lane)"]
+  end
+
+  subgraph HostBridge["DSH Host Bridge (src/ & src/bridge/)"]
+    Service["AcpBridgeService + AcpSessionBinding\n+ SessionBindingFSM + DiagnosticsLog"]
+    Seams["LlmAdapter (acp) · acp_tool · agentPresets\nsessionProjections (acp) · commands · Typert remotes"]
+    Storage["Storage Domains\n(acp_bridge sessions, acp_bridge_cache catalog/prefs)"]
+  end
+
+  subgraph Shared["Shared Pure Logic (src/shared/)"]
+    SharedLogic["ErrorCatalog · QuestionModel · ToolPresentation"]
+  end
+
+  subgraph ClientUI["DSH Web Client (src/client/)"]
+    Compat["host-compat/ (capability probes + ErrorBoundary)"]
+    UI["Sidebar Icons · Composer Controls · AcpStatusDock\nAcpHeaderPill · Kind-aware tool.call.toolview Router"]
+  end
+
+  Backends --> AcpCore
+  AcpCore --> HostBridge
+  HostBridge <--> Shared
+  Shared <--> ClientUI
+  Compat --> UI
+```
+
+## DSH integration seams
+
+Host entry [`src/index.ts`](../src/index.ts) declares `inject = ['llm', 'tools', 'agents', 'subprocess', 'sessionProjections']` and queries optional services (`approval`, `storageDomain`, `agentPresets`, `workingDirectory`, `userQuestions`, `sessionTitle`, `commands`, `typert`) via `ctx.get`:
+
+| Seam | Host registration | Responsibility |
+|---|---|---|
+| Provider route | `ctx.llm.registerAdapter(['acp'], bridge.adapter)` | Routes `acp/<backend>` model calls to external ACP CLIs and handles local `purpose: 'session-title'` requests without invoking the CLI. |
+| Mirrored tool | `ctx.tools.register(bridge.acpTool, { when: ({ modelSelection }) => modelSelection.provider === 'acp' })` | Mirrors ACP `tool_call` / `tool_call_update` frames as native `tool/call` and `tool/result` session events without executing commands in DSH. |
+| Session identity | `ctx.agentPresets.register({ id: 'acp-<id>', plugins: [] })` | Registers one empty identity preset per enabled backend, including unresolved CLIs (with install commands in the description). |
+| Sidebar projection | `ctx.sessionProjections.register({ wire, summary })` | Derives `{ backend, label, icon }` from session preset or `model/selection` events for sidebar icons. |
+| Prompt and tool isolation | `system-prompt/assemble`, `tools/post-execute`, `agent/pre-step` | Strips host system prompts and repeat-tool reminders on ACP sessions so external CLIs keep their own prompt and tool context. |
+| Host–Client RPC | `src/remotes.ts` (`acpComposer`, `acpStatus`) | Single Typert host contribution exposing live session streams, model/effort/mode catalogs, context usage, readiness checks, and session actions. |
+| Slash commands | `src/commands.ts` | Registers `/acp-status`, `/acp-model`, `/acp-effort`, `/acp-permissions`, `/acp-pause`, `/acp-resume`, `/acp-restart`, `/acp-doctor`, `/acp-cmd`, and `/acp-interrupt`. |
+| Plugin storage | `src/storage.ts` | Persists ACP session IDs (`acp_bridge`) and 24-hour catalog cache / backend option preferences (`acp_bridge_cache`) outside session JSONL logs. |
+
+## Layered module map
+
+### 1. Backend SPI and executable resolution (`src/backends/`)
+
+- **`builtins/*.ts` & `registry.ts`**: Single source of truth for each built-in backend's `BackendDescriptor` (id, aliases, command, args, env, icon, setup metadata, timeouts, probe candidates) and `BackendDialect` (agent detection, post-cancel recycle policy, stderr noise filters, companion question field rules, option normalization, error classification, in-band turn error detection).
+- **`executable-resolver.ts`**: Four-tier resolution for narrow GUI `PATH` environments: L1 explicit absolute path → L2 host `PATH` → L3 platform/backend well-known directories (Homebrew, `~/.local/bin`, pnpm, volta, nvm, fnm, OpenCode.app) → L4 optional non-interactive login-shell probe (`shellPathProbe: true`).
+
+### 2. Zero-SDK ACP v1 client (`src/acp/`)
+
+- **`transport.ts` + `dsh-spawner.ts`**: Spawns CLIs through `ctx.subprocess` with scrubbed host credentials and a 4-stage teardown ladder (stdin EOF → SIGTERM → SIGKILL → exit verification) so no orphan processes survive.
+- **`ndjson.ts` + `jsonrpc.ts` + `wire-schema.ts`**: Bounded NDJSON framer (8 MiB line cap, startup noise tolerance), JSON-RPC 2.0 peer locked to `protocolVersion: 1`, and Zod validation of ACP v1 wire payloads. `@agentclientprotocol/sdk` stays strictly in `devDependencies` for contract schema tests.
+- **`client.ts` + `option-manager.ts` + `normalizer.ts` + `tool-tracker.ts` + `permission-gate.ts`**: Manages `initialize`, optional `authenticate`, `session/new`, `session/resume`, `session/load` (with replay suppression), `session/prompt`, `session/cancel`, `session/close`, `session/set_config_option`, `session/set_mode`, `session/set_title`, `session/list`, and reverse RPCs (`session/request_permission`, `elicitation/create`).
+- **`event-queue.ts`**: Dual-lane bounded queue that delivers control events (permissions, questions, tool-state transitions) ahead of streaming text/thought deltas so `acp_tool.execute()` cannot deadlock under text bursts.
+
+### 3. Host bridge and dual FSM (`src/`, `src/bridge/`)
+
+- **`bridge/session-fsm.ts`**: Tracks independent connection phases (`idle`, `connecting`, `ready`, `closing`, `error`) and turn phases (`idle`, `running`, `cancelling`, `paused`) with generation guards so stale teardown callbacks never corrupt a newer turn or process.
+- **`bridge/diagnostics.ts`**: Bounded per-session redacted diagnostics ring surfaced by `/acp-doctor` and `AcpHeaderPill`.
+- **`bindings.ts` & `bridge.ts`**: Own per-session bindings, lazy CLI startup, concurrent session cap (`maxConcurrentSessions`), inactivity timeout paused while awaiting approvals or questions, quiet idle recycling, archive cleanup, option persistence/replay across restarts, and title synchronization (`session_info_update.title` → `session/list` fallback → `session/set_title` pushback).
+- **`worktree.ts`**: Detects linked Git worktrees via pure filesystem `.git` inspection, syncs DSH Forge worktree checkouts before the next turn, and passes the shared Git common directory through `additionalDirectories` when advertised by the backend.
+
+### 4. Shared logic and Web Client (`src/shared/`, `src/client/`)
+
+- **`src/shared/`**: Pure modules shared by Host and Client for structured error metadata (`error-catalog.ts`), companion question folding (`question-model.ts` for Codex `user_note`, Antigravity `_other`, OpenCode `_custom`), and tool presentation metadata (`tool-presentation.ts`).
+- **`src/client/index.ts`**: IIFE bundle registered via `window.__ModuleLoader__`, consuming host `react` without bundling it. Mounts sidebar icons (`sidebar.session.row.leading` / `trailing` / `hover`), composer model/effort/permission controls, `AcpStatusDock`, `AcpHeaderPill`, Settings backend readiness rows, and kind-aware `tool.call.toolview` routing (terminal, diff, read, search, web, question, generic fallback).
+- **`src/client/host-compat/`**: Isolates every DSH host UI integration (`model-directory-bridge.ts`, `permission-slot-bridge.ts`, `context-projection-bridge.ts`, `ui-primitives.ts`, `error-boundary.ts`) behind runtime capability probes and React error boundaries so host UI changes degrade safely.
+
+## Session lifecycle
+
+1. User picks an ACP preset (`acp-<id>`) or selects `ACP bridge → <backend>` from the model picker.
+2. `agent/created` / `agent-preset/selected` switches `agent.model` to `acp/<backend>` and attaches a binding without spawning the CLI.
+3. First prompt or session option lookup starts the CLI lazily, completes `initialize` (v1), and opens or resumes an ACP session (`session/resume`, or `session/load` with replay suppressed, falling back to `session/new`).
+4. Streaming deltas map to standard assistant text/reasoning chunks; ACP tool calls map to `acp_tool` calls and settle when ACP reports completion; permissions route to `ctx.approval.request()` and form elicitations route to `ctx.userQuestions`.
+5. Idle timeout recycles the process while preserving the persisted ACP session ID; archiving or plugin disposal cancels pending turns/permissions and terminates every CLI process.
+
+## Security and fidelity boundaries
+
+- **No DSH sandbox coverage:** External ACP CLIs run with DSH Host user privileges.
+- **Credential scrubbing:** `ctx.subprocess` strips `DSH_*`, `DEEPSEEK_*`, and variables matching `KEY`/`PASSWORD`/`SECRET`/`TOKEN`; backend credentials come from the CLI's own login state or explicit `backends.<id>.env`.
+- **Fail-closed approvals:** Unavailable `ctx.approval` always resolves permissions as `cancelled`. DSH `allowed-once` maps strictly to ACP `allow_once` and never silently upgrades to `allow_always`. Every `cancel()` or `close()` flushes pending permissions as `cancelled`.
+- **Bounded payloads and redaction:** Raw tool inputs cap at 16 KiB, structured questions and tool outputs at 64 KiB, outbound attachment payloads at 7 MiB, and inbound NDJSON lines at 8 MiB. Diagnostic stderr tails redact common API keys and bearer tokens.
+- **Fidelity split:** DSH session logs store user-visible messages, reasoning, mirrored tool cards/results, and approvals; external CLI system prompts, private history, and internal compaction stay owned by the backend CLI.

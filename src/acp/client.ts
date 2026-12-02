@@ -1,11 +1,11 @@
 /**
  * `StdioAcpClient` — the ACP v1 client that DSH consumes.
  *
- * One instance owns exactly one agent CLI process and one ACP session (v1
- * "one DSH session = one CLI process"). It implements the `AcpClient` contract
- * from `docs/dsh-acp-wiring.md` §3.3 plus the §3.1 revision: `respondPermission`
- * accepts ACP v1's `{ outcome: 'cancelled' }`, and `cancel()`/`close()` flush
- * every pending permission request as cancelled (ACP v1 MUST).
+ * One instance owns one agent CLI process and one ACP session ("one DSH
+ * session = one CLI process"). It implements the `AcpClient` contract in
+ * `src/acp/types.ts`: `respondPermission` accepts ACP v1's
+ * `{ outcome: 'cancelled' }`, and `cancel()`/`close()` flush every pending
+ * permission request as cancelled (ACP v1 MUST).
  *
  * Internals: transport (stdio + teardown ladder) → JSON-RPC peer → normalizer /
  * tool tracker / permission gate → one bounded event queue per prompt. The

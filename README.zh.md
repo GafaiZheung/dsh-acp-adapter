@@ -1,0 +1,116 @@
+<p align="center">
+  <img src="icon.svg" width="96" height="96" alt="ACP Bridge">
+</p>
+
+<h1 align="center">ACP Bridge</h1>
+
+<p align="center">把外部 ACP v1 agent CLI（Codex CLI、Claude Code、Antigravity、OpenCode）作为普通 DeepSeek Harness 会话使用。</p>
+
+<p align="center"><a href="README.md">English</a> | 中文</p>
+
+ACP Bridge（`@local/dsh-acp-bridge`）将遵循 [Agent Client Protocol（ACP）](https://agentclientprotocol.com/) v1 的外部 agent CLI 接入 [DeepSeek Harness（DSH）](https://github.com/deepseek-ai/deepseek-harness)。接入后的 agent 会作为普通 DSH 会话出现在侧边栏、时间线和审批流程中，同时保留各 CLI 自身的模型、工具、权限模式与登录态。
+
+> **安全提示：**仅支持 ACP **v1**。外部 CLI 以 DSH Host 的用户权限运行，**不受 DSH sandbox 覆盖**。启动子进程前会清洗宿主凭据与 `DSH_*` 变量；工具审批严格 fail-closed。
+
+## 核心能力
+
+- **后端即普通会话**：为每个后端注册身份 preset（`acp-<id>`）及模型选择器路由（`ACP bridge → <backend>`），不替换 DSH 的 `AgentFactory`，也不新增自定义 `SessionEvent`。
+- **原生对话体验**：完整支持标准消息、思考过程、停止、排队、`/acp-interrupt`、原生审批弹窗与按后端区分的侧边栏图标。
+- **原生模型、思考强度与权限控制**：在 Composer 中展示后端确认的模型、思考强度和权限模式（重启或新建同后端会话时自动保留与重放），并支持 `/acp-model`、`/acp-effort`、`/acp-permissions`。
+- **Kind 感知原生工具视图**：按 ACP `kind` 将镜像工具调用路由到 DSH 原生终端、Diff、代码阅读、搜索、网页、问答与降级视图，并配备 `ErrorBoundary`。
+- **实时状态与诊断交互**：`AcpStatusDock` 自动提示未安装、未登录、暂停、工具运行与 ACP `plan` 进度；`AcpHeaderPill` 提供重启 CLI、重置上下文、暂停/恢复与一键复制脱敏诊断。
+- **附件、结构化提问与 Worktree**：按握手 `promptCapabilities` 发送图片/文件，将 ACP 表单提问映射为原生 DSH 表单，同步后端会话标题，支持 linked Git worktree 与空闲静默回收。
+
+## 支持的后端
+
+| 后端 | 启动命令 | 安装 | 登录 / 凭据 | 验证 |
+|---|---|---|---|---|
+| Codex CLI | `codex-acp` | `npm install -g @agentclientprotocol/codex-acp` | `codex login`；或 `CODEX_API_KEY` / `OPENAI_API_KEY` | `codex login status`、`codex-acp --version` |
+| Claude Code | `claude-agent-acp` | `npm install -g @agentclientprotocol/claude-agent-acp` | `claude auth login` 或 `claude-agent-acp --cli auth login --claudeai`；或 `ANTHROPIC_API_KEY` / `CLAUDE_CODE_OAUTH_TOKEN` | `claude auth status`、`claude-agent-acp --cli auth status --json` |
+| Antigravity | `agy acp` | `curl -fsSL https://antigravity.google/cli/install.sh \| bash` | `agy acp --login` 或 `agy`；或 `GEMINI_API_KEY` | `agy --version`、`agy acp --help` |
+| OpenCode | `opencode acp` | `curl -fsSL https://opencode.ai/v2/install \| bash` 或 `npm install -g @opencode/cli` | `opencode auth login` | `opencode auth list`、`opencode acp --help` |
+
+完整的安装、登录、Desktop `PATH`、自定义后端和错误码说明见 [docs/backend-setup.zh.md](docs/backend-setup.zh.md)。
+
+## 快速开始
+
+### 1. 安装插件
+
+环境要求：Node.js `>= 22.0.0`，DSH `>= 0.2.2-rc.5`。
+
+**从 GitHub 直接安装：**
+
+```sh
+dsh plugin --profile <profile> add github:GafaiZheung/dsh-acp-adapter
+```
+
+在 pnpm ≥ 10 下，`dsh` 会提示将本包加入该 profile 的 `pnpm-workspace.yaml` 的 `allowBuilds` 以允许运行 `prepare` 构建脚本，授权后重新执行 `add` 即可。如希望免构建授权安装，可打包离线 `.tgz` 后安装（见 [开发指南](docs/development.zh.md#本地安装与分发)）。
+
+**从本地源码克隆安装：**
+
+```sh
+git clone https://github.com/GafaiZheung/dsh-acp-adapter.git
+cd dsh-acp-adapter
+pnpm install
+pnpm run doctor
+pnpm run setup -- install --profile desktop
+```
+
+安装或更新插件后重启 DSH。若通过 `link:` 挂载本仓库，修改 `src/` 后需重新执行 `pnpm run build`。
+
+### 2. 安装并登录至少一个后端 CLI
+
+按上表安装并登录任一后端。由于 DSH 会清洗父进程中匹配 `KEY`、`PASSWORD`、`SECRET`、`TOKEN` 的环境变量，API key 必须显式写在 `backends.<id>.env` 中，不能仅 export 到 shell。
+
+### 3. 检查状态并新建会话
+
+打开 **Settings → General → ACP 后端**（或在任意会话运行 `/acp-status`）确认二进制解析与登录状态。新建会话，在 hero 区 preset 选择器（或模型选择器中的 `ACP bridge → <backend>`）选中后端后即可开始对话。
+
+## 斜杠命令
+
+| 命令 | 用途 |
+|---|---|
+| `/acp-status [refresh\|check [backend]]` | 查看各后端安装与登录状态（`refresh` 重新解析可执行文件；`check` 执行 `initialize` 并读取声明的登录状态）。 |
+| `/acp-model [id]` | 打开或切换后端模型并持久化。 |
+| `/acp-effort [level]` | 查看或切换后端思考强度（`thought_level`）并持久化。 |
+| `/acp-permissions [mode]` | 查看或切换后端权限模式并持久化。 |
+| `/acp-pause` / `/acp-resume` | 暂停会话并保留排队项，或恢复派发。 |
+| `/acp-restart [--fresh]` | 重启 CLI 进程（`--fresh` 重置 ACP 上下文同时保留已选模型和权限模式）。 |
+| `/acp-doctor [refresh\|check]` | 输出后端就绪度、当前会话 FSM/worktree 状态、已选项与最近脱敏诊断。 |
+| `/acp-cmd [list\|<cmd>]` | 列出或转发后端通过 `available_commands_update` 声明的斜杠命令。 |
+| `/acp-interrupt <新消息>` | 取消当前回合并将新消息（含附件）优先安排到下一轮。 |
+
+## 配置
+
+默认 [`cordis.patch.yml`](cordis.patch.yml) 开启了 `includeBuiltins: true`，因此在 profile 的 `cordis.patch.yml` 中只需写出需要局部覆盖的字段，其余内置后端会自动继承：
+
+```yaml
+- id: acp-bridge
+  config:
+    includeBuiltins: true
+    sidebarIconPlacement: trailing   # 或 leading
+    shellPathProbe: false            # 若 Desktop PATH 与常见目录均未找到 CLI 可开启
+    backends:
+      codex:
+        env:
+          NO_BROWSER: '1'
+          # OPENAI_API_KEY: sk-...
+```
+
+完整配置字段见 [docs/DETAIL.zh.md](docs/DETAIL.zh.md#配置参考)，自定义 ACP CLI 示例见 [docs/backend-setup.zh.md](docs/backend-setup.zh.md#自定义-acp-后端)。
+
+## 文档导航
+
+- [后端安装与授权指南](docs/backend-setup.zh.md) — 分后端安装、登录、Desktop `PATH`、自定义后端与 `ACP_*` 错误码。
+- [功能与配置参考](docs/DETAIL.zh.md) — 完整配置字段、界面交互行为、排错速查与卸载说明。
+- [架构说明](docs/architecture.zh.md) — Cordis 扩展点、分层模块映射、双状态机生命周期与安全边界。
+- [开发指南](docs/development.zh.md) — 贡献者搭建教程、Bundle 约束、4 层测试矩阵、新增内置后端与分发方式。
+- [AGENTS.md](AGENTS.md) 与 [docs/AGENTS.md](docs/AGENTS.md) — 面向 AI 与开发者的仓库规则与文档规范。
+
+## 参与贡献
+
+欢迎参与贡献！详见 [CONTRIBUTING.zh.md](CONTRIBUTING.zh.md) 与 [开发指南](docs/development.zh.md)。
+
+## 许可证
+
+[MIT](LICENSE)

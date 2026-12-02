@@ -3,6 +3,7 @@
  * Zero-dependency installation, packaging, and diagnostic CLI for `@local/dsh-acp-bridge`.
  *
  * Commands:
+ *   node scripts/setup.mjs prepare
  *   node scripts/setup.mjs verify-bundle
  *   node scripts/setup.mjs doctor [--backend <id>] [--json]
  *   node scripts/setup.mjs install [--profile <name>] [--mode link|pack]
@@ -343,9 +344,30 @@ function runInstall(args) {
   console.log('Done. Verify inside DSH with `/acp-status` or Settings → General → ACP backends.')
 }
 
+function runPrepare() {
+  const hasSource = existsSync(join(REPO, 'src', 'index.ts')) && existsSync(join(REPO, 'src', 'client', 'index.ts'))
+  const esbuildBin = join(REPO, 'node_modules', '.bin', process.platform === 'win32' ? 'esbuild.cmd' : 'esbuild')
+  if (hasSource && existsSync(esbuildBin)) {
+    checkNodeVersion()
+    runBuild()
+    const stats = verifyBundle()
+    console.log(`prepare OK (index.js=${stats.hostBytes}B, client.js=${stats.clientBytes}B)`)
+    return
+  }
+  if (existsSync(join(REPO, 'index.js')) && existsSync(join(REPO, 'client.js'))) {
+    const stats = verifyBundle()
+    console.log(`prepare OK (prebuilt index.js=${stats.hostBytes}B, client.js=${stats.clientBytes}B)`)
+    return
+  }
+  throw new Error('Cannot build bundle during prepare: esbuild or src/ is missing')
+}
+
 function main() {
   const [command = 'doctor', ...rest] = process.argv.slice(2)
   switch (command) {
+    case 'prepare':
+      runPrepare()
+      break
     case 'verify-bundle': {
       const stats = verifyBundle({ buildIfMissing: true })
       console.log(`verify-bundle OK (index.js=${stats.hostBytes}B, client.js=${stats.clientBytes}B)`)
@@ -361,7 +383,7 @@ function main() {
       runInstall(rest)
       break
     default:
-      console.error(`Unknown setup command "${command}". Usage: setup.mjs <verify-bundle|doctor|install|pack>`)
+      console.error(`Unknown setup command "${command}". Usage: setup.mjs <prepare|verify-bundle|doctor|install|pack>`)
       process.exit(2)
   }
 }

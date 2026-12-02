@@ -445,10 +445,13 @@ describe('locale dictionaries', () => {
     expect(en['acpHoverLabel']).toContain('{label}')
   })
 
-  it('declares the plugin detail document that exists on disk', () => {
+  it('declares plugin detail documents that exist on disk', () => {
     const en = JSON.parse(readFileSync(join(process.cwd(), 'locale/en.json'), 'utf8')) as { meta?: { detail?: string } }
+    const zh = JSON.parse(readFileSync(join(process.cwd(), 'locale/zh.json'), 'utf8')) as { meta?: { detail?: string } }
     expect(en.meta?.detail).toBe('docs/DETAIL.md')
+    expect(zh.meta?.detail).toBe('docs/DETAIL.zh.md')
     expect(existsSync(join(process.cwd(), String(en.meta?.detail)))).toBe(true)
+    expect(existsSync(join(process.cwd(), String(zh.meta?.detail)))).toBe(true)
   })
 })
 

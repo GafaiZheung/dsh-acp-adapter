@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Backend Setup & Troubleshooting Guide
+    url: https://github.com/GafaiZheung/dsh-acp-adapter/blob/main/docs/backend-setup.md
+    about: Check installation, authentication, PATH, and ACP error code solutions before filing an issue.

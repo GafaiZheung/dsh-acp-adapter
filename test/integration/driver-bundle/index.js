@@ -4,8 +4,7 @@
  * The ordinary headless runner composes no agent-preset roster, so this
  * test-only plugin does what a browser session would do: it creates a session
  * with an ACP preset, mounts that preset's (empty) composition, prompts through
- * the standard agent loop, and asserts the DSH-side facts from
- * `docs/dsh-acp-wiring.md` §2.7 / §14:
+ * the standard agent loop, and asserts the DSH host integration invariants:
  *
  * - empty preset registration + preset roster;
  * - `agent.model.select()` from the bridge's `agent/created` listener;

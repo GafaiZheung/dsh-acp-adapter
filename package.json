@@ -1,8 +1,29 @@
 {
   "name": "@local/dsh-acp-bridge",
   "version": "0.1.0",
-  "private": true,
   "description": "Use external ACP agent CLIs (Codex, Claude Code, Antigravity, OpenCode) as normal DSH sessions.",
+  "license": "MIT",
+  "author": "GafaiZheung",
+  "homepage": "https://github.com/GafaiZheung/dsh-acp-adapter#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/GafaiZheung/dsh-acp-adapter.git"
+  },
+  "bugs": {
+    "url": "https://github.com/GafaiZheung/dsh-acp-adapter/issues"
+  },
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "cordis",
+    "acp",
+    "agent-client-protocol",
+    "codex",
+    "claude-code",
+    "antigravity",
+    "opencode"
+  ],
   "type": "module",
   "exports": {
     ".": "./index.js",
@@ -17,7 +38,9 @@
     "locale/*.json",
     "docs",
     "icon.svg",
-    "README.md"
+    "README.md",
+    "README.zh.md",
+    "LICENSE"
   ],
   "engines": {
     "node": ">=22.0.0",
@@ -42,6 +65,7 @@
     "build:client": "esbuild src/client/index.ts --bundle --platform=browser --format=iife --target=es2022 --outfile=client.js",
     "build": "pnpm run build:host && pnpm run build:client",
     "verify:bundle": "node scripts/setup.mjs verify-bundle",
+    "prepare": "node scripts/setup.mjs prepare",
     "prepack": "pnpm run typecheck && pnpm run build && pnpm run verify:bundle",
     "setup": "node scripts/setup.mjs",
     "doctor": "node scripts/setup.mjs doctor",
