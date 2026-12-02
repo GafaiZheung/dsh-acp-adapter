@@ -2,9 +2,11 @@
  * Kind-aware native DSH `tool.call.toolview` router with ErrorBoundary protection.
  *
  * Maps ACP tool calls & results onto DSH's native `bash`, `apply_patch`,
- * `edit`, `write`, `read`, `glob`, `web_fetch`, `ask_user_question`, or generic
- * rows, and guarantees graceful fallback to semantic lightweight cards whenever
- * a native slot entry is missing or throws.
+ * `edit`, `write`, `read`, `grep`, `glob`, `web_fetch`, `web_search`,
+ * `ask_user_question`, or generic `DetailsRow`, preserving the exact `ToolArgs`
+ * (`PartialArguments`) and `ToolCallBlock` wire contracts expected by DSH
+ * `0.2.2-rc.5`. Guarantees graceful fallback to semantic lightweight cards
+ * whenever a native slot entry is missing or throws.
  */
 import type { ClientContextLike, SlotProps } from '../index'
 import type { NativeSlotEntry } from '../host-compat/permission-slot-bridge'
@@ -13,11 +15,12 @@ import type { ReactBoundaryRuntime } from '../host-compat/error-boundary'
 import { parseDisplayQuestions } from '../../shared/question-model'
 import {
   extractKindMetadata,
+  extractPathFromTitle,
   inferLanguageFromPath,
   inferToolKind,
   safeParseJsonRecord,
 } from '../../shared/tool-presentation'
-import type { AcpToolDetails, NormalizedAcpToolKind } from '../../shared/tool-presentation'
+import type { AcpToolDetails, AcpToolFileDiff, NormalizedAcpToolKind } from '../../shared/tool-presentation'
 import {
   renderDiffFallback,
   renderGenericFallback,
@@ -29,9 +32,11 @@ import {
 } from './fallback-cards'
 
 export interface ToolCardBlock {
+  name?: string
+  phase?: string
   argsRaw?: string
   args?: Record<string, unknown>
-  call?: { argsRaw?: string; args?: Record<string, unknown> }
+  call?: { name?: string; argsRaw?: string; args?: Record<string, unknown> }
   kind?: string
   content?: readonly { type: string; text?: string }[]
   isError?: boolean
@@ -60,6 +65,10 @@ function parse(text: unknown): Record<string, unknown> | undefined {
   try { return record(JSON.parse(text)) } catch { return undefined }
 }
 
+function positiveInt(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 1 ? value : undefined
+}
+
 function nativeEntry(ctx: ClientContextLike, key: string): NativeSlotEntry | undefined {
   return ctx.slots.entries?.(TOOL_VIEW_SLOT).find(entry =>
     entry.options.key === key && entry.locale === 'conversation' && entry.children === undefined && entry.store === undefined)
@@ -73,24 +82,53 @@ function findFirstNativeEntry(ctx: ClientContextLike, keys: readonly string[]): 
   return undefined
 }
 
-function createArgsView(obj: Record<string, unknown>): Record<string, unknown> {
+/**
+ * Full DSH `ToolArgs` (`PartialArguments`) adapter over a materialized JSON
+ * object. DSH's `toolRowModel`, `argumentSummary`, `patchSummary`, `BashRow`,
+ * `FileMutationRow`, `ReadRow`, `SearchRow`, `WebRow`, and `DetailsRow` all
+ * read arguments through this interface (`text`, `textPrefix`, `complete`,
+ * `has`, `stringLength`, `stringExceeds`, `value`, `keys`, `closed`).
+ */
+export function createArgsView(obj: Record<string, unknown>): Record<string, unknown> {
+  const keys = Object.keys(obj)
+  const has = (k: string): boolean => Object.hasOwn(obj, k) && obj[k] !== undefined
+  const text = (k: string): string | undefined => (has(k) && typeof obj[k] === 'string' ? obj[k] as string : undefined)
+  const value = (k: string): unknown => (has(k) && typeof obj[k] !== 'string' ? obj[k] : undefined)
   return {
-    has: (k: string) => Object.hasOwn(obj, k) && obj[k] !== undefined,
-    complete: (k: string) => Object.hasOwn(obj, k) && obj[k] !== undefined,
-    stringLength: (k: string) => (typeof obj[k] === 'string' ? (obj[k] as string).length : 0),
+    isSealed: true,
+    invalid: false,
+    closed: () => true,
+    keys: () => keys,
+    has,
+    complete: has,
+    text,
+    textPrefix: (k: string, maxLength: number): string | undefined => {
+      const str = text(k)
+      return str === undefined ? undefined : str.slice(0, Math.max(0, Math.floor(maxLength)))
+    },
+    stringLength: (k: string): number | undefined => {
+      const str = text(k)
+      return str === undefined ? undefined : str.length
+    },
+    stringExceeds: (k: string, maxLength: number): boolean => {
+      const str = text(k)
+      return str !== undefined && str.length > Math.max(0, Math.floor(maxLength))
+    },
+    value,
   }
 }
 
-function withArguments(
+function adaptBlock(
   block: ToolCardBlock,
-  argsRaw: string,
+  toolName: string,
+  argsObj: Record<string, unknown>,
   extra?: {
-    readonly argsObj?: Record<string, unknown>
     readonly content?: readonly { type: string; text?: string }[]
     readonly meta?: unknown
   },
 ): ToolCardBlock {
-  const argsView = extra?.argsObj === undefined ? undefined : createArgsView(extra.argsObj)
+  const argsRaw = JSON.stringify(argsObj)
+  const argsView = createArgsView(argsObj)
   const contentProp = extra?.content === undefined ? {} : { content: extra.content }
   const metaProp = extra?.meta === undefined ? {} : { meta: extra.meta }
   if (block.kind === 'tool-result') {
@@ -98,20 +136,46 @@ function withArguments(
       ...block,
       ...contentProp,
       ...metaProp,
-      call: { ...block.call, argsRaw, ...(argsView === undefined ? {} : { args: argsView }) },
+      args: argsView,
+      call: {
+        ...block.call,
+        name: toolName,
+        argsRaw,
+      },
     }
   }
   return {
     ...block,
     ...contentProp,
     ...metaProp,
+    name: toolName,
     argsRaw,
-    ...(argsView === undefined ? {} : { args: argsView }),
+    args: argsView,
   }
 }
 
+/** Synthesize a valid `dsh-fs-patch` header so `FileMutationRow` renders file links for multi-file diffs. */
+function synthesizeApplyPatchInput(diffs: readonly AcpToolFileDiff[]): string {
+  const lines = ['*** Begin Patch']
+  for (const diff of diffs) {
+    if (diff.oldText === null) {
+      lines.push(`*** Add File: ${diff.path}`)
+      const first = diff.newText.split(/\r?\n/u)[0] ?? ''
+      lines.push(`+${first}`)
+    } else {
+      lines.push(`*** Update File: ${diff.path}`)
+      lines.push('@@')
+      const oldFirst = diff.oldText.split(/\r?\n/u)[0] ?? ''
+      const newFirst = diff.newText.split(/\r?\n/u)[0] ?? ''
+      if (oldFirst !== '') lines.push(`-${oldFirst}`)
+      lines.push(`+${newFirst}`)
+    }
+  }
+  lines.push('*** End Patch')
+  return lines.join('\n')
+}
+
 function extractDetails(
-  block: ToolCardBlock,
   title: string,
   kind: NormalizedAcpToolKind,
   rawInput: unknown,
@@ -137,6 +201,26 @@ function extractDetails(
   }
 }
 
+function resolveGenericRoute(
+  ctx: ClientContextLike,
+  block: ToolCardBlock,
+  input: unknown,
+): { readonly key: string; readonly entry: NativeSlotEntry; readonly toolName: string; readonly viewBlock: ToolCardBlock } | undefined {
+  const genericEntry = findFirstNativeEntry(ctx, GENERIC_PROBE_KEYS)
+  if (genericEntry === undefined) return undefined
+  const inputBody = parse(input) ?? (typeof input === 'string' && input !== '' ? { input } : undefined)
+  if (inputBody !== undefined) {
+    return { key: 'generic', entry: genericEntry, toolName: '', viewBlock: adaptBlock(block, '', inputBody) }
+  }
+  const safeArgs = block.args !== undefined && typeof (block.args as { text?: unknown }).text === 'function'
+    ? block.args
+    : createArgsView({})
+  const viewBlock: ToolCardBlock = block.kind === 'tool-result'
+    ? { ...block, args: safeArgs, call: { ...block.call, name: '' } }
+    : { ...block, name: '', args: safeArgs }
+  return { key: 'generic', entry: genericEntry, toolName: '', viewBlock }
+}
+
 function resolveNativeRoute(
   ctx: ClientContextLike,
   props: ToolCardProps,
@@ -151,12 +235,12 @@ function resolveNativeRoute(
 
   if (kind === 'execute') {
     const bashEntry = nativeEntry(ctx, 'bash')
-    const command = details.terminal?.command ?? name
-    if (bashEntry !== undefined && command.trim() !== '') {
-      const description = details.terminal?.description?.trim() ? details.terminal.description : name
-      const argsObj = {
+    const command = (details.terminal?.command ?? name).trim()
+    if (bashEntry !== undefined && command !== '') {
+      const description = (details.terminal?.description?.trim() ? details.terminal.description : name).trim() || command
+      const argsObj: Record<string, unknown> = {
         command,
-        description: description.trim() !== '' ? description : command,
+        description,
         ...(details.terminal?.cwd === undefined ? {} : { workdir: details.terminal.cwd }),
       }
       let formattedOutput = visibleOutput
@@ -165,91 +249,126 @@ function resolveNativeRoute(
       } else if (details.terminal?.signal !== undefined && !/\[killed by signal:/u.test(formattedOutput)) {
         formattedOutput += `${formattedOutput === '' ? '' : '\n'}[killed by signal: ${details.terminal.signal}]`
       }
-      const viewBlock = withArguments(block, JSON.stringify(argsObj), {
-        argsObj,
-        ...(formattedOutput === '' && (block.content?.length ?? 0) === 0 ? {} : { content: [{ type: 'text', text: formattedOutput }] }),
+      const includeContent = (!block.isError && block.kind === 'tool-result') || formattedOutput !== ''
+      const viewBlock = adaptBlock(block, 'bash', argsObj, {
+        ...(includeContent ? { content: [{ type: 'text', text: formattedOutput }] } : {}),
         ...(details.terminal?.cwd === undefined ? {} : { meta: { ...existingMeta, cwd: details.terminal.cwd } }),
       })
       return { key: 'bash', entry: bashEntry, toolName: 'bash', viewBlock }
     }
-    return undefined
+    return resolveGenericRoute(ctx, block, input)
   }
 
   if (kind === 'edit' || kind === 'delete' || kind === 'move') {
     const diffs = details.diffs
     if (diffs !== undefined && diffs.length > 0) {
+      if (diffs.length === 1) {
+        const only = diffs[0]!
+        if (only.oldText === null) {
+          const writeEntry = nativeEntry(ctx, 'write')
+          if (writeEntry !== undefined) {
+            const argsObj = { file_path: only.path, content: only.newText }
+            const viewBlock = adaptBlock(block, 'write', argsObj, {
+              meta: { ...existingMeta, path: only.path, diffs: [{ path: only.path, oldText: only.oldText, newText: only.newText }] },
+            })
+            return { key: 'write', entry: writeEntry, toolName: 'write', viewBlock }
+          }
+        } else {
+          const editEntry = nativeEntry(ctx, 'edit')
+          if (editEntry !== undefined) {
+            const argsObj = { file_path: only.path, old_string: only.oldText, new_string: only.newText }
+            const viewBlock = adaptBlock(block, 'edit', argsObj, {
+              meta: { ...existingMeta, path: only.path, diffs: [{ path: only.path, oldText: only.oldText, newText: only.newText }] },
+            })
+            return { key: 'edit', entry: editEntry, toolName: 'edit', viewBlock }
+          }
+        }
+      }
       const patchEntry = nativeEntry(ctx, 'apply_patch')
       if (patchEntry !== undefined) {
-        const argsObj = { patch: '' }
-        const viewBlock = withArguments(block, JSON.stringify(argsObj), {
-          argsObj,
+        const argsObj = { input: synthesizeApplyPatchInput(diffs) }
+        const viewBlock = adaptBlock(block, 'apply_patch', argsObj, {
           meta: { ...existingMeta, diffs: diffs.map(d => ({ path: d.path, oldText: d.oldText, newText: d.newText })) },
         })
         return { key: 'apply_patch', entry: patchEntry, toolName: 'apply_patch', viewBlock }
       }
     }
     const parsedIn = safeParseJsonRecord(input)
-    if (parsedIn !== undefined) {
-      const filePath = typeof parsedIn['file_path'] === 'string' ? parsedIn['file_path'] : typeof parsedIn['path'] === 'string' ? parsedIn['path'] : undefined
-      if (filePath !== undefined && typeof parsedIn['old_string'] === 'string' && typeof parsedIn['new_string'] === 'string') {
+    const filePath = (typeof parsedIn?.['file_path'] === 'string' && parsedIn['file_path'].trim() !== '' ? parsedIn['file_path'] : undefined)
+      ?? (typeof parsedIn?.['filePath'] === 'string' && parsedIn['filePath'].trim() !== '' ? parsedIn['filePath'] : undefined)
+      ?? (typeof parsedIn?.['path'] === 'string' && parsedIn['path'].trim() !== '' ? parsedIn['path'] : undefined)
+      ?? details.locations?.[0]?.path
+      ?? extractPathFromTitle(name)
+    if (filePath !== undefined) {
+      if (typeof parsedIn?.['old_string'] === 'string' && typeof parsedIn['new_string'] === 'string') {
         const editEntry = nativeEntry(ctx, 'edit')
         if (editEntry !== undefined) {
           const argsObj = { file_path: filePath, old_string: parsedIn['old_string'], new_string: parsedIn['new_string'] }
-          return { key: 'edit', entry: editEntry, toolName: 'edit', viewBlock: withArguments(block, JSON.stringify(argsObj), { argsObj }) }
+          return { key: 'edit', entry: editEntry, toolName: 'edit', viewBlock: adaptBlock(block, 'edit', argsObj) }
         }
       }
-      if (filePath !== undefined && typeof parsedIn['content'] === 'string') {
+      if (typeof parsedIn?.['content'] === 'string') {
         const writeEntry = nativeEntry(ctx, 'write')
         if (writeEntry !== undefined) {
           const argsObj = { file_path: filePath, content: parsedIn['content'] }
-          return { key: 'write', entry: writeEntry, toolName: 'write', viewBlock: withArguments(block, JSON.stringify(argsObj), { argsObj }) }
+          return { key: 'write', entry: writeEntry, toolName: 'write', viewBlock: adaptBlock(block, 'write', argsObj) }
         }
       }
+      const editEntry = nativeEntry(ctx, 'edit')
+      if (editEntry !== undefined) {
+        const argsObj = { file_path: filePath }
+        return { key: 'edit', entry: editEntry, toolName: 'edit', viewBlock: adaptBlock(block, 'edit', argsObj) }
+      }
     }
-    return undefined
+    return resolveGenericRoute(ctx, block, input)
   }
 
   if (kind === 'read') {
     const readEntry = nativeEntry(ctx, 'read')
-    const filePath = details.read?.path ?? details.locations?.[0]?.path
-    if (readEntry !== undefined && block.kind === 'tool-result' && filePath !== undefined && visibleOutput !== '') {
-      const offset = Math.max(1, details.read?.offset ?? 1)
-      const split = visibleOutput.split(/\r?\n/u)
-      const lines = split.map((text, index) => ({ number: offset + index, text }))
-      const lang = details.read?.lang ?? inferLanguageFromPath(filePath)
-      const argsObj = {
+    const filePath = details.read?.path ?? details.locations?.[0]?.path ?? extractPathFromTitle(name)
+    if (readEntry !== undefined && filePath !== undefined) {
+      const offset = positiveInt(details.read?.offset)
+      const limit = positiveInt(details.read?.limit)
+      const argsObj: Record<string, unknown> = {
         file_path: filePath,
-        ...(details.read?.offset === undefined ? {} : { offset: details.read.offset }),
-        ...(details.read?.limit === undefined ? {} : { limit: details.read.limit }),
+        ...(offset === undefined ? {} : { offset }),
+        ...(limit === undefined ? {} : { limit }),
       }
-      const wrappedText = `<path>${filePath}</path>\n<type>file</type>\n<content>\n${visibleOutput}\n</content>`
-      const viewBlock = withArguments(block, JSON.stringify(argsObj), {
-        argsObj,
-        content: [{ type: 'text', text: wrappedText }],
-        meta: {
-          ...existingMeta,
-          path: filePath,
-          offset,
-          lines,
-          totalLines: offset + lines.length - 1,
-          ...(lang === undefined ? {} : { lang }),
-        },
-      })
-      return { key: 'read', entry: readEntry, toolName: 'read', viewBlock }
+      if (block.kind === 'tool-result' && visibleOutput !== '') {
+        const lineOffset = offset ?? 1
+        const split = visibleOutput.split(/\r?\n/u)
+        const lines = split.map((text, index) => ({ number: lineOffset + index, text }))
+        const lang = details.read?.lang ?? inferLanguageFromPath(filePath)
+        const wrappedText = `<path>${filePath}</path>\n<type>file</type>\n<content>\n${visibleOutput}\n</content>`
+        const viewBlock = adaptBlock(block, 'read', argsObj, {
+          content: [{ type: 'text', text: wrappedText }],
+          meta: {
+            ...existingMeta,
+            path: filePath,
+            offset: lineOffset,
+            lines,
+            totalLines: lineOffset + lines.length - 1,
+            ...(lang === undefined ? {} : { lang }),
+          },
+        })
+        return { key: 'read', entry: readEntry, toolName: 'read', viewBlock }
+      }
+      return { key: 'read', entry: readEntry, toolName: 'read', viewBlock: adaptBlock(block, 'read', argsObj) }
     }
-    return undefined
+    return resolveGenericRoute(ctx, block, input)
   }
 
   if (kind === 'search') {
+    const pattern = (details.search?.pattern ?? name).trim()
+    const path = details.search?.path?.trim()
     if (details.search?.shape === 'paths' && details.search.paths !== undefined) {
       const globEntry = nativeEntry(ctx, 'glob')
-      if (globEntry !== undefined) {
-        const argsObj = {
-          pattern: details.search.pattern ?? name,
-          ...(details.search.path === undefined ? {} : { path: details.search.path }),
+      if (globEntry !== undefined && pattern !== '') {
+        const argsObj: Record<string, unknown> = {
+          pattern,
+          ...(path === undefined || path === '' ? {} : { path }),
         }
-        const viewBlock = withArguments(block, JSON.stringify(argsObj), {
-          argsObj,
+        const viewBlock = adaptBlock(block, 'glob', argsObj, {
           meta: {
             ...existingMeta,
             shape: 'paths',
@@ -261,7 +380,21 @@ function resolveNativeRoute(
         return { key: 'glob', entry: globEntry, toolName: 'glob', viewBlock }
       }
     }
-    return undefined
+    if (pattern !== '') {
+      const preferGlob = details.search?.shape === 'paths'
+      const primaryKey = preferGlob ? 'glob' : 'grep'
+      const secondaryKey = preferGlob ? 'grep' : 'glob'
+      const entry = nativeEntry(ctx, primaryKey) ?? nativeEntry(ctx, secondaryKey)
+      if (entry !== undefined) {
+        const key = entry.options.key === 'glob' ? 'glob' : 'grep'
+        const argsObj: Record<string, unknown> = {
+          pattern,
+          ...(path === undefined || path === '' ? {} : { path }),
+        }
+        return { key, entry, toolName: key, viewBlock: adaptBlock(block, key, argsObj) }
+      }
+    }
+    return resolveGenericRoute(ctx, block, input)
   }
 
   if (kind === 'fetch') {
@@ -269,48 +402,51 @@ function resolveNativeRoute(
       const fetchEntry = nativeEntry(ctx, 'web_fetch')
       if (fetchEntry !== undefined) {
         const argsObj = { url: details.web.url }
-        const viewBlock = withArguments(block, JSON.stringify(argsObj), {
-          argsObj,
-          meta: {
-            ...existingMeta,
-            url: details.web.url,
-            statusCode: details.web.statusCode ?? 200,
-            truncated: false,
-          },
-        })
+        const viewBlock = adaptBlock(block, 'web_fetch', argsObj, block.kind === 'tool-result'
+          ? {
+            meta: {
+              ...existingMeta,
+              url: details.web.url,
+              statusCode: details.web.statusCode ?? 200,
+              truncated: false,
+            },
+          }
+          : undefined)
         return { key: 'web_fetch', entry: fetchEntry, toolName: 'web_fetch', viewBlock }
       }
     }
-    return undefined
+    if (details.web?.mode === 'search' && details.web.query !== undefined && details.web.query.trim() !== '') {
+      const searchEntry = nativeEntry(ctx, 'web_search')
+      if (searchEntry !== undefined) {
+        const argsObj = { queries: [details.web.query.trim()] }
+        return { key: 'web_search', entry: searchEntry, toolName: 'web_search', viewBlock: adaptBlock(block, 'web_search', argsObj) }
+      }
+    }
+    return resolveGenericRoute(ctx, block, input)
   }
 
   if (kind === 'question') {
-    const questionEntry = nativeEntry(ctx, 'ask_user_question') ?? findFirstNativeEntry(ctx, GENERIC_PROBE_KEYS)
+    const askEntry = nativeEntry(ctx, 'ask_user_question')
+    const questionEntry = askEntry ?? findFirstNativeEntry(ctx, GENERIC_PROBE_KEYS)
     if (questionEntry === undefined) return undefined
+    const isAsk = questionEntry === askEntry
+    const toolName = isAsk ? 'ask_user_question' : ''
     const question = parseDisplayQuestions(input)
-    const inputBody = question?.args ?? parse(input) ?? (typeof input === 'string' && input !== '' ? { input } : undefined)
-    const viewBlock = inputBody === undefined ? block : withArguments(block, JSON.stringify(inputBody))
+    const inputBody = question?.args ?? parse(input) ?? (typeof input === 'string' && input !== '' ? { input } : {})
     const label = (k: string, fb: string) => props.t?.(k) ?? fb
     const verdict = visibleOutput === 'accept' ? label('acpQuestionAnswered', 'Answered')
       : visibleOutput === 'decline' ? label('acpQuestionDeclined', 'Declined')
         : visibleOutput === 'cancel' ? label('acpQuestionClosed', 'Closed') : visibleOutput
-    const content = verdict !== visibleOutput ? [{ type: 'text', text: verdict }] : viewBlock.content
+    const contentOverride = verdict !== visibleOutput ? { content: [{ type: 'text', text: verdict }] } : undefined
     return {
-      key: questionEntry === nativeEntry(ctx, 'ask_user_question') ? 'ask_user_question' : 'generic',
+      key: isAsk ? 'ask_user_question' : 'generic',
       entry: questionEntry,
-      toolName: questionEntry.options.key === 'ask_user_question' ? 'ask_user_question' : '',
-      viewBlock: { ...viewBlock, content },
+      toolName,
+      viewBlock: adaptBlock(block, toolName, inputBody, contentOverride),
     }
   }
 
-  // Generic / other / think / switch_mode
-  const genericEntry = findFirstNativeEntry(ctx, GENERIC_PROBE_KEYS)
-  if (genericEntry !== undefined) {
-    const inputBody = parse(input) ?? (typeof input === 'string' && input !== '' ? { input } : undefined)
-    const viewBlock = inputBody === undefined ? block : withArguments(block, JSON.stringify(inputBody))
-    return { key: 'generic', entry: genericEntry, toolName: '', viewBlock }
-  }
-  return undefined
+  return resolveGenericRoute(ctx, block, input)
 }
 
 export function createKindAwareToolCard(React: ReactToolViewRuntime, ctx: ClientContextLike) {
@@ -345,7 +481,7 @@ export function createKindAwareToolCard(React: ReactToolViewRuntime, ctx: Client
       rawInput: input,
       hasDiffs: (rawMetaDetails?.diffs?.length ?? 0) > 0,
     })
-    const details = extractDetails(block, name, kind, input, rawMetaDetails)
+    const details = extractDetails(name, kind, input, rawMetaDetails)
     const parsedQuestion = kind === 'question' ? parseDisplayQuestions(input) : undefined
 
     const renderFallback = (): unknown => {
@@ -391,7 +527,8 @@ export function createKindAwareToolCard(React: ReactToolViewRuntime, ctx: Client
           return nativeLocale(key, params)
         },
       }
-      return renderWithErrorBoundary(React, routed.entry.component, nativeProps, renderFallback, props.callId ?? name)
+      const resetKey = `${props.callId ?? name}:${routed.key}:${block.kind ?? 'running'}`
+      return renderWithErrorBoundary(React, routed.entry.component, nativeProps, renderFallback, resetKey)
     }
 
     return renderFallback()

@@ -20,6 +20,7 @@ import { mountModelDirectoryBridge } from './host-compat/model-directory-bridge'
 import type { CallResult, ModelChoice, ModelDirectory, ModelState, Observable, Selection } from './host-compat/model-directory-bridge'
 import { mountPermissionSlotBridge } from './host-compat/permission-slot-bridge'
 import type { NativeSlotEntry } from './host-compat/permission-slot-bridge'
+import type { DshUiPrimitives } from './host-compat/ui-primitives'
 import type { ClientContextLike } from './index'
 
 export type { NativeSlotEntry }
@@ -57,6 +58,7 @@ export interface ComposerContext {
 
 type ReactFace = ReactBoundaryRuntime & {
   useSyncExternalStore<T>(subscribe: Observable<T>['subscribe'], getSnapshot: () => T): T
+  useState?<T>(initial: T | (() => T)): [T, (next: T | ((prev: T) => T)) => void]
 }
 
 type Route = { backend: string; label: string }
@@ -416,7 +418,12 @@ export class ComposerState {
   }
 }
 
-export function registerComposerControls(ctx: ClientContextLike & ComposerContext, React: ReactFace, locale: string): void {
+export function registerComposerControls(
+  ctx: ClientContextLike & ComposerContext,
+  React: ReactFace,
+  locale: string,
+  primitives?: DshUiPrimitives,
+): void {
   const remote = ctx.remote[composerNamespace]
   const states = new WeakMap<Binding, ComposerState>()
   const lifetime = new AbortController()
@@ -439,8 +446,8 @@ export function registerComposerControls(ctx: ClientContextLike & ComposerContex
   mountPermissionSlotBridge(ctx, React, locale, stateFor)
 
   const boundTranslate = ctx.locale.bind?.(locale)
-  const StatusDock = createStatusDock(React, boundTranslate)
-  const HeaderPill = createHeaderPill(React, boundTranslate)
+  const StatusDock = createStatusDock(React, boundTranslate, primitives)
+  const HeaderPill = createHeaderPill(React, boundTranslate, primitives)
   const h = React.createElement
 
   ctx.slots.inject(DOCK_SLOT, () => ctx.slots.register({

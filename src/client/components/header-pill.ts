@@ -1,11 +1,14 @@
 /**
- * Compact header session utility pill (`conversation.session.header.utilities`).
+ * Compact header session utility control (`conversation.session.header.utilities`).
  *
- * Shows current ACP backend + connection dot and opens a lightweight native
- * `<details>` control panel (restart, fresh session, pause/resume, refresh
- * options, copy diagnostics). Completely hidden on non-ACP sessions.
+ * Uses DSH's baseline `@deepseek-ai/dsh-client-ui-primitives` (`Menu`, `Button`,
+ * `StateDot`, `Tooltip`, and native icons) so the trigger and translucent menu
+ * match DSH's session header chrome in both light and dark themes. Falls back
+ * to a token-styled native `<details>` popover in minimal environments without
+ * host primitives. Completely hidden on non-ACP sessions.
  */
 import type { ComposerActionKind, ComposerSessionState, ComposerSettings } from '../../composer-contract'
+import type { DshMenuEntry, DshStateDotState, DshUiPrimitives } from '../host-compat/ui-primitives'
 import type { SlotProps } from '../index'
 import type { DockReactLike } from './status-dock'
 
@@ -14,6 +17,7 @@ export interface HeaderStoreLike {
   getSnapshot(): {
     readonly route?: { readonly backend: string; readonly label: string }
     readonly settings?: ComposerSettings
+    readonly model?: { readonly status?: string; readonly error?: string | null }
     readonly sessionState?: ComposerSessionState
   }
   load(fresh?: boolean): Promise<unknown>
@@ -29,58 +33,166 @@ export interface HeaderPillProps extends SlotProps {
 const noSubscribe = () => () => {}
 const emptySnapshot = (): ReturnType<HeaderStoreLike['getSnapshot']> => ({})
 
-const actionBtnStyle = {
-  border: '1px solid rgba(127,127,127,0.3)',
-  background: 'transparent',
-  color: 'inherit',
-  borderRadius: 6,
-  padding: '4px 8px',
-  fontSize: 12,
-  textAlign: 'left' as const,
-  cursor: 'pointer',
+function dotStateFor(phase: string): DshStateDotState {
+  if (phase === 'session_ready') return 'done'
+  if (phase === 'connecting' || phase === 'handshaked') return 'ongoing'
+  if (phase === 'paused') return 'warning'
+  if (phase === 'error') return 'error'
+  return 'idle'
 }
 
-export function createHeaderPill(React: DockReactLike, defaultTranslate?: (key: string, params?: Record<string, string | number>) => string) {
+function fallbackDotColor(state: DshStateDotState): string {
+  switch (state) {
+    case 'done': return 'var(--dsw-alias-state-success-primary, #22c55e)'
+    case 'ongoing': return 'var(--dsw-alias-state-business-primary, #3b82f6)'
+    case 'warning': return 'var(--dsw-alias-state-warn-primary, #f59e0b)'
+    case 'error': return 'var(--dsw-alias-state-error-primary, #ef4444)'
+    case 'idle': return 'var(--dsw-alias-state-idle-primary, #94a3b8)'
+  }
+}
+
+export function createHeaderPill(
+  React: DockReactLike,
+  defaultTranslate?: (key: string, params?: Record<string, string | number>) => string,
+  primitives?: DshUiPrimitives,
+) {
   const h = React.createElement
+  const useNativeMenu = primitives?.Menu !== undefined
+    && primitives.Button !== undefined
+    && typeof React.useState === 'function'
+
   return function AcpHeaderPill(props: HeaderPillProps): unknown {
     const store = props.store
     const snap = React.useSyncExternalStore(store?.subscribe ?? noSubscribe, store?.getSnapshot ?? emptySnapshot)
+    const openState = useNativeMenu ? React.useState!(false) : undefined
     if (snap.route === undefined || store === undefined) return null
 
     const t = props.t ?? props.tLocale ?? defaultTranslate
     const tr = (key: string, fallback: string) => t?.(key) ?? fallback
     const session = snap.sessionState
     const paused = snap.settings?.paused === true || session?.paused === true
-    const phase = paused ? 'paused' : session?.connectionPhase ?? 'detached'
-    const dotColor = phase === 'session_ready' ? '#22c55e'
-      : phase === 'connecting' || phase === 'handshaked' ? '#3b82f6'
-        : phase === 'paused' ? '#f59e0b'
-          : '#94a3b8'
+    const hasError = snap.settings?.problem !== undefined || snap.model?.status === 'error'
+    const phase = paused ? 'paused' : hasError ? 'error' : session?.connectionPhase ?? 'detached'
+    const dotState = dotStateFor(phase)
 
     const phaseLabel = phase === 'session_ready' ? tr('acpPhaseReady', 'Ready')
       : phase === 'connecting' || phase === 'handshaked' ? tr('acpPhaseConnecting', 'Connecting')
         : phase === 'paused' ? tr('acpStatusPaused', 'Paused')
-          : tr('acpPhaseIdle', 'Idle')
+          : phase === 'error' ? tr('acpStatusFailed', 'Startup failed')
+            : tr('acpPhaseIdle', 'Idle')
+
+    const statusMeta = [
+      phaseLabel,
+      session?.processId === undefined ? undefined : `PID ${String(session.processId)}`,
+      session?.acpSessionId === undefined ? undefined : session.acpSessionId.slice(0, 8),
+    ].filter(Boolean).join(' · ')
+    const tooltipLabel = `${snap.route.label} · ${phaseLabel}`
+
+    const runMenuAction = (id: string): void => {
+      switch (id) {
+        case 'resume':
+        case 'pause':
+        case 'restart':
+        case 'restart_fresh':
+          void store.runAction(id)
+          break
+        case 'refresh':
+          void store.load(true)
+          break
+        case 'diagnostics':
+          void store.copyDiagnostics()
+          break
+      }
+    }
+
+    if (useNativeMenu && openState !== undefined) {
+      const [open, setOpen] = openState
+      const Menu = primitives.Menu
+      const Button = primitives.Button
+      const StateDot = primitives.StateDot
+      const Tooltip = primitives.Tooltip
+      const ChevronDown = primitives.IconChevronDownOutlineRegular
+      const iconOf = (Icon: unknown) => (Icon === undefined ? undefined : h(Icon, { size: 14 }))
+
+      const items: DshMenuEntry[] = [
+        { type: 'label', id: 'status', text: statusMeta },
+        { type: 'separator', id: 'sep-status' },
+        paused
+          ? { id: 'resume', label: tr('acpActionResume', 'Resume'), icon: iconOf(primitives.IconPlayOutlineRegular) }
+          : { id: 'pause', label: tr('acpActionPause', 'Pause'), icon: iconOf(primitives.IconPauseOutlineRegular) },
+        { id: 'restart', label: tr('acpActionRestart', 'Restart CLI'), icon: iconOf(primitives.IconRefreshOutlineRegular) },
+        { id: 'restart_fresh', label: tr('acpActionRestartFresh', 'New ACP context'), icon: iconOf(primitives.IconNewChatOutlineRegular) },
+        { id: 'refresh', label: tr('acpActionRefresh', 'Refresh options'), icon: iconOf(primitives.IconRefreshOutlineRegular) },
+        { type: 'separator', id: 'sep-diag' },
+        { id: 'diagnostics', label: tr('acpCopyDiagnostics', 'Copy diagnostics'), icon: iconOf(primitives.IconCopyOutlineRegular) },
+      ]
+
+      const dot = StateDot !== undefined
+        ? h(StateDot, { state: dotState, size: dotState === 'ongoing' ? 12 : 10 })
+        : h('span', { className: 'acp-header-dot', style: { background: fallbackDotColor(dotState) }, 'aria-hidden': true })
+
+      const trigger = h(Button, {
+        size: 'sm',
+        variant: 'ghost',
+        className: 'acp-header-trigger',
+        'aria-label': tooltipLabel,
+        'aria-haspopup': 'menu',
+        'aria-expanded': open,
+        'data-acp-backend': snap.route.backend,
+        'data-acp-phase': phase,
+        onClick: () => { setOpen(prev => !prev) },
+      },
+        dot,
+        h('span', { className: 'acp-header-label' }, snap.route.label),
+        ChevronDown !== undefined ? h(ChevronDown, { size: 12, className: 'acp-header-chevron', 'aria-hidden': true }) : null,
+      )
+
+      const anchor = Tooltip !== undefined
+        ? h(Tooltip, { label: tooltipLabel, side: 'bottom', portal: true, disabled: open }, trigger)
+        : trigger
+
+      return h(Menu, {
+        open,
+        onClose: () => { setOpen(false) },
+        portal: true,
+        autoFocus: true,
+        dense: true,
+        align: 'end',
+        side: 'bottom',
+        className: 'acp-header-menu-anchor',
+        listClassName: 'acp-header-menu-list',
+        items,
+        onSelect: (id: string) => {
+          setOpen(false)
+          runMenuAction(id)
+        },
+        anchor,
+      })
+    }
+
+    const closeOnClick = (action: () => void) => (event?: { currentTarget?: { closest?: (sel: string) => { removeAttribute(name: string): void } | null } }) => {
+      event?.currentTarget?.closest?.('details')?.removeAttribute('open')
+      action()
+    }
 
     return h('details', {
       className: 'acp-header-pill',
       'data-acp-backend': snap.route.backend,
       'data-acp-phase': phase,
     },
-      h('summary', { className: 'acp-header-pill-summary', title: `${snap.route.label} · ${phaseLabel}` },
-        h('span', { className: 'acp-header-dot', style: { background: dotColor }, 'aria-hidden': true }),
-        h('span', null, snap.route.label),
+      h('summary', { className: 'acp-header-pill-summary', title: tooltipLabel },
+        h('span', { className: 'acp-header-dot', style: { background: fallbackDotColor(dotState) }, 'aria-hidden': true }),
+        h('span', { className: 'acp-header-label' }, snap.route.label),
       ),
-      h('div', { className: 'acp-header-menu' },
-        h('div', { style: { fontSize: 11, opacity: 0.78, marginBottom: 4 } },
-          `${phaseLabel}${session?.processId ? ` · PID ${String(session.processId)}` : ''}${session?.acpSessionId ? ` · ${session.acpSessionId.slice(0, 8)}` : ''}`),
+      h('div', { className: 'acp-header-menu', role: 'menu' },
+        h('div', { className: 'acp-header-menu-meta' }, statusMeta),
         paused
-          ? h('button', { key: 'resume', type: 'button', style: actionBtnStyle, onClick: () => { void store.runAction('resume') } }, tr('acpActionResume', 'Resume'))
-          : h('button', { key: 'pause', type: 'button', style: actionBtnStyle, onClick: () => { void store.runAction('pause') } }, tr('acpActionPause', 'Pause')),
-        h('button', { key: 'restart', type: 'button', style: actionBtnStyle, onClick: () => { void store.runAction('restart') } }, tr('acpActionRestart', 'Restart CLI')),
-        h('button', { key: 'fresh', type: 'button', style: actionBtnStyle, onClick: () => { void store.runAction('restart_fresh') } }, tr('acpActionRestartFresh', 'New ACP context')),
-        h('button', { key: 'refresh', type: 'button', style: actionBtnStyle, onClick: () => { void store.load(true) } }, tr('acpActionRefresh', 'Refresh options')),
-        h('button', { key: 'diag', type: 'button', style: actionBtnStyle, onClick: () => { void store.copyDiagnostics() } }, tr('acpCopyDiagnostics', 'Copy diagnostics')),
+          ? h('button', { key: 'resume', type: 'button', role: 'menuitem', className: 'acp-header-menu-item', onClick: closeOnClick(() => runMenuAction('resume')) }, tr('acpActionResume', 'Resume'))
+          : h('button', { key: 'pause', type: 'button', role: 'menuitem', className: 'acp-header-menu-item', onClick: closeOnClick(() => runMenuAction('pause')) }, tr('acpActionPause', 'Pause')),
+        h('button', { key: 'restart', type: 'button', role: 'menuitem', className: 'acp-header-menu-item', onClick: closeOnClick(() => runMenuAction('restart')) }, tr('acpActionRestart', 'Restart CLI')),
+        h('button', { key: 'fresh', type: 'button', role: 'menuitem', className: 'acp-header-menu-item', onClick: closeOnClick(() => runMenuAction('restart_fresh')) }, tr('acpActionRestartFresh', 'New ACP context')),
+        h('button', { key: 'refresh', type: 'button', role: 'menuitem', className: 'acp-header-menu-item', onClick: closeOnClick(() => runMenuAction('refresh')) }, tr('acpActionRefresh', 'Refresh options')),
+        h('button', { key: 'diag', type: 'button', role: 'menuitem', className: 'acp-header-menu-item', onClick: closeOnClick(() => runMenuAction('diagnostics')) }, tr('acpCopyDiagnostics', 'Copy diagnostics')),
       ),
     )
   }

@@ -71,6 +71,11 @@ export function createErrorBoundaryClass(React: ReactBoundaryRuntime): BoundaryC
   return AcpToolErrorBoundary
 }
 
+function isReactComponentType(value: unknown): boolean {
+  return typeof value === 'function'
+    || (typeof value === 'object' && value !== null && '$$typeof' in value)
+}
+
 /** Render a host native component safely inside an ErrorBoundary when supported. */
 export function renderWithErrorBoundary(
   React: ReactBoundaryRuntime,
@@ -79,7 +84,7 @@ export function renderWithErrorBoundary(
   fallback: (error: unknown) => unknown,
   resetKey?: unknown,
 ): unknown {
-  const Boundary = typeof Component === 'function' ? createErrorBoundaryClass(React) : undefined
+  const Boundary = isReactComponentType(Component) ? createErrorBoundaryClass(React) : undefined
   if (Boundary !== undefined) {
     return React.createElement(
       Boundary,

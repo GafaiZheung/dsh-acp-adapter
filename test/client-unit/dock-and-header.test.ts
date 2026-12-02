@@ -3,16 +3,72 @@ import en from '../../locale/en.json'
 import zh from '../../locale/zh.json'
 import { createStatusDock } from '../../src/client/components/status-dock'
 import { createHeaderPill } from '../../src/client/components/header-pill'
+import type { DshUiPrimitives } from '../../src/client/host-compat/ui-primitives'
 import { withAcpModels } from '../../src/client/host-compat/model-directory-bridge'
 
+interface FakeElement {
+  type: unknown
+  props: Record<string, unknown>
+  children: unknown[]
+}
+
 const fakeReact = {
-  createElement: (type: unknown, props: Record<string, unknown> | null, ...children: unknown[]) => ({ type, props: props ?? {}, children }),
+  createElement: (type: unknown, props: Record<string, unknown> | null, ...children: unknown[]): FakeElement => ({
+    type,
+    props: props ?? {},
+    children,
+  }),
   useSyncExternalStore: <T>(_sub: unknown, read: () => T) => read(),
 }
 
+function createStatefulReact() {
+  let slotValue: unknown
+  let initialized = false
+  return {
+    reset() {
+      slotValue = undefined
+      initialized = false
+    },
+    react: {
+      createElement: fakeReact.createElement,
+      useSyncExternalStore: fakeReact.useSyncExternalStore,
+      useState<T>(initial: T | (() => T)): [T, (next: T | ((prev: T) => T)) => void] {
+        if (!initialized) {
+          slotValue = typeof initial === 'function' ? (initial as () => T)() : initial
+          initialized = true
+        }
+        return [
+          slotValue as T,
+          next => {
+            slotValue = typeof next === 'function' ? (next as (prev: T) => T)(slotValue as T) : next
+          },
+        ]
+      },
+    },
+  }
+}
+
+const fakePrimitives: DshUiPrimitives = {
+  Button: 'DshButton',
+  Menu: 'DshMenu',
+  StateDot: 'DshStateDot',
+  Tooltip: 'DshTooltip',
+  IconChecklistOutlineRegular: 'IconChecklist',
+  IconChevronDownOutlineRegular: 'IconChevronDown',
+  IconChevronUpOutlineRegular: 'IconChevronUp',
+  IconCopyOutlineRegular: 'IconCopy',
+  IconInfoOutlineRegular: 'IconInfo',
+  IconNewChatOutlineRegular: 'IconNewChat',
+  IconPauseOutlineRegular: 'IconPause',
+  IconPlayOutlineRegular: 'IconPlay',
+  IconRefreshOutlineRegular: 'IconRefresh',
+  IconWarningOutlineRegular: 'IconWarning',
+}
+
 describe('AcpStatusDock, AcpHeaderPill, and simultaneous model+effort selection', () => {
-  it('stays hidden when idle without notices or errors, and surfaces structured hints with actions', () => {
-    const Dock = createStatusDock(fakeReact)
+  it('stays hidden during healthy idle and active tool runs, and surfaces errors and plans cleanly', () => {
+    const stateful = createStatefulReact()
+    const Dock = createStatusDock(stateful.react, undefined, fakePrimitives)
     const load = vi.fn(async () => ({ ok: true }))
     const runAction = vi.fn(async () => ({ ok: true }))
     const copyDiagnostics = vi.fn(async () => '{"ok":true}')
@@ -32,6 +88,22 @@ describe('AcpStatusDock, AcpHeaderPill, and simultaneous model+effort selection'
     }
     expect(Dock({ sessionId: 's1', store })).toBeNull()
 
+    // Active tool calls render in the conversation transcript, never above the chat composer.
+    snapshot = {
+      route: { backend: 'antigravity', label: 'Antigravity' },
+      settings: {},
+      model: { status: 'ready', error: null },
+      sessionState: {
+        connectionPhase: 'session_ready',
+        turnPhase: 'waiting_tools',
+        activeTools: 2,
+        activeToolTitles: ['File src/client/index.ts', './node_modules/.bin/tsc --noEmit'],
+        paused: false,
+      },
+    }
+    expect(Dock({ sessionId: 's1', store })).toBeNull()
+
+    // Structured error surfaces DSH Button actions and error tone.
     snapshot = {
       ...snapshot,
       settings: {
@@ -46,14 +118,12 @@ describe('AcpStatusDock, AcpHeaderPill, and simultaneous model+effort selection'
       },
       model: { status: 'error', error: 'NOT_FOUND (code 404)' },
     }
-    const rendered = Dock({ sessionId: 's1', store }) as { props: Record<string, unknown>; children: unknown[] }
+    const rendered = Dock({ sessionId: 's1', store }) as FakeElement
     expect(rendered.props['data-acp-dock-tone']).toBe('error')
+    expect(JSON.stringify(rendered)).toContain('DshButton')
 
-    const Pill = createHeaderPill(fakeReact)
-    const pill = Pill({ sessionId: 's1', store }) as { type: string; props: Record<string, unknown> }
-    expect(pill.type).toBe('details')
-    expect(pill.props['data-acp-backend']).toBe('antigravity')
-
+    // Active multi-step plan renders a collapsible DSH-styled plan card without raw tool titles.
+    stateful.reset()
     snapshot = {
       route: { backend: 'antigravity', label: 'Antigravity' },
       settings: {},
@@ -70,12 +140,90 @@ describe('AcpStatusDock, AcpHeaderPill, and simultaneous model+effort selection'
         paused: false,
       },
     }
-    const activeDock = Dock({ sessionId: 's1', store }) as { props: Record<string, unknown>; children: unknown[] }
-    expect(activeDock.props['data-acp-dock-tone']).toBe('info')
-    expect(activeDock.props['data-acp-has-plan']).toBe('true')
-    const serialized = JSON.stringify(activeDock)
-    expect(serialized).toContain('Read file, Search repo')
+    const planDock = Dock({ sessionId: 's1', store }) as FakeElement
+    expect(planDock.type).toBe('section')
+    expect(planDock.props['data-acp-dock-tone']).toBe('info')
+    expect(planDock.props['data-acp-has-plan']).toBe('true')
+    const serialized = JSON.stringify(planDock)
+    expect(serialized).not.toContain('Read file, Search repo')
     expect(serialized).toContain('Plan 1/2 · Patch adapter')
+  })
+
+  it('renders AcpHeaderPill using DSH Menu, Button, StateDot, and Tooltip primitives when available', () => {
+    const stateful = createStatefulReact()
+    const load = vi.fn(async () => ({ ok: true }))
+    const runAction = vi.fn(async () => ({ ok: true }))
+    const copyDiagnostics = vi.fn(async () => '{"ok":true}')
+
+    let snapshot: Record<string, unknown> = {
+      route: { backend: 'antigravity', label: 'Antigravity' },
+      settings: {},
+      model: { status: 'ready', error: null },
+      sessionState: {
+        connectionPhase: 'session_ready',
+        turnPhase: 'idle',
+        activeTools: 0,
+        paused: false,
+        processId: 4242,
+        acpSessionId: 'abcdef123456',
+      },
+    }
+    const store = {
+      subscribe: () => () => {},
+      getSnapshot: () => snapshot as never,
+      load,
+      runAction,
+      copyDiagnostics,
+    }
+
+    const NativePill = createHeaderPill(stateful.react, undefined, fakePrimitives)
+    const menu = NativePill({ sessionId: 's1', store }) as FakeElement
+    expect(menu.type).toBe('DshMenu')
+    expect(menu.props['portal']).toBe(true)
+    expect(menu.props['align']).toBe('end')
+    expect(menu.props['open']).toBe(false)
+
+    const items = menu.props['items'] as Array<Record<string, unknown>>
+    expect(items[0]).toEqual({ type: 'label', id: 'status', text: 'Ready · PID 4242 · abcdef12' })
+    expect(items.some(item => item['id'] === 'pause')).toBe(true)
+    expect(items.some(item => item['id'] === 'restart')).toBe(true)
+    expect(items.some(item => item['id'] === 'diagnostics')).toBe(true)
+
+    const tooltip = menu.props['anchor'] as FakeElement
+    expect(tooltip.type).toBe('DshTooltip')
+    const trigger = tooltip.children[0] as FakeElement
+    expect(trigger.type).toBe('DshButton')
+    expect(trigger.props['data-acp-backend']).toBe('antigravity')
+    expect(trigger.props['data-acp-phase']).toBe('session_ready')
+    const dot = trigger.children[0] as FakeElement
+    expect(dot.type).toBe('DshStateDot')
+    expect(dot.props['state']).toBe('done')
+
+    // Toggle open and trigger menu actions.
+    ;(trigger.props['onClick'] as () => void)()
+    const opened = NativePill({ sessionId: 's1', store }) as FakeElement
+    expect(opened.props['open']).toBe(true)
+    ;(opened.props['onSelect'] as (id: string) => void)('restart')
+    expect(runAction).toHaveBeenCalledWith('restart')
+    ;(opened.props['onSelect'] as (id: string) => void)('refresh')
+    expect(load).toHaveBeenCalledWith(true)
+    ;(opened.props['onSelect'] as (id: string) => void)('diagnostics')
+    expect(copyDiagnostics).toHaveBeenCalledTimes(1)
+
+    // Connecting state maps to StateDot ongoing spinner.
+    snapshot = {
+      ...snapshot,
+      sessionState: { connectionPhase: 'connecting', turnPhase: 'idle', activeTools: 0, paused: false },
+    }
+    const connecting = NativePill({ sessionId: 's1', store }) as FakeElement
+    const connectingTrigger = (connecting.props['anchor'] as FakeElement).children[0] as FakeElement
+    expect((connectingTrigger.children[0] as FakeElement).props['state']).toBe('ongoing')
+
+    // Fallback without host primitives stays functional.
+    const FallbackPill = createHeaderPill(fakeReact)
+    const fallback = FallbackPill({ sessionId: 's1', store }) as FakeElement
+    expect(fallback.type).toBe('details')
+    expect(fallback.props['data-acp-backend']).toBe('antigravity')
   })
 
   it('applies both model and reasoningEffort cleanly when changed together', async () => {

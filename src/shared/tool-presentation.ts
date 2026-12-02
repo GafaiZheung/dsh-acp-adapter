@@ -289,6 +289,17 @@ export function inferToolKind(input: {
   return explicit ?? 'other'
 }
 
+export function extractPathFromTitle(title: string | undefined): string | undefined {
+  if (title === undefined) return undefined
+  const match = /^(?:file|read|view|open|edit|write|modify|update|delete|create)\s+[`"']?([^\s`"']+)[`"']?$/iu.exec(title.trim())
+  const candidate = match?.[1]
+  if (candidate === undefined) return undefined
+  if (candidate.includes('/') || candidate.includes('\\') || /\.[a-z0-9]{1,10}$/iu.test(candidate)) {
+    return candidate
+  }
+  return undefined
+}
+
 export function inferLanguageFromPath(path: string | undefined): string | undefined {
   if (path === undefined) return undefined
   const base = path.split(/[\\/]/u).pop() ?? path
@@ -406,6 +417,7 @@ export function extractKindMetadata(input: {
       ?? asString(parsedIn?.['filePath'])
       ?? asString(parsedIn?.['path'])
       ?? input.locations?.[0]?.path
+      ?? extractPathFromTitle(input.title)
     const offset = asNumber(parsedIn?.['offset']) ?? asNumber(parsedIn?.['start_line']) ?? input.locations?.[0]?.line
     const limit = asNumber(parsedIn?.['limit'])
     const lang = inferLanguageFromPath(path)

@@ -1,19 +1,29 @@
 /**
  * Ambient composer status dock (`conversation.input.dock`).
  *
- * Quiet by default on healthy idle ACP turns; appears automatically when:
- * - an error/problem occurs (renders structured hint, Retry, Copy diagnostics),
+ * Quiet by default on healthy idle and normal tool-running ACP turns (live
+ * tool calls render directly in the conversation transcript via `acp_tool` and
+ * `tool.call.toolview`). Appears only when user attention or plan progress is
+ * genuinely needed:
+ * - an error/problem occurs (structured hint, Retry, Copy diagnostics),
  * - the ACP session is paused (Resume affordance),
- * - a lifecycle notice is active (e.g. idle/cancel recycle, cwd reset, permission downgrade),
- * - or ACP tools/cancellation are actively running.
+ * - a lifecycle notice is active (idle/cancel recycle, cwd reset, permission downgrade),
+ * - a turn is actively cancelling,
+ * - or the backend published an active multi-step plan.
+ *
+ * Styled to match DSH's native `TodoPanel` / composer dock card geometry and
+ * uses `@deepseek-ai/dsh-client-ui-primitives` (`Button`, `StateDot`, icons)
+ * when available.
  */
 import type { ComposerActionKind, ComposerSessionState, ComposerSettings } from '../../composer-contract'
 import { formatProblemTag } from '../../shared/error-catalog'
+import type { DshStateDotState, DshUiPrimitives } from '../host-compat/ui-primitives'
 import type { SlotProps } from '../index'
 
 export interface DockReactLike {
   createElement(type: unknown, props?: Record<string, unknown> | null, ...children: unknown[]): unknown
   useSyncExternalStore<T>(subscribe: (notify: () => void) => () => void, getSnapshot: () => T): T
+  useState?<T>(initial: T | (() => T)): [T, (next: T | ((prev: T) => T)) => void]
 }
 
 export interface DockStoreLike {
@@ -37,21 +47,25 @@ export interface StatusDockProps extends SlotProps {
 const noSubscribe = () => () => {}
 const emptySnapshot = (): ReturnType<DockStoreLike['getSnapshot']> => ({ model: { status: 'idle', error: null } })
 
-const btnStyle = {
-  border: '1px solid rgba(127,127,127,0.35)',
-  background: 'transparent',
-  color: 'inherit',
-  borderRadius: 6,
-  padding: '2px 8px',
-  fontSize: 12,
-  cursor: 'pointer',
+function planDotState(status: string | undefined): DshStateDotState {
+  if (status === 'completed') return 'done'
+  if (status === 'in_progress') return 'ongoing'
+  if (status === 'failed') return 'error'
+  return 'idle'
 }
 
-export function createStatusDock(React: DockReactLike, defaultTranslate?: (key: string, params?: Record<string, string | number>) => string) {
+export function createStatusDock(
+  React: DockReactLike,
+  defaultTranslate?: (key: string, params?: Record<string, string | number>) => string,
+  primitives?: DshUiPrimitives,
+) {
   const h = React.createElement
+  const canTogglePlan = typeof React.useState === 'function'
+
   return function AcpStatusDock(props: StatusDockProps): unknown {
     const store = props.store
     const snap = React.useSyncExternalStore(store?.subscribe ?? noSubscribe, store?.getSnapshot ?? emptySnapshot)
+    const collapsedState = canTogglePlan ? React.useState!(true) : undefined
     if (snap.route === undefined || store === undefined) return null
 
     const t = props.t ?? props.tLocale ?? defaultTranslate
@@ -60,17 +74,40 @@ export function createStatusDock(React: DockReactLike, defaultTranslate?: (key: 
     const paused = snap.settings?.paused === true || snap.sessionState?.paused === true
     const session = snap.sessionState
     const notice = session?.notice
-    const activeTools = session?.activeTools ?? 0
-    const activeToolTitles = session?.activeToolTitles ?? []
     const plan = session?.plan ?? []
     const hasIncompletePlan = plan.some(step => step.status !== 'completed')
     const showPlan = plan.length > 0 && ((session?.turnPhase !== undefined && session.turnPhase !== 'idle') || hasIncompletePlan)
     const cancelling = session?.turnPhase === 'cancelling'
     const hasError = problem !== undefined || snap.model.status === 'error'
 
-    if (!hasError && !paused && notice === undefined && activeTools === 0 && !cancelling && !showPlan) {
+    if (!hasError && !paused && notice === undefined && !cancelling && !showPlan) {
       return null
     }
+
+    const Button = primitives?.Button
+    const StateDot = primitives?.StateDot
+    const renderActionButton = (
+      key: string,
+      actionName: string,
+      label: string,
+      onClick: () => void,
+      variant: 'outline' | 'ghost' = 'outline',
+    ) => (Button !== undefined
+      ? h(Button, {
+        key,
+        size: 'sm',
+        variant,
+        className: 'acp-dock-action',
+        'data-acp-dock-action': actionName,
+        onClick,
+      }, label)
+      : h('button', {
+        key,
+        type: 'button',
+        className: 'acp-dock-btn',
+        'data-acp-dock-action': actionName,
+        onClick,
+      }, label))
 
     const actions: unknown[] = []
     let summaryText = ''
@@ -88,49 +125,19 @@ export function createStatusDock(React: DockReactLike, defaultTranslate?: (key: 
         summaryText = snap.model.error ?? tr('acpComposerSettingsError', 'Could not load ACP model and permission settings')
       }
       if (problem?.retryable !== false) {
-        actions.push(h('button', {
-          key: 'retry',
-          type: 'button',
-          style: btnStyle,
-          'data-acp-dock-action': 'retry',
-          onClick: () => { void store.load(true) },
-        }, tr('acpComposerRetry', 'Retry')))
+        actions.push(renderActionButton('retry', 'retry', tr('acpComposerRetry', 'Retry'), () => { void store.load(true) }, 'outline'))
       }
-      actions.push(h('button', {
-        key: 'diag',
-        type: 'button',
-        style: btnStyle,
-        'data-acp-dock-action': 'diagnostics',
-        onClick: () => { void store.copyDiagnostics() },
-      }, tr('acpCopyDiagnostics', 'Copy diagnostics')))
+      actions.push(renderActionButton('diag', 'diagnostics', tr('acpCopyDiagnostics', 'Copy diagnostics'), () => { void store.copyDiagnostics() }, 'ghost'))
     } else if (paused) {
       tone = 'warn'
       summaryText = tr('acpDockPaused', '{label} session is paused').replace('{label}', snap.route.label)
-      actions.push(h('button', {
-        key: 'resume',
-        type: 'button',
-        style: btnStyle,
-        'data-acp-dock-action': 'resume',
-        onClick: () => { void store.runAction('resume') },
-      }, tr('acpActionResume', 'Resume')))
+      actions.push(renderActionButton('resume', 'resume', tr('acpActionResume', 'Resume'), () => { void store.runAction('resume') }, 'outline'))
     } else if (notice !== undefined) {
       tone = notice.reason === 'permission_downgraded' || notice.reason === 'context_reset' ? 'warn' : 'info'
       summaryText = notice.message
-      actions.push(h('button', {
-        key: 'dismiss',
-        type: 'button',
-        style: btnStyle,
-        'data-acp-dock-action': 'dismiss',
-        onClick: () => { void store.runAction('dismiss_notice') },
-      }, tr('acpActionDismiss', 'Dismiss')))
+      actions.push(renderActionButton('dismiss', 'dismiss', tr('acpActionDismiss', 'Dismiss'), () => { void store.runAction('dismiss_notice') }, 'ghost'))
     } else if (cancelling) {
       summaryText = tr('acpDockCancelling', 'Cancelling {label} turn…').replace('{label}', snap.route.label)
-    } else if (activeTools > 0) {
-      summaryText = activeToolTitles.length > 0
-        ? `${snap.route.label}: ${activeToolTitles.join(', ')}`
-        : tr('acpDockRunningTools', '{label}: running {count} tool(s)')
-            .replace('{label}', snap.route.label)
-            .replace('{count}', String(activeTools))
     }
 
     let planLine: string | undefined
@@ -143,6 +150,55 @@ export function createStatusDock(React: DockReactLike, defaultTranslate?: (key: 
       else detailText = detailText === undefined ? planLine : `${detailText} · ${planLine}`
     }
 
+    const planOnly = showPlan && !hasError && !paused && notice === undefined && !cancelling
+    if (planOnly && collapsedState !== undefined) {
+      const [collapsed, setCollapsed] = collapsedState
+      const ChecklistIcon = primitives?.IconChecklistOutlineRegular
+      const ChevronUp = primitives?.IconChevronUpOutlineRegular
+      const ChevronDown = primitives?.IconChevronDownOutlineRegular
+      return h('section', {
+        className: 'acp-status-dock acp-status-dock-plan',
+        'data-acp-dock-tone': 'info',
+        'data-acp-backend': snap.route.backend,
+        'data-acp-has-plan': 'true',
+        'aria-label': tr('acpDockPlan', 'Plan'),
+      },
+        h('div', { className: 'acp-dock-plan-body' },
+          h('button', {
+            type: 'button',
+            className: 'acp-dock-plan-header',
+            'aria-expanded': !collapsed,
+            onClick: () => { setCollapsed(prev => !prev) },
+          },
+            ChecklistIcon !== undefined ? h('span', { className: 'acp-dock-lead', 'aria-hidden': true }, h(ChecklistIcon, { size: 15 })) : null,
+            h('span', { className: 'acp-dock-plan-title' }, tr('acpDockPlan', 'Plan')),
+            h('span', { className: 'acp-dock-plan-progress' }, summaryText),
+            (ChevronUp !== undefined && ChevronDown !== undefined)
+              ? h('span', { className: 'acp-dock-chevron', 'aria-hidden': true }, h(collapsed ? ChevronUp : ChevronDown, { size: 14 }))
+              : null,
+          ),
+          collapsed ? null : h('ul', { className: 'acp-dock-plan-list' },
+            ...plan.map((step, index) => h('li', { key: `${step.content}-${String(index)}`, className: 'acp-dock-plan-item', 'data-status': step.status ?? 'pending' },
+              StateDot !== undefined
+                ? h('span', { className: 'acp-dock-plan-glyph', 'aria-hidden': true }, h(StateDot, { state: planDotState(step.status), size: step.status === 'in_progress' ? 12 : 10 }))
+                : null,
+              h('span', { className: 'acp-dock-plan-content' }, step.content),
+            )),
+          ),
+        ),
+      )
+    }
+
+    const leadIcon = tone === 'error' || tone === 'warn'
+      ? (primitives?.IconWarningOutlineRegular !== undefined
+        ? h('span', { className: 'acp-dock-lead', 'aria-hidden': true }, h(primitives.IconWarningOutlineRegular, { size: 15 }))
+        : StateDot !== undefined ? h(StateDot, { state: tone === 'error' ? 'error' : 'warning', size: 10 }) : null)
+      : cancelling && StateDot !== undefined
+        ? h(StateDot, { state: 'ongoing', size: 12 })
+        : primitives?.IconInfoOutlineRegular !== undefined
+          ? h('span', { className: 'acp-dock-lead', 'aria-hidden': true }, h(primitives.IconInfoOutlineRegular, { size: 15 }))
+          : null
+
     return h('div', {
       className: 'acp-status-dock',
       'data-acp-dock-tone': tone,
@@ -150,11 +206,12 @@ export function createStatusDock(React: DockReactLike, defaultTranslate?: (key: 
       ...(showPlan ? { 'data-acp-has-plan': 'true' } : {}),
       role: tone === 'error' ? 'alert' : 'status',
     },
-      h('div', { style: { flex: '1 1 auto', minWidth: 0 } },
-        h('div', { style: { fontWeight: 500, overflowWrap: 'anywhere' } }, summaryText),
-        detailText === undefined ? null : h('div', { style: { opacity: 0.85, fontSize: 12, marginTop: 2, overflowWrap: 'anywhere' } }, detailText),
+      leadIcon,
+      h('div', { className: 'acp-dock-copy' },
+        h('div', { className: 'acp-dock-summary' }, summaryText),
+        detailText === undefined ? null : h('div', { className: 'acp-dock-detail' }, detailText),
       ),
-      actions.length === 0 ? null : h('div', { style: { display: 'flex', gap: 6, flex: 'none', alignItems: 'center' } }, ...actions),
+      actions.length === 0 ? null : h('div', { className: 'acp-dock-actions' }, ...actions),
     )
   }
 }
