@@ -141,4 +141,111 @@ describe('ACP native composer integration', () => {
     expect(pressure.getSnapshot()).toBe(nativePressure)
     expect(render!(props).props.key).toBe('native')
   })
+
+  it('keeps subscribeSession stream active across load and select calls and falls back cleanly on stream end', async () => {
+    vi.useFakeTimers()
+    try {
+      const observer = new Set<() => void>()
+      const sessionListeners = new Set<() => void>()
+      let running = true
+      const route = { backend: 'fake', label: 'Fake' }
+      const nativeDirectory = {
+        store: { getSnapshot: () => ({ current: null, groups: [], status: 'ready' }), subscribe: () => () => {} },
+        load: vi.fn(async () => ({ current: null, groups: [], status: 'ready' })),
+        select: vi.fn(async () => ({ ok: true })),
+      }
+      const settings: ComposerSettings = {
+        model: { currentValue: 'small', options: [{ value: 'small', name: 'Small' }, { value: 'large', name: 'Large' }] },
+        mode: { currentValue: 'ask', options: [{ value: 'ask', name: 'Ask' }, { value: 'auto', name: 'Auto' }] },
+      }
+      const list = vi.fn()
+        .mockResolvedValueOnce({ ok: true, value: { ...settings, source: 'cache' } })
+        .mockResolvedValueOnce({ ok: true, value: { ...settings, source: 'session' } })
+      const select = vi.fn(async (_id, _backend, change: { category: string; value: string }) => ({
+        ok: true,
+        value: {
+          ...settings,
+          source: 'session' as const,
+          [change.category]: { ...settings[change.category as 'model' | 'mode']!, currentValue: change.value },
+        },
+      }))
+      const sessionState = vi.fn(async () => ({
+        ok: true,
+        value: {
+          sessionId: 'session', backend: 'fake', cwd: '/tmp',
+          connectionPhase: 'session_ready', turnPhase: 'idle', activeTools: 0, paused: false,
+        },
+      }))
+      let pushState!: (item: unknown) => void
+      let endStream!: () => void
+      const subscribeSession = vi.fn(() => ({
+        async *[Symbol.asyncIterator]() {
+          while (true) {
+            const next = await new Promise<{ done: true } | { done: false; value: unknown }>(resolve => {
+              pushState = value => resolve({ done: false, value })
+              endStream = () => resolve({ done: true })
+            })
+            if (next.done) return
+            yield next.value as never
+          }
+        },
+      }))
+      const binding = {
+        session: {
+          getSnapshot: () => ({ running }),
+          subscribe: (fn: () => void) => { sessionListeners.add(fn); return () => sessionListeners.delete(fn) },
+          projections: {
+            faceOf: (key: string) => ({
+              getSnapshot: () => (key === 'acp' ? route : undefined),
+              subscribe: (fn: () => void) => { observer.add(fn); return () => observer.delete(fn) },
+            }),
+          },
+        },
+      }
+      const scope = { get: () => undefined, effect: (setup: () => unknown) => setup() }
+      const ctx = {
+        effect: (callback: () => unknown) => callback(),
+        slots: { entries: () => [], subscribe: () => () => {}, inject: () => {}, register: () => () => {} },
+        locale: { bind: () => (key: string) => key },
+        sessions: { scope: () => scope, binding: () => binding },
+        modelDirectories: { directoryFor: () => nativeDirectory },
+        remote: { acpComposer: { list, select, contextUsage: vi.fn(async () => ({ ok: true, value: null })), sessionState, subscribeSession } },
+      } as unknown as Parameters<typeof registerComposerControls>[0]
+      const react = {
+        createElement: (type: unknown, props: Record<string, unknown>) => ({ type, props }),
+        useSyncExternalStore: <T>(_sub: unknown, read: () => T) => read(),
+      }
+      registerComposerControls(ctx, react, 'acpBridge')
+      const directory = ctx.modelDirectories.directoryFor('session')
+
+      // Allow initial cache -> fresh load() and subscribeSession start.
+      await vi.advanceTimersByTimeAsync(10)
+      expect(list).toHaveBeenCalledTimes(2)
+      expect(subscribeSession).toHaveBeenCalledTimes(1)
+
+      // Model select increments requestGeneration, which must NOT kill subscribeSession.
+      await directory.select({ provider: 'fake', model: 'large' })
+      expect(select).toHaveBeenCalledTimes(1)
+
+      const streamedState = {
+        sessionId: 'session', backend: 'fake', cwd: '/tmp',
+        connectionPhase: 'session_ready', turnPhase: 'waiting_tools',
+        activeTools: 1, activeToolTitles: ['Running tests'], paused: false,
+        contextUsage: { used: 42, size: 200 },
+      }
+      pushState(streamedState)
+      await vi.advanceTimersByTimeAsync(10)
+      expect(binding.session.projections.faceOf('contextPressure').getSnapshot()).toEqual({ pressureTokens: 42, contextWindow: 200 })
+
+      // Polling must stay suppressed while stream is active, then resume when stream ends.
+      await vi.advanceTimersByTimeAsync(3500)
+      expect(sessionState).not.toHaveBeenCalled()
+
+      endStream()
+      await vi.advanceTimersByTimeAsync(3500)
+      expect(sessionState).toHaveBeenCalledTimes(1)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 })

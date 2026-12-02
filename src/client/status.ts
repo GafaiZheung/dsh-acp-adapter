@@ -59,7 +59,10 @@ class StatusStore implements Observable<StatusState> {
   private readonly listeners = new Set<() => void>()
   private readonly lifetime = new AbortController()
 
-  constructor(private readonly remote: StatusRemote) {}
+  constructor(
+    private readonly remote: StatusRemote,
+    private readonly onSnapshot?: (snapshot: BackendStatusSnapshot) => void,
+  ) {}
 
   getSnapshot = (): StatusState => this.state
 
@@ -92,8 +95,12 @@ class StatusStore implements Observable<StatusState> {
     try {
       const result = await request(signal)
       if (signal.aborted) return
-      if (result.ok) this.publish({ phase: 'ready', snapshot: result.value })
-      else this.publish({ ...this.state, phase: 'error', error: result.error.message })
+      if (result.ok) {
+        this.publish({ phase: 'ready', snapshot: result.value })
+        this.onSnapshot?.(result.value)
+      } else {
+        this.publish({ ...this.state, phase: 'error', error: result.error.message })
+      }
     } catch (error) {
       if (signal.aborted) return
       this.publish({ ...this.state, phase: 'error', error: error instanceof Error ? error.message : String(error) })
@@ -256,8 +263,9 @@ export function registerStatusControls(
   ctx: StatusContext,
   React: ReactFace,
   locale: string,
+  onSnapshot?: (snapshot: BackendStatusSnapshot) => void,
 ): void {
-  const store = new StatusStore(ctx.remote[statusNamespace])
+  const store = new StatusStore(ctx.remote[statusNamespace], onSnapshot)
   ctx.effect?.(() => () => store.dispose(), 'acp-bridge: status store')
   void store.load()
   ctx.slots.inject('settings.general.item', () => ctx.slots.register({

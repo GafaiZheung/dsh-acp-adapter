@@ -73,6 +73,11 @@ interface SessionListStateLike {
   byId?: Record<string, { projectionValues?: { acp?: AcpProjectionValue | null } }>
 }
 
+/** Optional configuration forwarded to the client plugin `apply(ctx, config)`. */
+export interface ClientPluginConfig {
+  sidebarIconPlacement?: 'leading' | 'trailing' | 'auto'
+}
+
 /** Minimal slots/locale faces used by a client plugin. */
 export interface ClientContextLike {
   slots: {
@@ -186,8 +191,8 @@ export function createComponents(React: ReactLike): {
 }
 
 /** Register the locale dictionaries and both sidebar slots. */
-export function createApply(requireFn: (id: string) => unknown): (ctx: ClientContextLike) => void {
-  return function apply(ctx: ClientContextLike): void {
+export function createApply(requireFn: (id: string) => unknown): (ctx: ClientContextLike, config?: ClientPluginConfig) => void {
+  return function apply(ctx: ClientContextLike, config?: ClientPluginConfig): void {
     const React = requireFn('react') as ReactLike
     const { AcpSessionIcon, AcpBackendHover } = createComponents(React)
     const registerLocale = (): (() => void) => ctx.locale.register(LOCALE_NAMESPACE, DICTIONARIES)
@@ -204,14 +209,32 @@ export function createApply(requireFn: (id: string) => unknown): (ctx: ClientCon
       else installStyles()
     }
 
-    const configObj = (ctx as { config?: { sidebarIconPlacement?: string } }).config
-    const rowSlot = configObj?.sidebarIconPlacement === 'leading' ? LEADING_SLOT : TRAILING_SLOT
-    ctx.slots.inject(rowSlot, () => ctx.slots.register({
-      name: rowSlot,
-      id: 'acp-backend-icon',
-      order: 20,
-      locale: LOCALE_NAMESPACE,
-    }, AcpSessionIcon))
+    let currentRowSlot: string | undefined
+    let disposeRowSlot: (() => void) | undefined
+    let disposed = false
+    const mountRowIcon = (placement?: string): void => {
+      if (disposed) return
+      const targetSlot = placement === 'leading' ? LEADING_SLOT : TRAILING_SLOT
+      if (currentRowSlot === targetSlot) return
+      disposeRowSlot?.()
+      disposeRowSlot = undefined
+      currentRowSlot = targetSlot
+      const handle = ctx.slots.inject(targetSlot, () => ctx.slots.register({
+        name: targetSlot,
+        id: 'acp-backend-icon',
+        order: 20,
+        locale: LOCALE_NAMESPACE,
+      }, AcpSessionIcon))
+      disposeRowSlot = typeof handle === 'function' ? (handle as () => void) : undefined
+    }
+    mountRowIcon(config?.sidebarIconPlacement)
+    if (typeof ctx.effect === 'function') {
+      ctx.effect(() => () => {
+        disposed = true
+        disposeRowSlot?.()
+        disposeRowSlot = undefined
+      }, 'acp-bridge: row icon slot')
+    }
 
     ctx.slots.inject(HOVER_SLOT, () => ctx.slots.register({
       name: HOVER_SLOT,
@@ -235,7 +258,11 @@ export function createApply(requireFn: (id: string) => unknown): (ctx: ClientCon
           registerComposerControls(composer, React, LOCALE_NAMESPACE)
         })
         child.inject?.([`remote.${statusNamespace}`], status => {
-          registerStatusControls(status, React, LOCALE_NAMESPACE)
+          registerStatusControls(status, React, LOCALE_NAMESPACE, snapshot => {
+            if (snapshot.sidebarIconPlacement !== undefined) {
+              mountRowIcon(snapshot.sidebarIconPlacement)
+            }
+          })
         })
       }).catch(error => {
         console.error('ACP: could not mount the composer and backend status remotes', error)
@@ -248,7 +275,7 @@ export function createApply(requireFn: (id: string) => unknown): (ctx: ClientCon
 export interface ClientPluginModule extends Record<string, unknown> {
   name: string
   inject: readonly string[]
-  apply(ctx: ClientContextLike): void
+  apply(ctx: ClientContextLike, config?: ClientPluginConfig): void
 }
 
 /** Build the client plugin module for a given host `require`. */

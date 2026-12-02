@@ -149,6 +149,108 @@ describe('client bundle registration', () => {
     expect(dependencies[2]).toEqual(['remote.acpStatus'])
     expect(modelDirectories.directoryFor).not.toBe(makeDirectory)
   })
+
+  it('activates cleanly on a real Cordis Context and switches row icon placement from status snapshot', async () => {
+    const { Context, Service } = await import('@deepseek-ai/cordis')
+    const root = new Context()
+    const failedFibers: unknown[] = []
+    root.on('internal/status', fiber => {
+      if (fiber.state === 3) failedFibers.push(fiber)
+    })
+
+    const activeSlots = new Map<string, SlotRegistration[]>()
+    const slotsService = {
+      inject: (_name: string, register: () => unknown) => {
+        const result = register()
+        return typeof result === 'function' ? result : () => {}
+      },
+      register: (options: Record<string, unknown>, component: SlotRegistration['component']) => {
+        const name = String(options['name'])
+        const entry = { options, component }
+        const list = activeSlots.get(name) ?? []
+        list.push(entry)
+        activeSlots.set(name, list)
+        return () => {
+          const current = activeSlots.get(name) ?? []
+          activeSlots.set(name, current.filter(candidate => candidate !== entry))
+        }
+      },
+      entries: (key: string) => activeSlots.get(key) ?? [],
+      subscribe: () => () => {},
+    }
+    const localesRegistered: string[] = []
+    const localeService = {
+      register: (namespace: string) => {
+        localesRegistered.push(namespace)
+        return () => {}
+      },
+      bind: () => (key: string) => key,
+    }
+    const makeDirectory = () => ({
+      store: { getSnapshot: () => ({ current: null, groups: [], status: 'ready' }), subscribe: () => () => {} },
+      load: async () => ({ current: null, groups: [], status: 'ready' }),
+      select: async () => ({ ok: true }),
+    })
+    const modelDirectoriesService = { directoryFor: makeDirectory }
+    const sessionsService = {
+      scope: () => ({ get: () => undefined, effect: (cb: () => () => void) => cb() }),
+      binding: () => ({
+        session: {
+          getSnapshot: () => ({ running: false }),
+          subscribe: () => () => {},
+          projections: { faceOf: () => ({ getSnapshot: () => undefined, subscribe: () => () => {} }) },
+        },
+      }),
+    }
+    const conversationService = { input: { for: () => ({ notify: () => {} }) } }
+    const statusList = vi.fn(async () => ({
+      ok: true,
+      value: { checkedAt: 1, sidebarIconPlacement: 'leading' as const, backends: [] },
+    }))
+    class FakeRemoteService extends Service {
+      constructor(ctx: InstanceType<typeof Context>) {
+        super(ctx, 'remote')
+      }
+      async $mount() {
+        root.provide('remote.acpComposer', {
+          list: async () => ({ ok: true, value: {} }),
+          select: async () => ({ ok: true, value: {} }),
+          contextUsage: async () => ({ ok: true, value: null }),
+        })
+        root.provide('remote.acpStatus', {
+          list: statusList,
+          refresh: statusList,
+          check: statusList,
+        })
+      }
+    }
+
+    root.provide('slots', slotsService)
+    root.provide('locale', localeService)
+    await root.plugin(FakeRemoteService).await()
+    root.provide('sessions', sessionsService)
+    root.provide('conversation', conversationService)
+    root.provide('modelDirectories', modelDirectoriesService)
+
+    const plugin = loadModule()
+    const fiber = root.plugin(plugin as { name: string; inject: readonly string[]; apply(ctx: never, config?: unknown): void }, {})
+    await fiber.await()
+
+    expect(failedFibers).toEqual([])
+    expect(localesRegistered).toEqual(['acpBridge'])
+    expect(activeSlots.get('sidebar.session.row.hover')).toHaveLength(1)
+    expect(activeSlots.get('tool.call.toolview')).toHaveLength(1)
+
+    await vi.waitFor(() => expect(statusList).toHaveBeenCalledTimes(1))
+    await vi.waitFor(() => expect(activeSlots.get('sidebar.session.row.leading')).toHaveLength(1))
+    expect(activeSlots.get('sidebar.session.row.trailing') ?? []).toHaveLength(0)
+    expect(activeSlots.get('settings.general.item')).toHaveLength(1)
+    expect(activeSlots.get('conversation.input.dock')).toHaveLength(1)
+    expect(activeSlots.get('conversation.session.header.utilities')).toHaveLength(1)
+    expect(modelDirectoriesService.directoryFor).not.toBe(makeDirectory)
+    expect(failedFibers).toEqual([])
+    await root.fiber.dispose()
+  })
 })
 
 describe('sidebar slots', () => {

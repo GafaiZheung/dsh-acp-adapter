@@ -54,7 +54,7 @@ export function createStatusDock(React: DockReactLike, defaultTranslate?: (key: 
     const snap = React.useSyncExternalStore(store?.subscribe ?? noSubscribe, store?.getSnapshot ?? emptySnapshot)
     if (snap.route === undefined || store === undefined) return null
 
-    const t = props.tLocale ?? defaultTranslate
+    const t = props.t ?? props.tLocale ?? defaultTranslate
     const tr = (key: string, fallback: string) => t?.(key) ?? fallback
     const problem = snap.settings?.problem
     const paused = snap.settings?.paused === true || snap.sessionState?.paused === true

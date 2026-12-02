@@ -92,6 +92,7 @@ export interface BackendStatusView {
 
 export interface BackendStatusSnapshot {
   readonly checkedAt: number
+  readonly sidebarIconPlacement?: 'leading' | 'trailing'
   readonly backends: readonly BackendStatusView[]
 }
 

@@ -301,6 +301,7 @@ export class AcpBridgeService implements AdapterBridge {
     const checkedAt = Math.max(0, ...[...this.readiness.values()].map(item => item.checkedAt))
     return {
       checkedAt,
+      sidebarIconPlacement: this.config.sidebarIconPlacement,
       backends: this.backends.map(backend => statusView(
         backend as GuidanceBackend,
         this.readiness.get(backend.id),

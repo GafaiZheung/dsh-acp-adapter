@@ -37,6 +37,7 @@ const auth = z.object({
 
 const status = z.object({
   checkedAt: z.number().int().nonnegative(),
+  sidebarIconPlacement: z.enum(['leading', 'trailing']).optional(),
   backends: z.array(z.object({
     id: z.string(),
     label: z.string(),
