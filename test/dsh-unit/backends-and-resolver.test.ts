@@ -2,7 +2,12 @@ import { describe, expect, it, vi } from 'vitest'
 import { resolveConfig } from '../../src/config'
 import { ExecutableResolver } from '../../src/backends/executable-resolver'
 import { filterStderrNoise, resolveBackendDialect, shouldRecycleAfterCancel } from '../../src/backends/registry'
-import { antigravityDialect } from '../../src/backends/builtins/antigravity'
+import {
+  ANTIGRAVITY_ORCHESTRATOR_EFFORT_UNAVAILABLE,
+  antigravityDialect,
+  isAntigravityOrchestratorModel,
+} from '../../src/backends/builtins/antigravity'
+import type { AcpSessionOption } from '../../src/acp/interaction'
 
 describe('config includeBuiltins inheritance', () => {
   it('merges partial backend overrides onto built-in descriptors without erasing args or env', () => {
@@ -95,5 +100,91 @@ describe('Backend dialects & Antigravity error classification', () => {
       resolveBackendDialect({ backendId: 'codex' }),
     )
     expect(cleaned).toBe('real stderr line')
+  })
+
+  it('recognizes Antigravity Orchestrator models and annotates server-managed limitations cleanly', () => {
+    expect(isAntigravityOrchestratorModel('gemini-pro-orchestrator', 'Orchestrator')).toBe(true)
+    expect(isAntigravityOrchestratorModel('gemini-pro-orchestrator-neon', 'Orchestrator (Neon)')).toBe(true)
+    expect(isAntigravityOrchestratorModel('gemini-pro-orchestrator-argon')).toBe(true)
+    expect(isAntigravityOrchestratorModel('gemini-pro-orchestrator-g1-pro')).toBe(true)
+    expect(isAntigravityOrchestratorModel('model:gemini-pro-orchestrator')).toBe(true)
+    expect(isAntigravityOrchestratorModel('MODEL_PLACEHOLDER_M999', 'Orchestrator (Carbon)')).toBe(true)
+    expect(isAntigravityOrchestratorModel('gemini-flash-worker-agy', 'Gemini 4 Hydrogen (Orchestrator)')).toBe(false)
+    expect(isAntigravityOrchestratorModel('model:gemini-4-neon', 'Gemini 4 Neon')).toBe(false)
+
+    const rawOptions: AcpSessionOption[] = [
+      {
+        id: 'model',
+        name: 'Model',
+        category: 'model',
+        currentValue: 'gemini-pro-orchestrator',
+        options: [
+          { value: 'model:gemini-4-neon', name: 'Gemini 4 Neon' },
+          { value: 'gemini-pro-orchestrator', name: 'Orchestrator' },
+          { value: 'gemini-pro-orchestrator-neon', name: 'Orchestrator', description: 'Experimental' },
+          { value: 'gemini-pro-orchestrator-argon', name: 'Orchestrator (Argon)' },
+        ],
+      },
+      {
+        id: 'mode',
+        name: 'Mode',
+        category: 'mode',
+        currentValue: 'auto',
+        options: [{ value: 'auto', name: 'Auto' }],
+      },
+    ]
+
+    const normalized = antigravityDialect.normalizeSessionOptions!(rawOptions)
+    const model = normalized.find(option => option.category === 'model')!
+    expect(model.options.map(choice => choice.value)).toEqual([
+      'model:gemini-4-neon',
+      'gemini-pro-orchestrator',
+      'gemini-pro-orchestrator-neon',
+      'gemini-pro-orchestrator-argon',
+    ])
+    expect(model.options[0]?.description).toBeUndefined()
+    expect(model.options[1]?.description).toContain('Server-managed Plan & Execute (Orchestrator)')
+    expect(model.options[1]?.description).toContain('agy acp')
+    expect(model.options[2]?.description).toContain('Experimental — Planner: Neon · Server-managed Plan & Execute')
+    expect(model.options[3]?.description).not.toContain('Planner: Argon')
+    expect(model.options[3]?.description).toContain('Server-managed Plan & Execute (Orchestrator)')
+
+    // Idempotent when called repeatedly.
+    expect(antigravityDialect.normalizeSessionOptions!(normalized)).toBe(normalized)
+
+    // Explains unavailable thought_level specifically when an Orchestrator model is active.
+    expect(antigravityDialect.describeUnavailableOption?.('thought_level', normalized)).toBe(
+      ANTIGRAVITY_ORCHESTRATOR_EFFORT_UNAVAILABLE,
+    )
+    expect(antigravityDialect.describeUnavailableOption?.('mode', normalized)).toBeUndefined()
+    expect(antigravityDialect.describeUnavailableOption?.('thought_level', [
+      { ...model, currentValue: 'model:gemini-4-neon' },
+    ])).toBeUndefined()
+
+    // Forward-compatibility: steps back if upstream `agy acp` ever advertises dedicated orchestrator controls.
+    const futureOptions: AcpSessionOption[] = [
+      ...rawOptions,
+      {
+        id: 'orchestrator_executor',
+        name: 'Executor Model',
+        currentValue: 'gemini-4-hydrogen-high',
+        options: [{ value: 'gemini-4-hydrogen-high', name: 'Gemini 4 Hydrogen (High)' }],
+      },
+    ]
+    expect(antigravityDialect.normalizeSessionOptions!(futureOptions)).toBe(futureOptions)
+
+    // Classifies upstream `agy acp` thinking-level rejection errors with actionable hints.
+    const orchErr = antigravityDialect.classifyError?.({
+      message: 'Thinking level "high" is not offered for model "gemini-pro-orchestrator"',
+    })
+    expect(orchErr).toEqual({
+      hint: ANTIGRAVITY_ORCHESTRATOR_EFFORT_UNAVAILABLE,
+      retryable: false,
+    })
+    const standaloneErr = antigravityDialect.classifyError?.({
+      message: 'Thinking level "max" is not offered for model "gemini-4-hydrogen"',
+    })
+    expect(standaloneErr?.retryable).toBe(false)
+    expect(standaloneErr?.hint).toContain('/acp-model')
   })
 })

@@ -23,6 +23,7 @@ export interface OptionManagerContext {
   readonly logger?: AcpLogger
   readonly mapRpcError: (error: unknown, phase: RpcErrorPhase) => Error
   readonly onModelChanged?: () => void
+  readonly getDialect?: () => BackendDialect
 }
 
 export class AcpOptionManager {
@@ -30,8 +31,14 @@ export class AcpOptionManager {
 
   constructor(private readonly ctx: OptionManagerContext) {}
 
+  private normalize(options: readonly AcpSessionOption[], dialect = this.ctx.getDialect?.()): readonly AcpSessionOption[] {
+    return dialect?.normalizeSessionOptions !== undefined
+      ? dialect.normalizeSessionOptions(options)
+      : options
+  }
+
   get options(): readonly AcpSessionOption[] {
-    return sessionOptions(this.sessionConfig.options, this.sessionConfig.modes, this.sessionConfig.models)
+    return this.normalize(sessionOptions(this.sessionConfig.options, this.sessionConfig.modes, this.sessionConfig.models))
   }
 
   updateSessionConfig(session: { configOptions?: readonly unknown[]; modes?: unknown; models?: unknown }): void {
@@ -70,7 +77,7 @@ export class AcpOptionManager {
         mcpServers: [],
       }, { signal, timeoutMs: this.ctx.sessionSetupTimeoutMs, label: 'session/options' }), this.ctx.traceSetup)
       const parsed = parseWith(resumeSessionResultSchema, result, `${this.ctx.label} session/options`)
-      return sessionOptions(parsed.configOptions ?? [], parsed.modes, parsed.models)
+      return this.normalize(sessionOptions(parsed.configOptions ?? [], parsed.modes, parsed.models), dialect)
     } catch (error) {
       if (error instanceof JsonRpcRemoteError && (error.code === -32601 || error.code === -32602)) return undefined
       const failure = this.ctx.mapRpcError(error, 'options') as Error & { phase?: string }

@@ -6,6 +6,7 @@
  * `src/backends/builtins/` and registering it in `builtins/index.ts`.
  */
 import type { BackendSetup } from '../backend-guidance'
+import type { AcpSessionOption } from '../acp/interaction'
 import type { ResumeStrategy } from '../acp/types'
 import type { CompanionFieldRule } from '../shared/question-model'
 import type { AcpToolDetails } from '../shared/tool-presentation'
@@ -36,6 +37,20 @@ export interface BackendDialect {
   readonly companionFieldRule?: CompanionFieldRule
   /** Optional vendor-specific tool-call normalization hook. */
   normalizeToolCall?(raw: Record<string, unknown>, base: AcpToolDetails): AcpToolDetails
+  /**
+   * Optional vendor-specific session option normalization hook.
+   * Runs after generic ACP `configOptions`/`modes`/`models` parsing so a dialect
+   * can annotate or enrich advertised option metadata without altering wire IDs.
+   */
+  normalizeSessionOptions?(options: readonly AcpSessionOption[]): readonly AcpSessionOption[]
+  /**
+   * Optional vendor-specific explanation when a standard ACP option category
+   * (such as `thought_level`) is unavailable for the current session state.
+   */
+  describeUnavailableOption?(
+    category: 'model' | 'mode' | 'thought_level',
+    options: readonly AcpSessionOption[],
+  ): string | undefined
   /** Optional vendor-specific error hint enrichment. */
   classifyError?(error: { readonly code?: number; readonly message: string; readonly stderrTail?: string }): {
     readonly hint?: string

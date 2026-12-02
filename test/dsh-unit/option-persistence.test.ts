@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest'
+import { ANTIGRAVITY_ORCHESTRATOR_EFFORT_UNAVAILABLE } from '../../src/backends/builtins/antigravity'
 import { AcpSessionBinding } from '../../src/bindings'
 import { AcpCacheStore, AcpSessionStore } from '../../src/storage'
 import { createFakeAgent, backend as makeBackend, memoryStore, silentLogger } from './fixtures'
@@ -173,5 +174,70 @@ describe('ACP option persistence, dialect cancel policy, and brand-new preferenc
     await new Promise(resolve => setTimeout(resolve, 350))
     expect(codexBinding.hasLiveClient).toBe(false)
     expect(codexBinding.notice?.reason).toBe('cancel_recycle')
+  })
+
+  it('normalizes Antigravity Orchestrator options end-to-end and clears/explains thought_level when Orchestrator is active', async () => {
+    const spawner = createRecordingSpawner()
+    const storage = memoryStore()
+    const cacheStore = new AcpCacheStore(undefined, silentLogger)
+    const customAgyBackend = makeBackend({
+      id: 'work-agy',
+      label: 'Work Antigravity',
+      command: process.execPath,
+      args: [FAKE_ACP_PATH],
+      env: { FAKE_ACP_MODE: 'antigravity-orchestrator' },
+    })
+
+    const fake = createFakeAgent({ sessionId: 'sess_agy_orch', provider: 'acp', model: 'work-agy', cwd: '/tmp' })
+    const binding = new AcpSessionBinding({
+      sessionId: fake.sessionId as never,
+      agent: fake.agent,
+      backend: customAgyBackend,
+      cwd: '/tmp',
+      spawner,
+      storage,
+      cacheStore,
+      approval: undefined,
+      logger: silentLogger,
+      liveClientCount: () => 0,
+      maxConcurrentSessions: 4,
+      onClientStateChange: () => {},
+    })
+    bindingsToDispose.push(binding)
+
+    const signal = new AbortController().signal
+    const client = await binding.ensureClient(signal)
+    expect(binding.dialect.id).toBe('antigravity')
+
+    const initialModel = client.options.find(option => option.category === 'model')!
+    expect(initialModel.currentValue).toBe('model:gemini-4-neon')
+    expect(initialModel.options.find(choice => choice.value === 'model:gemini-4-neon')?.description).toBeUndefined()
+    expect(initialModel.options.find(choice => choice.value === 'gemini-pro-orchestrator')?.description).toContain(
+      'Server-managed Plan & Execute (Orchestrator)',
+    )
+
+    // Standalone model exposes thought_level normally.
+    await binding.selectOption('thought_level', 'xhigh', signal)
+    expect(binding.selectedOptionsSnapshot).toEqual({ thought_level: 'xhigh' })
+
+    // Switching to Orchestrator drops thought_level cleanly and clears stale effort preference.
+    await binding.selectOption('model', 'gemini-pro-orchestrator', signal)
+    expect(binding.selectedOptionsSnapshot).toEqual({ model: 'gemini-pro-orchestrator' })
+    expect(client.options.find(option => option.category === 'thought_level')).toBeUndefined()
+
+    // Requesting thought_level while on Orchestrator surfaces the Antigravity-specific explanation.
+    await expect(binding.selectOption('thought_level', 'high', signal)).rejects.toThrow(
+      ANTIGRAVITY_ORCHESTRATOR_EFFORT_UNAVAILABLE,
+    )
+
+    // Switching back to a standalone model restores thought_level selection cleanly.
+    await binding.selectOption('model', 'model:gemini-4-neon', signal)
+    expect(client.options.find(option => option.category === 'thought_level')?.options.map(c => c.value)).toEqual([
+      'low',
+      'high',
+      'xhigh',
+    ])
+    await binding.selectOption('thought_level', 'low', signal)
+    expect(binding.selectedOptionsSnapshot).toEqual({ model: 'model:gemini-4-neon', thought_level: 'low' })
   })
 })

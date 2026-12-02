@@ -66,9 +66,9 @@ const state = {
   cancelResolvers: [],
   permissionSeq: 0,
   reverseSeq: 0,
-  model: 'small',
-  mode: 'ask',
-  effort: 'low',
+  model: MODE === 'antigravity-orchestrator' ? 'model:gemini-4-neon' : 'small',
+  mode: MODE === 'antigravity-orchestrator' ? 'auto' : 'ask',
+  effort: MODE === 'antigravity-orchestrator' ? 'high' : 'low',
   title: undefined,
   exiting: false,
 }
@@ -202,9 +202,53 @@ function mergeCaps(base) {
 const effortOptions = {
   small: [{ value: 'low', name: 'Low' }, { value: 'high', name: 'High' }],
   large: [{ value: 'medium', name: 'Medium' }, { value: 'xhigh', name: 'Extra high' }],
+  'model:gemini-4-neon': [
+    { value: 'low', name: 'Low' },
+    { value: 'high', name: 'High' },
+    { value: 'xhigh', name: 'Extra' },
+  ],
 }
 
 function configOptions() {
+  if (MODE === 'antigravity-orchestrator') {
+    const options = [
+      {
+        id: 'model',
+        name: 'Model',
+        category: 'model',
+        type: 'select',
+        currentValue: state.model,
+        options: [
+          { value: 'model:gemini-4-neon', name: 'Gemini 4 Neon' },
+          { value: 'gemini-pro-orchestrator', name: 'Orchestrator' },
+          { value: 'gemini-pro-orchestrator-neon', name: 'Orchestrator (Neon)' },
+        ],
+      },
+      {
+        id: 'mode',
+        name: 'Mode',
+        category: 'mode',
+        type: 'select',
+        currentValue: state.mode,
+        options: [
+          { value: 'default', name: 'Default' },
+          { value: 'auto', name: 'Auto' },
+        ],
+      },
+    ]
+    const efforts = effortOptions[state.model]
+    if (efforts !== undefined) {
+      options.push({
+        id: 'thought_level',
+        name: 'Thinking Level',
+        category: 'thought_level',
+        type: 'select',
+        currentValue: state.effort,
+        options: efforts,
+      })
+    }
+    return options
+  }
   return [
     { id: 'model', name: 'Model', category: 'model', type: 'select', currentValue: state.model,
       options: [{ value: 'small', name: 'Small' }, { value: 'large', name: 'Large' }] },
@@ -635,7 +679,7 @@ async function handleRequest(id, method, params) {
         protocolVersion: 1,
         agentInfo: MODE.startsWith('catalog-')
           ? { name: '@agentclientprotocol/codex-acp', title: 'Fake Codex ACP', version: '2.12.0' }
-          : MODE === 'agy-inline-404'
+          : MODE === 'agy-inline-404' || MODE === 'antigravity-orchestrator'
             ? { name: 'antigravity', title: 'Antigravity', version: '1.5.17' }
             : { name: 'fake-acp', title: 'Fake ACP', version: '0.0.0' },
         agentCapabilities: caps,
@@ -665,6 +709,26 @@ async function handleRequest(id, method, params) {
       return
     }
     case 'session/set_config_option':
+      if (MODE === 'antigravity-orchestrator') {
+        if (params?.configId === 'model' && ['model:gemini-4-neon', 'gemini-pro-orchestrator', 'gemini-pro-orchestrator-neon'].includes(params.value)) {
+          state.model = params.value
+          const nextEfforts = effortOptions[state.model]
+          if (nextEfforts !== undefined && !nextEfforts.some(option => option.value === state.effort)) {
+            state.effort = nextEfforts[0].value
+          }
+        }
+        else if (params?.configId === 'mode' && ['default', 'auto'].includes(params.value)) state.mode = params.value
+        else if (params?.configId === 'thought_level') {
+          const offered = effortOptions[state.model]
+          if (offered === undefined || !offered.some(option => option.value === params.value)) {
+            return respondError(id, -32602, `Thinking level ${JSON.stringify(String(params.value))} is not offered for model ${JSON.stringify(state.model)}`)
+          }
+          state.effort = params.value
+        }
+        else return respondError(id, -32602, `Unknown config option: ${String(params?.configId ?? '')}`)
+        respond(id, { configOptions: configOptions() })
+        return
+      }
       if (params?.configId === 'model' && ['small', 'large'].includes(params.value)) {
         state.model = params.value
         if (!effortOptions[state.model].some(option => option.value === state.effort)) {

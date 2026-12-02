@@ -277,7 +277,12 @@ export class AcpComposerService extends TypertRemoteService {
       const client = await binding.ensureClient(lifetime)
       this.assertBackend(agent, backend)
       const option = client.options.find(candidate => candidate.category === change.category)
-      if (option === undefined || option.mutable === false) throw new Error(`This backend does not advertise an ACP ${change.category} selector`)
+      if (option === undefined || option.mutable === false) {
+        throw new Error(
+          binding.dialect?.describeUnavailableOption?.(change.category, client.options)
+            ?? `This backend does not advertise an ACP ${change.category} selector`,
+        )
+      }
       await client.selectOption(option, change.value, lifetime)
       return settingsOf(client.options, 'session')
     })

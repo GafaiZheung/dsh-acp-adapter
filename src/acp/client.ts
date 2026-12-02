@@ -207,6 +207,7 @@ export class StdioAcpClient implements AcpClient {
       logger: this.logger,
       mapRpcError: (error, phase) => this.mapRpcError(error, phase),
       onModelChanged: () => { this.reportedContext = undefined },
+      getDialect: () => this.resolvedDialect,
     })
     this.permissionGate = new PermissionGate(this.logger)
     this.normalizer = new AcpNormalizer({

@@ -49,7 +49,12 @@ export function registerAcpCommands(ctx: Context, bridge: AcpBridgeService): voi
         const lifetime = AbortSignal.any([signal, maintenanceSignal])
         const client = await binding.ensureClient(lifetime)
         const option = client.options.find(option => option.category === category)
-        if (option === undefined) throw new Error(`This backend does not advertise an ACP ${category} selector`)
+        if (option === undefined || option.mutable === false) {
+          throw new Error(
+            binding.dialect?.describeUnavailableOption?.(category, client.options)
+              ?? `This backend does not advertise an ACP ${category} selector`,
+          )
+        }
         const requested = rawInput.trim()
         let value = requested
         if (requested === '') {

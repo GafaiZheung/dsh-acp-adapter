@@ -697,7 +697,10 @@ export class AcpSessionBinding {
     const client = await this.ensureClient(signal)
     const option = client.options.find(candidate => candidate.category === category)
     if (option === undefined || option.mutable === false) {
-      throw new Error(`This backend does not advertise an ACP ${category} selector`)
+      throw new Error(
+        this.resolvedDialect.describeUnavailableOption?.(category, client.options)
+          ?? `This backend does not advertise an ACP ${category} selector`,
+      )
     }
     const updated = await client.selectOption(option, value, signal)
     const nextSelected: AcpSelectedOptions = { ...this.selectedOptions, [category]: updated.currentValue }
