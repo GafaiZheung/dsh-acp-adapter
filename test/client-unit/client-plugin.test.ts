@@ -301,13 +301,15 @@ describe('sidebar slots', () => {
     expect(images.size).toBe(4)
   })
 
-  it('uses the same badge in the hover card alongside a localized text label', () => {
+  it('uses the same badge in the hover card alongside a localized text label using DSH hovercard tokens', () => {
     const { ctx, slots } = fakeContext()
     loadModule().apply(ctx as never)
     const rowBadge = slots['sidebar.session.row.trailing']?.[0]?.component(props())
     const hover = slots['sidebar.session.row.hover']?.[0]?.component(props())
     const hoverBadge = hover?.children[0] as Element
     expect(hover?.type).toBe('span')
+    expect(hover?.props['className']).toBe('acp-backend-hover')
+    expect(hover?.props['style']).toMatchObject({ color: 'var(--dsw-alias-hovercard-label-secondary, #cfd3d6)' })
     expect(hoverBadge.props['aria-hidden']).toBe(true)
     expect(hoverBadge.children).toEqual(rowBadge?.children)
     expect(hover?.children[1]).toBe('acpHoverLabel:Codex CLI')

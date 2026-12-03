@@ -37,6 +37,10 @@ const ICON_THEME_STYLES = `
   body[data-ds-dark-theme] .acp-provider-icon { color: #a0aec4; }
   body[data-ds-dark-theme] .acp-provider-icon > .acp-provider-icon-light { display: none; }
   body[data-ds-dark-theme] .acp-provider-icon > .acp-provider-icon-dark { display: block; }
+  .acp-backend-hover { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; line-height: 16px; color: var(--dsw-alias-hovercard-label-secondary, #cfd3d6); overflow-wrap: anywhere; }
+  .acp-backend-hover .acp-provider-icon, body[data-ds-dark-theme] .acp-backend-hover .acp-provider-icon { color: var(--dsw-alias-hovercard-label-secondary, #cfd3d6); }
+  .acp-backend-hover .acp-provider-icon > .acp-provider-icon-light { display: none; }
+  .acp-backend-hover .acp-provider-icon > .acp-provider-icon-dark { display: block; }
   .acp-header-menu-anchor { display: inline-flex; flex: none; align-items: center; }
   .acp-header-trigger { gap: 6px; padding: 0 8px; color: var(--dsw-alias-label-secondary); font-weight: 500; }
   .acp-header-trigger:hover, .acp-header-trigger[aria-expanded="true"] { color: var(--dsw-alias-label-primary); background: var(--dsw-alias-interactive-bg-hover); }
@@ -211,7 +215,16 @@ export function createComponents(React: ReactLike): {
     return React.createElement(
       'span',
       {
-        style: { display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12, lineHeight: '16px', overflowWrap: 'anywhere' },
+        className: 'acp-backend-hover',
+        style: {
+          display: 'inline-flex',
+          alignItems: 'center',
+          gap: 6,
+          fontSize: 12,
+          lineHeight: '16px',
+          color: 'var(--dsw-alias-hovercard-label-secondary, #cfd3d6)',
+          overflowWrap: 'anywhere',
+        },
       },
       renderBadge(info),
       text,
