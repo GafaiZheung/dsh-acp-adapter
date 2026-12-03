@@ -27,7 +27,7 @@ src/
   acp/                    Zero-SDK ACP v1 NDJSON JSON-RPC 2.0 client, normalizer, tracker, permission gate
   backends/               `BackendDescriptor` & `BackendDialect` SPI, registry, `ExecutableResolver`, built-ins
   bridge/                 Dual session/turn FSM (`session-fsm.ts`) and redacted diagnostics ring (`diagnostics.ts`)
-  shared/                 Pure Host/Client shared contracts (`error-catalog.ts`, `question-model.ts`, `tool-presentation.ts`)
+  shared/                 Pure Host/Client shared contracts (`error-catalog.ts`, `file-links.ts`, `question-model.ts`, `tool-presentation.ts`)
   client/                 Browser IIFE bundle: sidebar icons, composer controls, status dock, header pill, `tool.call.toolview` router, `host-compat/`
 locale/
   en.json, zh.json        Client i18n dictionaries and `meta.detail` pointers (must stay key- and placeholder-identical)

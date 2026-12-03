@@ -16,6 +16,7 @@
  *   disposal reject outstanding tool waits and close the stream queue.
  */
 import { randomUUID } from 'node:crypto'
+import { resolve as resolvePath } from 'node:path'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { StreamChunk, TokenUsage } from '@deepseek-ai/dsh-llm'
@@ -45,7 +46,7 @@ import type {
 } from './acp/types'
 import { AcpEventQueue } from './acp/event-queue'
 import { resolveBackendDialect, shouldRecycleAfterCancel } from './backends/registry'
-import type { BackendDialect } from './backends/types'
+import type { AssistantTextNormalizer, BackendDialect } from './backends/types'
 import { SessionDiagnostics } from './bridge/diagnostics'
 import { SessionFsm } from './bridge/session-fsm'
 import type { SessionFsmSnapshot, SessionNotice } from './bridge/session-fsm'
@@ -56,7 +57,8 @@ import type { AcpToolArguments, AcpToolResult } from './tools'
 import { askAcpQuestion } from './questions'
 import type { QuestionsFace } from './questions'
 import { BridgeError, toLlmFailure } from './errors'
-import { formatPermissionSummary } from './shared/tool-presentation'
+import { isAbsoluteLocalPath, parseFileUri } from './shared/file-links'
+import { formatPermissionSummary, safeParseJsonRecord } from './shared/tool-presentation'
 import type { AcpCacheStore, AcpSelectedOptions, AcpSessionRecord, AcpSessionStore } from './storage'
 import { resolveWorktreeAdditionalDirectories } from './worktree'
 
@@ -180,6 +182,7 @@ export class AcpSessionBinding {
   private readonly pendingTools = new Map<string, PendingTool>()
   private readonly activeToolTitles = new Map<string, string>()
   private readonly toolResults = new Map<string, ToolResult>()
+  private readonly observedToolPaths = new Set<string>()
   private readonly stateListeners = new Set<() => void>()
   private lastPlanEntries: readonly BindingPlanStep[] = []
   private idleTimer: ReturnType<typeof setTimeout> | undefined
@@ -459,15 +462,28 @@ export class AcpSessionBinding {
       return
     }
     let index = 0
-    let open: { index: number; type: 'text' | 'reasoning'; text: string } | undefined
-    const closeOpen = (): StreamChunk | undefined => {
-      if (open === undefined) return undefined
+    let open: {
+      index: number
+      type: 'text' | 'reasoning'
+      text: string
+      normalizer?: AssistantTextNormalizer
+    } | undefined
+    const closeOpen = (): StreamChunk[] => {
+      if (open === undefined) return []
+      const chunks: StreamChunk[] = []
+      if (open.type === 'text' && open.normalizer !== undefined) {
+        const tail = open.normalizer.flush()
+        if (tail !== '') {
+          open.text += tail
+          chunks.push({ type: 'text-delta', index: open.index, text: tail })
+        }
+      }
       const block = open.type === 'text'
         ? { type: 'text' as const, text: open.text }
         : { type: 'reasoning' as const, text: open.text }
-      const chunk: StreamChunk = { type: 'block-end', index: open.index, block }
+      chunks.push({ type: 'block-end', index: open.index, block })
       open = undefined
-      return chunk
+      return chunks
     }
 
     try {
@@ -476,8 +492,7 @@ export class AcpSessionBinding {
         try {
           event = await queue.next(signal)
         } catch (error) {
-          const closed = closeOpen()
-          if (closed !== undefined) yield closed
+          for (const closed of closeOpen()) yield closed
           if (signal.aborted || isAbortError(error)) {
             yield { type: 'finish', reason: { kind: 'aborted', failure: { code: 'ABORTED', message: 'ACP prompt cancelled' } } }
             return
@@ -496,17 +511,30 @@ export class AcpSessionBinding {
           case 'thought': {
             const kind = event.type === 'text' ? 'text' : 'reasoning'
             if (open !== undefined && open.type !== kind) {
-              const closed = closeOpen()
-              if (closed !== undefined) yield closed
+              for (const closed of closeOpen()) yield closed
             }
             if (open === undefined) {
-              open = { index: index++, type: kind, text: '' }
+              const normalizer = kind === 'text'
+                ? this.resolvedDialect.createAssistantTextNormalizer?.({
+                  cwd: this.currentCwd,
+                  observedPaths: () => [...this.observedToolPaths],
+                })
+                : undefined
+              open = {
+                index: index++,
+                type: kind,
+                text: '',
+                ...(normalizer === undefined ? {} : { normalizer }),
+              }
               yield { type: 'block-start', index: open.index, blockType: kind }
             }
-            open.text += event.text
-            yield kind === 'text'
-              ? { type: 'text-delta', index: open.index, text: event.text }
-              : { type: 'reasoning-delta', index: open.index, text: event.text }
+            const emitted = open.normalizer !== undefined ? open.normalizer.push(event.text) : event.text
+            if (emitted !== '') {
+              open.text += emitted
+              yield kind === 'text'
+                ? { type: 'text-delta', index: open.index, text: emitted }
+                : { type: 'reasoning-delta', index: open.index, text: emitted }
+            }
             break
           }
           case 'usage': {
@@ -519,8 +547,7 @@ export class AcpSessionBinding {
             break
           }
           case 'tool-start': {
-            const closed = closeOpen()
-            if (closed !== undefined) yield closed
+            for (const closed of closeOpen()) yield closed
             let emitted = 0
             let currentTool: Extract<AcpEvent, { type: 'tool-start' }> | undefined = event
             while (currentTool !== undefined && emitted < 16) {
@@ -558,8 +585,7 @@ export class AcpSessionBinding {
             return
           }
           case 'done': {
-            const closed = closeOpen()
-            if (closed !== undefined) yield closed
+            for (const closed of closeOpen()) yield closed
             if (event.stopReason === 'cancelled') {
               yield { type: 'finish', reason: { kind: 'aborted', failure: { code: 'ABORTED', message: 'ACP prompt cancelled' } } }
               return
@@ -576,8 +602,7 @@ export class AcpSessionBinding {
             return
           }
           case 'error': {
-            const closed = closeOpen()
-            if (closed !== undefined) yield closed
+            for (const closed of closeOpen()) yield closed
             yield { type: 'finish', reason: { kind: 'error', failure: { code: event.code, message: event.message } } }
             return
           }
@@ -664,6 +689,7 @@ export class AcpSessionBinding {
     await this.shutdownClient()
     if (fresh) {
       this.acpSessionId = undefined
+      this.observedToolPaths.clear()
       this.lastResetReason = 'manual_fresh_restart'
       this.fsm.setNotice(
         'manual_restart',
@@ -797,6 +823,7 @@ export class AcpSessionBinding {
     if (this.disposed) return
     this.currentCwd = nextCwd
     this.acpSessionId = undefined
+    this.observedToolPaths.clear()
     if (hadHistory) {
       this.lastResetReason = 'cwd_changed'
       this.fsm.setNotice(
@@ -1261,6 +1288,7 @@ export class AcpSessionBinding {
               this.fsm.markStreaming()
             } else if (event.type === 'tool-start') {
               this.activeToolTitles.set(event.callId, event.title)
+              this.recordObservedFromRawInput(typeof event.rawInput === 'string' ? event.rawInput : undefined)
               this.fsm.trackToolStart(event.callId)
               this.notifyStateChange()
             } else if (event.type === 'plan') {
@@ -1310,6 +1338,7 @@ export class AcpSessionBinding {
   }
 
   private handleToolUpdate(event: Extract<AcpEvent, { type: 'tool-update' }>): void {
+    this.recordObservedFromToolDetails(event.details)
     if (event.status !== 'completed' && event.status !== 'failed' && event.status !== 'cancelled') {
       if (event.details?.title !== undefined && event.details.title.trim() !== '') {
         this.activeToolTitles.set(event.callId, event.details.title)
@@ -1339,6 +1368,72 @@ export class AcpSessionBinding {
       this.toolResults.delete(event.callId)
       pending.reject(new BridgeError('ACP_TOOL_FAILED', event.text === undefined || event.text === '' ? 'ACP tool failed' : event.text))
     }
+  }
+
+  private recordObservedFromToolDetails(details: Extract<AcpEvent, { type: 'tool-update' }>['details']): void {
+    if (details === undefined) return
+    if (details.locations !== undefined) {
+      for (const loc of details.locations) this.recordObservedPath(loc.path)
+    }
+    if (details.diffs !== undefined) {
+      for (const diff of details.diffs) this.recordObservedPath(diff.path)
+    }
+    if (details.read?.path !== undefined) this.recordObservedPath(details.read.path)
+    if (details.search?.paths !== undefined) {
+      for (const entry of details.search.paths) this.recordObservedPath(entry)
+    }
+    this.recordObservedFromRawInput(details.rawInput)
+  }
+
+  private recordObservedFromRawInput(rawInput: string | undefined): void {
+    const parsed = safeParseJsonRecord(rawInput)
+    if (parsed === undefined) return
+    for (const key of [
+      'path',
+      'file_path',
+      'filePath',
+      'target_file',
+      'targetFile',
+      'TargetFile',
+      'AbsolutePath',
+      'absolutePath',
+      'file',
+      'filename',
+      'Path',
+    ] as const) {
+      const value = parsed[key]
+      if (typeof value === 'string') this.recordObservedPath(value)
+    }
+    for (const key of ['paths', 'file_paths', 'TargetFiles'] as const) {
+      const value = parsed[key]
+      if (Array.isArray(value)) {
+        for (const item of value) {
+          if (typeof item === 'string') this.recordObservedPath(item)
+        }
+      }
+    }
+  }
+
+  private recordObservedPath(rawPath: string | undefined): void {
+    if (rawPath === undefined) return
+    const trimmed = rawPath.trim()
+    if (trimmed === '') return
+    const fromUri = parseFileUri(trimmed)
+    let candidate = fromUri?.path ?? trimmed
+    if (fromUri === undefined && /^[A-Za-z][A-Za-z\d+.-]*:/u.test(candidate) && !/^[A-Za-z]:[/\\]/u.test(candidate)) {
+      return
+    }
+    if (!isAbsoluteLocalPath(candidate)) {
+      if (this.currentCwd === '') return
+      candidate = resolvePath(this.currentCwd, candidate)
+    }
+    if (this.observedToolPaths.has(candidate)) {
+      this.observedToolPaths.delete(candidate)
+    } else if (this.observedToolPaths.size >= 512) {
+      const oldest = this.observedToolPaths.values().next().value
+      if (oldest !== undefined) this.observedToolPaths.delete(oldest)
+    }
+    this.observedToolPaths.add(candidate)
   }
 
   private async handlePermission(

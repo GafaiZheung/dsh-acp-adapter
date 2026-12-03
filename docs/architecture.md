@@ -28,7 +28,7 @@ flowchart TB
   end
 
   subgraph Shared["Shared Pure Logic (src/shared/)"]
-    SharedLogic["ErrorCatalog · QuestionModel · ToolPresentation"]
+    SharedLogic["ErrorCatalog · FileLinks · QuestionModel · ToolPresentation"]
   end
 
   subgraph ClientUI["DSH Web Client (src/client/)"]
@@ -62,7 +62,7 @@ Host entry [`src/index.ts`](../src/index.ts) declares `inject = ['llm', 'tools',
 
 ### 1. Backend SPI and executable resolution (`src/backends/`)
 
-- **`builtins/*.ts` & `registry.ts`**: Single source of truth for each built-in backend's `BackendDescriptor` (id, aliases, command, args, env, icon, setup metadata, timeouts, probe candidates) and `BackendDialect` (agent detection, post-cancel recycle policy, stderr noise filters, companion question field rules, option normalization, error classification, in-band turn error detection).
+- **`builtins/*.ts` & `registry.ts`**: Single source of truth for each built-in backend's `BackendDescriptor` (id, aliases, command, args, env, icon, setup metadata, timeouts, probe candidates) and `BackendDialect` (agent detection, post-cancel recycle policy, stderr noise filters, companion question field rules, option normalization, error classification, in-band turn error detection, and streaming assistant-text normalization such as `antigravity-links.ts` rewriting Antigravity `file://` and worktree document references into DSH-clickable links).
 - **`executable-resolver.ts`**: Four-tier resolution for narrow GUI `PATH` environments: L1 explicit absolute path → L2 host `PATH` → L3 platform/backend well-known directories (Homebrew, `~/.local/bin`, pnpm, volta, nvm, fnm, OpenCode.app) → L4 optional non-interactive login-shell probe (`shellPathProbe: true`).
 
 ### 2. Zero-SDK ACP v1 client (`src/acp/`)
@@ -81,9 +81,9 @@ Host entry [`src/index.ts`](../src/index.ts) declares `inject = ['llm', 'tools',
 
 ### 4. Shared logic and Web Client (`src/shared/`, `src/client/`)
 
-- **`src/shared/`**: Pure modules shared by Host and Client for structured error metadata (`error-catalog.ts`), companion question folding (`question-model.ts` for Codex `user_note`, Antigravity `_other`, OpenCode `_custom`), and tool presentation metadata (`tool-presentation.ts`).
+- **`src/shared/`**: Pure modules shared by Host and Client for structured error metadata (`error-catalog.ts`), `file://` and worktree path link parsing/addressing (`file-links.ts`), companion question folding (`question-model.ts` for Codex `user_note`, Antigravity `_other`, OpenCode `_custom`), and tool presentation metadata (`tool-presentation.ts`).
 - **`src/client/index.ts`**: IIFE bundle registered via `window.__ModuleLoader__`, consuming host `react` without bundling it. Mounts sidebar icons (`sidebar.session.row.leading` / `trailing` / `hover`), composer model/effort/permission controls, `AcpStatusDock`, `AcpHeaderPill`, Settings backend readiness rows, and kind-aware `tool.call.toolview` routing (terminal, diff, read, search, web, question, generic fallback).
-- **`src/client/host-compat/`**: Isolates every DSH host UI integration (`model-directory-bridge.ts`, `permission-slot-bridge.ts`, `context-projection-bridge.ts`, `ui-primitives.ts`, `error-boundary.ts`) behind runtime capability probes and React error boundaries so host UI changes degrade safely.
+- **`src/client/host-compat/`**: Isolates every DSH host UI integration (`model-directory-bridge.ts`, `permission-slot-bridge.ts`, `context-projection-bridge.ts`, `file-link-bridge.ts`, `ui-primitives.ts`, `error-boundary.ts`) behind runtime capability probes and React error boundaries so host UI changes degrade safely.
 
 ## Session lifecycle
 

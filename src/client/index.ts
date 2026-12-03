@@ -19,6 +19,8 @@ import { composerRemote, createComposerRemoteSource, registerComposerControls } 
 import { statusRemote, registerStatusControls } from './status'
 import type { ComposerContext, NativeSlotEntry } from './composer'
 import type { StatusContext } from './status'
+import { installFileLinkBridge } from './host-compat/file-link-bridge'
+import type { FileLinkBridgeContext } from './host-compat/file-link-bridge'
 import { resolveHostUiPrimitives } from './host-compat/ui-primitives'
 import { composerNamespace } from '../composer-contract'
 import { statusNamespace } from '../status-contract'
@@ -126,7 +128,7 @@ export interface ClientContextLike {
     bind?(namespace: string): TranslateSeat
   }
   effect?(body: () => () => void, label?: string): unknown
-  inject?(services: readonly string[], apply: (ctx: ClientContextLike & ComposerContext & StatusContext) => void): void
+  inject?(services: readonly string[], apply: (ctx: ClientContextLike & ComposerContext & StatusContext & FileLinkBridgeContext) => void): void
 }
 
 function pickStrings(source: Record<string, unknown>): Record<string, string> {
@@ -300,6 +302,11 @@ export function createApply(requireFn: (id: string) => unknown): (ctx: ClientCon
     // rendered before `remote.$mount()` settles never latch onto raw native models.
     ctx.inject?.(['sessions', 'modelDirectories'], composer => {
       registerComposerControls(composer, React, LOCALE_NAMESPACE, primitives, composerRemoteSource)
+    })
+
+    // Intercept clicks on legacy persisted `file://` links inside ACP chat messages.
+    ctx.inject?.(['sessions', 'sidebarRight'], fileLinks => {
+      installFileLinkBridge(fileLinks)
     })
 
     ctx.inject?.(['remote'], child => {

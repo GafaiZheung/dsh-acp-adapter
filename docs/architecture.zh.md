@@ -28,7 +28,7 @@ flowchart TB
   end
 
   subgraph Shared["Host/Client 共享纯逻辑 (src/shared/)"]
-    SharedLogic["ErrorCatalog · QuestionModel · ToolPresentation"]
+    SharedLogic["ErrorCatalog · FileLinks · QuestionModel · ToolPresentation"]
   end
 
   subgraph ClientUI["DSH Web 客户端 (src/client/)"]
@@ -62,7 +62,7 @@ Host 入口 [`src/index.ts`](../src/index.ts) 声明 `inject = ['llm', 'tools', 
 
 ### 1. 后端扩展 SPI 与可执行文件解析（`src/backends/`）
 
-- **`builtins/*.ts` 与 `registry.ts`**：各内置后端的单一事实源，包含 `BackendDescriptor`（ID、别名、命令、参数、环境变量、图标、安装/登录元数据、超时、候选路径）与 `BackendDialect`（后端识别、取消后回收策略、stderr 噪声过滤、补充问答字段折叠规则、选项规范化、错误分类、回合内文本错误识别）。
+- **`builtins/*.ts` 与 `registry.ts`**：各内置后端的单一事实源，包含 `BackendDescriptor`（ID、别名、命令、参数、环境变量、图标、安装/登录元数据、超时、候选路径）与 `BackendDialect`（后端识别、取消后回收策略、stderr 噪声过滤、补充问答字段折叠规则、选项规范化、错误分类、回合内文本错误识别，以及流式助手文本规范化，如 `antigravity-links.ts` 将 Antigravity 的 `file://` 与 worktree 文档引用转换为 DSH 可直接点击打开的链接）。
 - **`executable-resolver.ts`**：面向 Desktop 窄 `PATH` 的四级解析器：L1 显式绝对路径 → L2 宿主 `PATH` → L3 平台/后端常见目录（Homebrew、`~/.local/bin`、pnpm、volta、nvm、fnm、`OpenCode.app` 等）→ L4 可选非交互登录 shell 探测（`shellPathProbe: true`）。
 
 ### 2. 零 SDK 的 ACP v1 客户端（`src/acp/`）
@@ -81,9 +81,9 @@ Host 入口 [`src/index.ts`](../src/index.ts) 声明 `inject = ['llm', 'tools', 
 
 ### 4. 共享纯逻辑与 Web 客户端（`src/shared/`、`src/client/`）
 
-- **`src/shared/`**：Host 与 Client 共享的纯逻辑模块，包括错误目录（`error-catalog.ts`）、补充问答字段折叠（`question-model.ts`，覆盖 Codex `user_note`、Antigravity `_other`、OpenCode `_custom`）与工具展示元数据（`tool-presentation.ts`）。
+- **`src/shared/`**：Host 与 Client 共享的纯逻辑模块，包括错误目录（`error-catalog.ts`）、`file://` 与工作树文档链接解析/地址构造（`file-links.ts`）、补充问答字段折叠（`question-model.ts`，覆盖 Codex `user_note`、Antigravity `_other`、OpenCode `_custom`）与工具展示元数据（`tool-presentation.ts`）。
 - **`src/client/index.ts`**：通过 `window.__ModuleLoader__` 注册的 IIFE 产物，直接消费宿主 `react` 而不自带 React 副本。负责侧边栏图标（`sidebar.session.row.leading` / `trailing` / `hover`）、Composer 模型/思考强度/权限控件、`AcpStatusDock`、`AcpHeaderPill`、Settings 后端状态行，以及按 `kind` 路由的 `tool.call.toolview`（终端、Diff、代码阅读、搜索、网页、问答与通用降级视图）。
-- **`src/client/host-compat/`**：将所有依赖 DSH 宿主 UI 内部能力的接缝（`model-directory-bridge.ts`、`permission-slot-bridge.ts`、`context-projection-bridge.ts`、`ui-primitives.ts`、`error-boundary.ts`）隔离在能力探测与 `ErrorBoundary` 之后，保证宿主演进时平滑降级。
+- **`src/client/host-compat/`**：将所有依赖 DSH 宿主 UI 内部能力的接缝（`model-directory-bridge.ts`、`permission-slot-bridge.ts`、`context-projection-bridge.ts`、`file-link-bridge.ts`、`ui-primitives.ts`、`error-boundary.ts`）隔离在能力探测与 `ErrorBoundary` 之后，保证宿主演进时平滑降级。
 
 ## 会话生命周期
 

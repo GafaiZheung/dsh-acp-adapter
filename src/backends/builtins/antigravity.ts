@@ -3,6 +3,7 @@ import { defaultAuthHint } from '../../backend-guidance'
 import type { BackendSetup } from '../../backend-guidance'
 import { antigravityCompanionRule } from '../../shared/question-model'
 import type { BackendDescriptor, BackendDialect } from '../types'
+import { createAntigravityLinkNormalizer } from './antigravity-links'
 
 const ANTIGRAVITY_SETUP: BackendSetup = {
   install: ['curl -fsSL https://antigravity.google/cli/install.sh | bash'],
@@ -164,6 +165,9 @@ export const antigravityDialect: BackendDialect = {
       ...(hint === undefined ? {} : { hint }),
       ...(classification?.retryable === undefined ? {} : { retryable: classification.retryable }),
     }
+  },
+  createAssistantTextNormalizer(context) {
+    return createAntigravityLinkNormalizer(context)
   },
 }
 

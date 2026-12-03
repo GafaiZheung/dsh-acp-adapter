@@ -28,6 +28,21 @@ export interface BackendQuirks {
   readonly supportsSessionOptions?: (agentInfo?: { readonly name: string; readonly version: string }) => boolean
 }
 
+export interface AssistantTextNormalizerContext {
+  /** Active session working directory (including checked-out Git worktree root). */
+  readonly cwd: string
+  /** File paths observed from ACP tool calls in this session (live reader). */
+  readonly observedPaths?: () => readonly string[]
+}
+
+/** Stateful streaming text transformer applied to assistant text blocks. */
+export interface AssistantTextNormalizer {
+  /** Consume the next text delta and return the normalized chunk ready to emit. */
+  push(chunk: string): string
+  /** Flush any buffered trailing fragment at the end of a text block. */
+  flush(): string
+}
+
 export interface BackendDialect {
   readonly id: string
   /** Match by configured backend id or negotiated `initialize.agentInfo`. */
@@ -66,6 +81,11 @@ export interface BackendDialect {
     readonly hint?: string
     readonly retryable?: boolean
   } | undefined
+  /**
+   * Optional streaming normalizer for assistant text blocks (e.g. rewriting
+   * Antigravity `file://` and worktree document links into DSH-clickable links).
+   */
+  createAssistantTextNormalizer?(context: AssistantTextNormalizerContext): AssistantTextNormalizer | undefined
 }
 
 export interface PlatformProbeCandidates {
