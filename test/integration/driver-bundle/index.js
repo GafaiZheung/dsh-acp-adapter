@@ -105,6 +105,18 @@ async function run(ctx) {
       check('native model catalog omits acp provider models', Array.isArray(acpModels) && acpModels.length === 0, JSON.stringify(acpModels))
     }
 
+    // ---- volatile settings namespace registered in DSH settings -----------
+    const settings = ctx.get('settings')
+    if (settings !== undefined) {
+      const descriptors = settings.describe({ redactSecrets: true })
+      const acpSettings = descriptors.find(d => d.ns === 'acp-bridge')
+      check('acp-bridge volatile settings descriptor is exposed', acpSettings !== undefined && acpSettings.autoGenerate === false, JSON.stringify(acpSettings?.ns))
+      if (acpSettings !== undefined) {
+        const currentMax = acpSettings.value?.maxConcurrentSessions
+        check('acp-bridge settings carries maxConcurrentSessions', typeof currentMax === 'number' && currentMax >= 1, JSON.stringify(acpSettings.value))
+      }
+    }
+
     // ---- create an ACP-preset session the way the browser does ------------
     const resolved = await presets.resolve('acp-fake')
     check('empty preset resolves', resolved.id === 'acp-fake', JSON.stringify(resolved))

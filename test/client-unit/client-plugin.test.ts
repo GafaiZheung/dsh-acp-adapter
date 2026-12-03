@@ -141,13 +141,19 @@ describe('client bundle registration', () => {
       'acpComposer/action', 'acpComposer/contextUsage', 'acpComposer/diagnostics', 'acpComposer/list', 'acpComposer/select', 'acpComposer/sessionState', 'acpComposer/subscribeSession',
       'acpStatus/check', 'acpStatus/list', 'acpStatus/refresh',
     ])
-    expect(dependencies).toEqual([['sessions', 'modelDirectories'], ['sessions', 'sidebarRight'], ['remote']])
+    expect(dependencies).toEqual([
+      ['sessions', 'modelDirectories'],
+      ['sessions', 'sidebarRight'],
+      ['configForms'],
+      ['remote.agentPresets'],
+      ['remote'],
+    ])
     expect(modelDirectories.directoryFor).not.toBe(makeDirectory)
     releaseMount()
     await vi.waitFor(() => expect(list).toHaveBeenCalledTimes(1))
     expect(slots['settings.general.item']).toHaveLength(1)
-    expect(dependencies[3]).toEqual(['remote.acpComposer'])
-    expect(dependencies[4]).toEqual(['remote.acpStatus'])
+    expect(dependencies[5]).toEqual(['remote.acpComposer'])
+    expect(dependencies[6]).toEqual(['remote.acpStatus'])
   })
 
   it('activates cleanly on a real Cordis Context and switches row icon placement from status snapshot', async () => {
@@ -489,6 +495,7 @@ describe('built artifacts', () => {
       platform: 'browser',
       format: 'iife',
       target: 'es2022',
+      minify: true,
       write: false,
       logLevel: 'silent',
     })
@@ -510,6 +517,7 @@ describe('built artifacts', () => {
       platform: 'browser',
       format: 'iife',
       target: 'es2022',
+      minify: true,
       write: false,
       logLevel: 'silent',
     })
@@ -543,6 +551,7 @@ describe('built artifacts', () => {
       platform: 'browser',
       format: 'iife',
       target: 'es2022',
+      minify: true,
       write: false,
       logLevel: 'silent',
     })

@@ -51,7 +51,8 @@ Host 入口 [`src/index.ts`](../src/index.ts) 声明 `inject = ['llm', 'tools', 
 |---|---|---|
 | 模型路由 | `ctx.llm.registerAdapter(['acp'], bridge.adapter)` | 将绑定到 ACP 预设的 `acp/<backend>` 请求路由到外部 ACP CLI，并在本地处理 `purpose: 'session-title'`，不把标题生成发给外部 CLI。`listModels('acp')` 返回空目录，从而在非 ACP 预设的原生模型选择器中隐藏 `acp` 提供商。 |
 | 镜像工具 | `ctx.tools.register(bridge.acpTool, { when: ({ modelSelection }) => modelSelection.provider === 'acp' })` | 将 ACP `tool_call` / `tool_call_update` 镜像为原生 `tool/call` 与 `tool/result` 会话事件，不在 DSH 侧重复执行命令。 |
-| 会话身份 | `ctx.agentPresets.register({ id: 'acp-<id>', plugins: [] })` | 为每个启用后端注册空身份 preset；未安装 CLI 时仍注册并在描述中附带安装命令。 |
+| 会话身份 | `ctx.agentPresets.register({ id: 'acp-<id>', plugins: [] })` | 为每个启用后端注册空身份 preset，使用精简的双语介绍文案（中/英），并跟随 DSH `locale` 设置与客户端 `ctx.locale` 同步更新。 |
+| 插件配置 | `.volatile()` `Config`（`dsh-settings`）+ `plugins.bundle.config` | 通过 `ctx.configForms.get('acp-bridge')` 在 DSH 插件详情页提供运行限制、常规开关与各后端覆盖项的可视化配置，并在 `loader/volatile-update` 时热生效而不重启插件。 |
 | 侧边栏投影 | `ctx.sessionProjections.register({ wire, summary })` | 从 preset 或 `model/selection` 事件推导 `{ backend, label, icon }`，供客户端渲染侧边栏图标。 |
 | 提示词与工具隔离 | `system-prompt/assemble`、`tools/post-execute`、`agent/pre-step` | 清空 ACP 会话上的宿主系统提示词与重复工具提醒，确保外部 CLI 独立维护自身上下文。 |
 | Host–Client RPC | `src/remotes.ts`（`acpComposer`、`acpStatus`） | 通过单一 Typert Host contribution 暴露实时会话流、模型/思考强度/权限模式目录、上下文占用、就绪度检测与会话操作。 |
@@ -81,9 +82,9 @@ Host 入口 [`src/index.ts`](../src/index.ts) 声明 `inject = ['llm', 'tools', 
 
 ### 4. 共享纯逻辑与 Web 客户端（`src/shared/`、`src/client/`）
 
-- **`src/shared/`**：Host 与 Client 共享的纯逻辑模块，包括错误目录（`error-catalog.ts`）、`file://` 与工作树文档链接解析/地址构造（`file-links.ts`）、补充问答字段折叠（`question-model.ts`，覆盖 Codex `user_note`、Antigravity `_other`、OpenCode `_custom`）与工具展示元数据（`tool-presentation.ts`）。
-- **`src/client/index.ts`**：通过 `window.__ModuleLoader__` 注册的 IIFE 产物，直接消费宿主 `react` 而不自带 React 副本。负责侧边栏图标（`sidebar.session.row.leading` / `trailing` / `hover`）、Composer 模型/思考强度/权限控件、`AcpStatusDock`、`AcpHeaderPill`、Settings 后端状态行，以及按 `kind` 路由的 `tool.call.toolview`（终端、Diff、代码阅读、搜索、网页、问答与通用降级视图）。
-- **`src/client/host-compat/`**：将所有依赖 DSH 宿主 UI 内部能力的接缝（`model-directory-bridge.ts`、`permission-slot-bridge.ts`、`context-projection-bridge.ts`、`file-link-bridge.ts`、`ui-primitives.ts`、`error-boundary.ts`）隔离在能力探测与 `ErrorBoundary` 之后，保证宿主演进时平滑降级。
+- **`src/shared/`**：Host 与 Client 共享的纯逻辑模块，包括错误目录（`error-catalog.ts`）、`file://` 与工作树文档链接解析/地址构造（`file-links.ts`）、精简双语会话预设文案（`preset-descriptions.ts`）、补充问答字段折叠（`question-model.ts`，覆盖 Codex `user_note`、Antigravity `_other`、OpenCode `_custom`）与工具展示元数据（`tool-presentation.ts`）。
+- **`src/client/index.ts`**：通过 `window.__ModuleLoader__` 注册的压缩 IIFE 产物，直接消费宿主 `react` 而不自带 React 副本。负责侧边栏图标（`sidebar.session.row.leading` / `trailing` / `hover`）、Composer 模型/思考强度/权限控件、`AcpStatusDock`、`AcpHeaderPill`、DSH 插件详情页配置表单（`plugin-settings.ts` → `plugins.bundle.config`）、Settings 后端状态行，以及按 `kind` 路由的 `tool.call.toolview`（终端、Diff、代码阅读、搜索、网页、问答与通用降级视图）。
+- **`src/client/host-compat/`**：将所有依赖 DSH 宿主 UI 内部能力的接缝（`model-directory-bridge.ts`、`permission-slot-bridge.ts`、`context-projection-bridge.ts`、`file-link-bridge.ts`、`preset-i18n-bridge.ts`、`ui-primitives.ts`、`error-boundary.ts`）隔离在能力探测与 `ErrorBoundary` 之后，保证宿主演进时平滑降级。
 
 ## 会话生命周期
 

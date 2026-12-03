@@ -8,8 +8,9 @@ For backend CLI installation, login, and error-code troubleshooting, see [Backen
 
 ## Entry points in DSH
 
-1. **New Session preset picker:** Choose `Codex CLI`, `Claude Code`, `Antigravity`, `OpenCode`, or a custom backend preset directly in the hero preset picker when creating a new session. Uninstalled backends stay visible with install commands in their descriptions. The internal `acp` provider is omitted from the native model picker on DSH's default and third-party presets.
-2. **Settings → General → ACP backends:** Inspect resolved binaries, click **Check** to run `initialize` and read advertised sign-in status, or run `/acp-status` in any session.
+1. **New Session preset picker:** Choose `Codex CLI`, `Claude Code`, `Antigravity`, `OpenCode`, or a custom backend preset directly in the hero preset picker when creating a new session. Preset descriptions stay concise and follow DSH's active UI language (`en` / `zh`); uninstalled backends note `/acp-status` for setup steps. The internal `acp` provider is omitted from the native model picker on DSH's default and third-party presets.
+2. **Plugins → ACP Bridge (`plugins.bundle.config`):** Configure runtime limits (`maxConcurrentSessions`, `catalogCacheTtlMs`), general toggles (`includeBuiltins`, `registerPresets`, `sidebarIconPlacement`, `shellPathProbe`, `debug`), and per-backend enable switches, executable overrides, and idle timeouts directly in DSH's plugin settings page with live hot-apply.
+3. **Settings → General → ACP backends:** Inspect resolved binaries, click **Check** to run `initialize` and read advertised sign-in status, or run `/acp-status` in any session.
 
 ## Configuration reference
 

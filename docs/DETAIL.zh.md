@@ -8,8 +8,9 @@
 
 ## DSH 中的使用入口
 
-1. **新建会话的 preset 选择器**：新建会话时在 hero 区的 preset 选择器直接选择 `Codex CLI`、`Claude Code`、`Antigravity`、`OpenCode` 或自定义后端预设。未安装的后端仍会显示，并在描述中给出安装命令。DSH 默认预设及其他插件预设使用的原始模型选择器不再展示 `acp` 提供商。
-2. **Settings → General → ACP 后端**：查看已解析的可执行文件并点击**检测**执行 `initialize` 与登录状态读取，或在任意会话运行 `/acp-status`。
+1. **新建会话的 preset 选择器**：新建会话时在 hero 区的 preset 选择器直接选择 `Codex CLI`、`Claude Code`、`Antigravity`、`OpenCode` 或自定义后端预设。预设介绍保持精简并跟随 DSH 当前界面语言（中/英）；未安装后端提示运行 `/acp-status` 查看安装指引。DSH 默认预设及其他插件预设使用的原始模型选择器不再展示 `acp` 提供商。
+2. **插件 → ACP 桥接（`plugins.bundle.config`）**：在 DSH 插件详情页直接配置并热生效运行限制（`maxConcurrentSessions`、`catalogCacheTtlMs`）、常规选项（`includeBuiltins`、`registerPresets`、`sidebarIconPlacement`、`shellPathProbe`、`debug`）及各后端启用开关、可执行路径和空闲回收时长。
+3. **Settings → General → ACP 后端**：查看已解析的可执行文件并点击**检测**执行 `initialize` 与登录状态读取，或在任意会话运行 `/acp-status`。
 
 ## 配置参考
 

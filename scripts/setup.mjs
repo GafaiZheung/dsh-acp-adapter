@@ -198,7 +198,7 @@ function runBuild() {
     'src/index.ts', '--bundle', '--platform=node', '--format=esm', '--target=node22', '--outfile=index.js', '--external:@deepseek-ai/*',
   ], { cwd: REPO, stdio: 'inherit' })
   execFileSync(esbuildBin, [
-    'src/client/index.ts', '--bundle', '--platform=browser', '--format=iife', '--target=es2022', '--outfile=client.js',
+    'src/client/index.ts', '--bundle', '--platform=browser', '--format=iife', '--target=es2022', '--minify', '--outfile=client.js',
   ], { cwd: REPO, stdio: 'inherit' })
 }
 

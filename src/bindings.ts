@@ -88,7 +88,7 @@ export interface BindingOptions {
   readonly logger: AcpLogger
   /** Number of bindings currently holding a live CLI process. */
   readonly liveClientCount: () => number
-  readonly maxConcurrentSessions: number
+  readonly maxConcurrentSessions: number | (() => number)
   /** Called whenever this binding starts or stops holding a live process. */
   readonly onClientStateChange: () => void
   readonly onImageCapability?: (supported: boolean) => void
@@ -147,7 +147,7 @@ export class AcpSessionBinding {
   private readonly questions: QuestionsFace | undefined
   private readonly logger: AcpLogger
   private readonly liveClientCount: () => number
-  private readonly maxConcurrentSessions: number
+  private readonly maxConcurrentSessionsLimit: () => number
   private readonly onClientStateChange: () => void
   private readonly onImageCapability: BindingOptions['onImageCapability']
   private readonly onPromptCapabilities: BindingOptions['onPromptCapabilities']
@@ -206,7 +206,9 @@ export class AcpSessionBinding {
     this.questions = options.questions
     this.logger = options.logger
     this.liveClientCount = options.liveClientCount
-    this.maxConcurrentSessions = options.maxConcurrentSessions
+    this.maxConcurrentSessionsLimit = typeof options.maxConcurrentSessions === 'function'
+      ? options.maxConcurrentSessions
+      : () => options.maxConcurrentSessions as number
     this.onClientStateChange = options.onClientStateChange
     this.onImageCapability = options.onImageCapability
     this.onPromptCapabilities = options.onPromptCapabilities
@@ -1024,10 +1026,11 @@ export class AcpSessionBinding {
       this.client = undefined
       this.onClientStateChange()
     }
-    if (this.liveClientCount() >= this.maxConcurrentSessions) {
+    const maxConcurrentSessions = this.maxConcurrentSessionsLimit()
+    if (this.liveClientCount() >= maxConcurrentSessions) {
       throw new BridgeError(
         'ACP_SESSION_LIMIT',
-        `The ACP bridge is already running ${String(this.maxConcurrentSessions)} CLI processes; close another ACP session or raise maxConcurrentSessions`,
+        `The ACP bridge is already running ${String(maxConcurrentSessions)} CLI processes; close another ACP session or raise maxConcurrentSessions`,
       )
     }
     const questions = this.questions

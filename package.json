@@ -62,7 +62,7 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "build:host": "esbuild src/index.ts --bundle --platform=node --format=esm --target=node22 --outfile=index.js --external:@deepseek-ai/*",
-    "build:client": "esbuild src/client/index.ts --bundle --platform=browser --format=iife --target=es2022 --outfile=client.js",
+    "build:client": "esbuild src/client/index.ts --bundle --platform=browser --format=iife --target=es2022 --minify --outfile=client.js",
     "build": "pnpm run build:host && pnpm run build:client",
     "verify:bundle": "node scripts/setup.mjs verify-bundle",
     "prepare": "node scripts/setup.mjs prepare",

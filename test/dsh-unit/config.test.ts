@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { resolveConfig } from '../../src/config'
+import { Config, resolveConfig } from '../../src/config'
 import { BUILTIN_BACKENDS } from '../../src/acp/presets'
 import { BridgeError } from '../../src/errors'
 
@@ -127,5 +127,39 @@ describe('resolveConfig', () => {
   it('accepts an empty backend set (plugin still loads)', () => {
     const resolved = resolveConfig({})
     expect(resolved.backends).toEqual([])
+  })
+
+  it('marks runtime settings fields volatile for DSH Plugin Settings and unwraps Volatile values', () => {
+    const dict = Config.dict as Record<string, { meta?: { volatile?: boolean } }>
+    for (const key of [
+      'includeBuiltins',
+      'backends',
+      'registerPresets',
+      'sidebarIconPlacement',
+      'shellPathProbe',
+      'maxConcurrentSessions',
+      'catalogCacheTtlMs',
+      'debug',
+    ]) {
+      expect(dict[key]?.meta?.volatile, `${key} should be volatile`).toBe(true)
+    }
+
+    const parsed = Config({
+      includeBuiltins: true,
+      maxConcurrentSessions: 6,
+      catalogCacheTtlMs: 0,
+      sidebarIconPlacement: 'leading',
+      shellPathProbe: true,
+      debug: true,
+      backends: { codex: { enabled: false } },
+    })
+    const resolved = resolveConfig(parsed)
+    expect(resolved.maxConcurrentSessions).toBe(6)
+    expect(resolved.catalogCacheTtlMs).toBe(0)
+    expect(resolved.sidebarIconPlacement).toBe('leading')
+    expect(resolved.shellPathProbe).toBe(true)
+    expect(resolved.debug).toBe(true)
+    expect(resolved.backends.some(b => b.id === 'codex')).toBe(false)
+    expect(resolved.backends.some(b => b.id === 'claude-code')).toBe(true)
   })
 })

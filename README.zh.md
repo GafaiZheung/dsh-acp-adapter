@@ -82,6 +82,8 @@ pnpm run setup -- install --profile desktop
 
 ## 配置
 
+打开 DSH 的 **插件 → ACP 桥接** 页面即可像内置子智能体插件一样可视化配置并实时保存生效（包括 `maxConcurrentSessions`、`catalogCacheTtlMs`、`includeBuiltins`、`registerPresets`、`sidebarIconPlacement`、`shellPathProbe`、`debug` 以及各后端开关、命令路径与空闲回收时长）。
+
 默认 [`cordis.patch.yml`](cordis.patch.yml) 开启了 `includeBuiltins: true`，因此在 profile 的 `cordis.patch.yml` 中只需写出需要局部覆盖的字段，其余内置后端会自动继承：
 
 ```yaml

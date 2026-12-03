@@ -82,6 +82,8 @@ Open **Settings → General → ACP backends** (or run `/acp-status` in any sess
 
 ## Configuration
 
+Open **Plugins → ACP Bridge** in DSH to configure runtime limits (`maxConcurrentSessions`, `catalogCacheTtlMs`), general toggles (`includeBuiltins`, `registerPresets`, `sidebarIconPlacement`, `shellPathProbe`, `debug`), and per-backend switches or command/idle overrides live — just like DSH's built-in Subagent settings.
+
 The default [`cordis.patch.yml`](cordis.patch.yml) enables `includeBuiltins: true`, so partial overrides in your profile's `cordis.patch.yml` inherit all other built-in backends automatically:
 
 ```yaml

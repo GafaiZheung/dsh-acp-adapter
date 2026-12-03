@@ -39,11 +39,24 @@ export const inject = ['llm', 'tools', 'agents', 'subprocess', 'sessionProjectio
 export { Config }
 export type { BridgeConfig }
 
+interface SettingsPresentationService {
+  configure?(presentation: { auto?: boolean }, owner?: unknown): () => void
+}
+
 /** Plugin activation. */
 export async function apply(ctx: Context, config: BridgeConfig): Promise<void> {
   const resolved = resolveConfig(config)
   const logger = ctx.logger
   const bridge = new AcpBridgeService(ctx, resolved)
+
+  // Inform DSH's settings service that this bundle supplies its own
+  // `plugins.bundle.config` configuration page rather than an auto-generated one.
+  ctx.inject?.(['settings'], (child) => {
+    child.effect(() => {
+      const settings = child.get('settings', false) as SettingsPresentationService | undefined
+      return settings?.configure?.({ auto: false }, ctx.fiber) ?? (() => {})
+    }, 'acp-bridge: settings presentation')
+  })
 
   // 1. Provider route first: it must exist before any session can select it.
   ctx.effect(() => ctx.llm.registerAdapter(['acp'], bridge.adapter), 'acp-bridge: llm adapter')
@@ -97,6 +110,26 @@ export async function apply(ctx: Context, config: BridgeConfig): Promise<void> {
   }, { prepend: true })
   ctx.on('agent/inbox/inserted', ({ agent, message }) => bridge.onInboxInserted(agent, message))
   ctx.on('workspace/session-archived', request => bridge.onSessionArchived(request))
+
+  // Live settings updates from DSH Plugin Settings (`dsh-settings` volatile fields)
+  // and DSH UI language changes (`locale` settings namespace).
+  ;(ctx as unknown as { on(event: string, listener: (...args: unknown[]) => void): () => void }).on('loader/volatile-update', () => {
+    try {
+      const next = resolveConfig(config)
+      void bridge.reconfigure(next).catch((error) => {
+        logger.warn(`acp-bridge: live configuration update failed: ${error instanceof Error ? error.message : String(error)}`)
+      })
+    } catch (error) {
+      logger.warn(`acp-bridge: ignored invalid live configuration update: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  })
+  ;(ctx as unknown as { on(event: string, listener: (...args: unknown[]) => void): () => void }).on('settings/document-updated', (ns: unknown) => {
+    if (String(ns) === 'locale') {
+      void bridge.refreshPresetLocale().catch((error) => {
+        logger.warn(`acp-bridge: could not refresh preset locale: ${error instanceof Error ? error.message : String(error)}`)
+      })
+    }
+  })
 
   // 5. Plugin reload/HMR: bind already-live ACP sessions again (never spawns).
   bridge.hydrateLiveAgents()

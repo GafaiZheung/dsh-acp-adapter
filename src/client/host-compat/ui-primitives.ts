@@ -25,9 +25,14 @@ export type DshMenuEntry =
 
 export interface DshUiPrimitives {
   readonly Button?: unknown
+  readonly Input?: unknown
   readonly Pill?: unknown
   readonly Menu?: unknown
+  readonly SettingsForm?: unknown
+  readonly SettingsValueField?: unknown
   readonly StateDot?: unknown
+  readonly Switch?: unknown
+  readonly Tag?: unknown
   readonly Tooltip?: unknown
   readonly IconChecklistOutlineRegular?: unknown
   readonly IconChevronDownOutlineRegular?: unknown

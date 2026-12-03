@@ -17,10 +17,14 @@ import icons from './assets/provider-icons.json'
 import { createToolCard } from './tool-card'
 import { composerRemote, createComposerRemoteSource, registerComposerControls } from './composer'
 import { statusRemote, registerStatusControls } from './status'
+import { registerPluginSettings } from './plugin-settings'
 import type { ComposerContext, NativeSlotEntry } from './composer'
 import type { StatusContext } from './status'
+import type { PluginSettingsContext } from './plugin-settings'
 import { installFileLinkBridge } from './host-compat/file-link-bridge'
 import type { FileLinkBridgeContext } from './host-compat/file-link-bridge'
+import { installPresetI18nBridge } from './host-compat/preset-i18n-bridge'
+import type { PresetI18nBridgeContext } from './host-compat/preset-i18n-bridge'
 import { resolveHostUiPrimitives } from './host-compat/ui-primitives'
 import { composerNamespace } from '../composer-contract'
 import { statusNamespace } from '../status-contract'
@@ -82,6 +86,27 @@ const ICON_THEME_STYLES = `
   .acp-dock-plan-item { display: flex; align-items: center; gap: 10px; min-width: 0; font-size: 13px; line-height: 20px; color: var(--dsw-alias-label-secondary); }
   .acp-dock-plan-glyph { display: grid; flex: none; place-items: center; width: 16px; height: 16px; }
   .acp-dock-plan-content { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .acp-settings-section { display: flex; flex-direction: column; gap: 12px; padding: 12px 0; border-top: 0.5px solid var(--dsw-alias-border-l2); }
+  .acp-settings-section:first-child { border-top: 0; padding-top: 0; }
+  .acp-settings-heading { margin: 0; font-size: 13px; line-height: 18px; font-weight: 600; color: var(--dsw-alias-label-primary); }
+  .acp-settings-limits { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 16px; }
+  .acp-settings-limit, .acp-settings-field { min-width: 0; display: flex; flex-direction: column; gap: 4px; }
+  .acp-settings-list, .acp-settings-backends { display: flex; flex-direction: column; gap: 10px; }
+  .acp-settings-row, .acp-settings-backend-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+  .acp-settings-row-text { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+  .acp-settings-row-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  .acp-settings-row-title { font-size: 13px; line-height: 18px; font-weight: 500; color: var(--dsw-alias-label-primary); }
+  .acp-settings-row-hint, .acp-settings-field-label { margin: 0; font-size: 12px; line-height: 17px; color: var(--dsw-alias-label-secondary); }
+  .acp-settings-row-control { flex: none; display: flex; align-items: center; }
+  .acp-settings-select, .acp-settings-input { box-sizing: border-box; width: 100%; height: 32px; padding: 0 10px; border: 0.5px solid var(--dsw-alias-border-l2); border-radius: var(--dsw-radius-sm, 6px); background: transparent; color: var(--dsw-alias-label-primary); font-size: 13px; }
+  .acp-settings-select { width: auto; min-width: 180px; }
+  .acp-settings-backend { display: flex; flex-direction: column; gap: 10px; padding: 10px 12px; border: 0.5px solid var(--dsw-alias-border-l2); border-radius: var(--dsw-radius-md, 8px); }
+  .acp-settings-backend-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 10px; }
+  .acp-settings-code { font-size: 11px; color: var(--dsw-alias-label-tertiary); }
+  .acp-settings-badge { font-size: 11px; padding: 1px 6px; border-radius: 999px; background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-secondary); }
+  .acp-settings-reset { border: 0; background: transparent; padding: 0 4px; color: var(--dsw-alias-label-secondary); font-size: 12px; cursor: pointer; text-decoration: underline; }
+  .acp-settings-error { margin: 0; font-size: 12px; line-height: 16px; color: var(--dsw-alias-state-error-primary, #b91c1c); }
+  .acp-settings-actions { display: flex; justify-content: flex-end; gap: 8px; padding-top: 8px; }
 `
 
 /** ACP backend identity read from `projectionValues.acp`. */
@@ -128,7 +153,7 @@ export interface ClientContextLike {
     bind?(namespace: string): TranslateSeat
   }
   effect?(body: () => () => void, label?: string): unknown
-  inject?(services: readonly string[], apply: (ctx: ClientContextLike & ComposerContext & StatusContext & FileLinkBridgeContext) => void): void
+  inject?(services: readonly string[], apply: (ctx: ClientContextLike & ComposerContext & StatusContext & FileLinkBridgeContext & PluginSettingsContext & PresetI18nBridgeContext) => void): void
 }
 
 function pickStrings(source: Record<string, unknown>): Record<string, string> {
@@ -307,6 +332,18 @@ export function createApply(requireFn: (id: string) => unknown): (ctx: ClientCon
     // Intercept clicks on legacy persisted `file://` links inside ACP chat messages.
     ctx.inject?.(['sessions', 'sidebarRight'], fileLinks => {
       installFileLinkBridge(fileLinks)
+    })
+
+    // Register the ACP Bridge configuration form on DSH's Plugins detail page.
+    ctx.inject?.(['configForms'], settingsCtx => {
+      registerPluginSettings(settingsCtx, React, PLUGIN_ID, LOCALE_NAMESPACE, primitives, placement => {
+        mountRowIcon(placement)
+      })
+    })
+
+    // Localize ACP agent preset descriptions against DSH's active browser locale.
+    ctx.inject?.(['remote.agentPresets'], presetsCtx => {
+      installPresetI18nBridge(presetsCtx, LOCALE_NAMESPACE)
     })
 
     ctx.inject?.(['remote'], child => {

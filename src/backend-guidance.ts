@@ -12,6 +12,7 @@
  */
 
 import type { ExecutableSource } from './backends/executable-resolver'
+import { formatPresetDescription } from './shared/preset-descriptions'
 
 /** Install, sign-in, verification, and documentation facts for one backend. */
 export interface BackendSetup {
@@ -155,16 +156,13 @@ function signInSentence(backend: GuidanceBackend): string {
   return backend.authHint ?? defaultAuthHint(backend.setup) ?? 'Sign in with the backend CLI first.'
 }
 
-/** One sentence for the New Session preset picker. */
-export function presetDescription(backend: GuidanceBackend, readiness: BackendReadiness | undefined): string {
-  const signIn = signInSentence(backend)
-  if (readiness?.status === 'missing') {
-    return `Not installed — ${installSentence(backend)} ${signIn} Run /acp-status for details.`
-  }
-  if (readiness?.status === 'error') {
-    return `Installation found but startup failed — run /acp-status. ${signIn}`
-  }
-  return `ACP agent CLI: ${backend.command}. ${signIn}`
+/** One concise localized sentence for the New Session preset picker. */
+export function presetDescription(
+  backend: GuidanceBackend,
+  readiness: BackendReadiness | undefined,
+  locale?: string,
+): string {
+  return formatPresetDescription(backend, readiness?.status, locale)
 }
 
 /** Model-picker description; readiness is part of discovery before selection. */

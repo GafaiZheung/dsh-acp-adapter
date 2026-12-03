@@ -53,7 +53,14 @@ import type { StorageDomainFacility } from './storage'
 import type { QuestionsFace } from './questions'
 import type { AttachmentFace } from './attachments'
 import { registerAcpCommands } from './commands'
+import { normalizePresetLocale } from './shared/preset-descriptions'
+import type { PresetLocale } from './shared/preset-descriptions'
 import { parseForgeWorktreeRecord } from './worktree'
+
+/** Optional DSH `settings` service face (used to inspect active locale preference). */
+interface SettingsServiceFace {
+  describe?(): ReadonlyArray<{ readonly ns: string; readonly value?: unknown }>
+}
 
 /** Working-directory service face. */
 interface WorkingDirectoryFace {
@@ -89,9 +96,9 @@ export class AcpBridgeService implements AdapterBridge {
   readonly acpTool: ToolDefinition
 
   private readonly ctx: Context
-  private readonly config: ResolvedConfig
+  private config: ResolvedConfig
   private readonly logger: AcpLogger
-  private readonly backends: readonly ResolvedBackend[]
+  private backends: readonly ResolvedBackend[]
   private readonly backendById = new Map<string, ResolvedBackend>()
   private readonly backendByPreset = new Map<string, ResolvedBackend>()
   private readonly imageCapabilities = new Map<string, boolean>()
@@ -105,8 +112,10 @@ export class AcpBridgeService implements AdapterBridge {
   private readonly storage: AcpSessionStore
   private readonly cache: AcpCacheStore
   private readonly diagnostics = new SessionDiagnostics(50)
-  private readonly resolver: ExecutableResolver | undefined
-  private readonly spawner: AcpProcessSpawner
+  private readonly subprocess: SubprocessFace | undefined
+  private resolver: ExecutableResolver | undefined
+  private spawner: AcpProcessSpawner
+  private readonly delegatingSpawner: AcpProcessSpawner
   private agentPresets: AgentPresetRegistryLike | undefined
   private readonly agents: AgentRegistryFace | undefined
   private readonly approval: ApprovalFace | undefined
@@ -118,6 +127,10 @@ export class AcpBridgeService implements AdapterBridge {
   private readonly appliedTitles = new Map<string, { title: string; eventSeq: number }>()
   private readonly applyingBackendTitle = new Set<string>()
   private presetRegistrar: AcpPresetRegistrar | undefined
+  private presetRegistrationDeferred = false
+  private presetSyncTail: Promise<void> = Promise.resolve()
+  private reconfigureTail: Promise<void> = Promise.resolve()
+  private lastPresetLocale: PresetLocale | undefined
   private projectionHandle: ProjectionHandle<AcpProjectionState> | undefined
   private started = false
   private disposed = false
@@ -138,6 +151,7 @@ export class AcpBridgeService implements AdapterBridge {
       this.backendByPreset.set(backend.presetId, backend)
     }
     const subprocess = ctx.get('subprocess', false) as SubprocessFace | undefined
+    this.subprocess = subprocess
     const storageDomain = ctx.get('storageDomain', false) as StorageDomainFacility | undefined
     if (subprocess === undefined) {
       this.spawner = unavailableSpawner()
@@ -151,6 +165,10 @@ export class AcpBridgeService implements AdapterBridge {
         createDshProcessSpawner(subprocess),
         command => this.probeCandidatesForCommand(command),
       )
+    }
+    this.delegatingSpawner = {
+      spawn: spec => this.spawner.spawn(spec),
+      resolveExecutable: (command, env, signal) => this.spawner.resolveExecutable(command, env, signal),
     }
     this.storage = new AcpSessionStore(storageDomain, this.logger)
     this.cache = new AcpCacheStore(storageDomain, this.logger)
@@ -434,20 +452,138 @@ export class AcpBridgeService implements AdapterBridge {
     this.ctx.inject?.(['commands'], (child: Context) => registerAcpCommands(child, this))
   }
 
+  /** Resolve the active DSH locale (`zh` or `en`) for Host-registered preset copy. */
+  resolveActiveLocale(): PresetLocale {
+    try {
+      const settings = this.ctx.get('settings', false) as SettingsServiceFace | undefined
+      const descriptors = settings?.describe?.()
+      const localeView = Array.isArray(descriptors)
+        ? descriptors.find(entry => entry.ns === 'locale')
+        : undefined
+      const pref = (localeView?.value as { preference?: unknown } | undefined)?.preference
+      if (typeof pref === 'string' && pref.trim() !== '') {
+        return normalizePresetLocale(pref)
+      }
+    } catch {
+      // Optional settings service unavailable during early boot or minimal tests.
+    }
+    const envLocale = process.env.LC_ALL || process.env.LC_MESSAGES || process.env.LANG
+    if (envLocale !== undefined && envLocale.trim() !== '' && !/^(?:c|posix)(?:\.|$)/i.test(envLocale.trim())) {
+      return normalizePresetLocale(envLocale)
+    }
+    try {
+      return normalizePresetLocale(Intl.DateTimeFormat().resolvedOptions().locale)
+    } catch {
+      return 'en'
+    }
+  }
+
+  /** Apply a live volatile configuration update without restarting the plugin. */
+  reconfigure(nextConfig: ResolvedConfig): Promise<void> {
+    const run = this.reconfigureTail.catch(() => {}).then(async () => {
+      if (this.disposed) return
+      const previous = this.config
+      const prevBackendsKey = backendFingerprint(previous.backends)
+      const nextBackendsKey = backendFingerprint(nextConfig.backends)
+      const shellPathChanged = previous.shellPathProbe !== nextConfig.shellPathProbe
+
+      this.config = nextConfig
+      this.backends = nextConfig.backends
+      this.backendById.clear()
+      this.backendByPreset.clear()
+      for (const backend of nextConfig.backends) {
+        this.backendById.set(backend.id, backend)
+        this.backendByPreset.set(backend.presetId, backend)
+      }
+
+      if (shellPathChanged && this.subprocess !== undefined) {
+        this.resolver = new ExecutableResolver({
+          probe: this.subprocess,
+          logger: this.logger,
+          shellPathProbe: nextConfig.shellPathProbe,
+        })
+        this.spawner = this.resolver.wrapSpawner(
+          createDshProcessSpawner(this.subprocess),
+          command => this.probeCandidatesForCommand(command),
+        )
+      }
+
+      for (const [sessionId, binding] of [...this.bindings.entries()]) {
+        if (!this.backendById.has(binding.backend.id) && !binding.promptOpen) {
+          await this.detach(sessionId as SessionId)
+        }
+      }
+
+      if (this.started && (prevBackendsKey !== nextBackendsKey || shellPathChanged)) {
+        for (const id of [...this.readiness.keys()]) {
+          if (!this.backendById.has(id)) this.readiness.delete(id)
+        }
+        await this.refreshReadiness()
+      }
+
+      if (this.started && (
+        prevBackendsKey !== nextBackendsKey
+        || previous.registerPresets !== nextConfig.registerPresets
+        || shellPathChanged
+      )) {
+        await this.syncPresets()
+      }
+    })
+    this.reconfigureTail = run
+    return run
+  }
+
+  /** Re-register preset descriptions when DSH's `locale` setting changes. */
+  async refreshPresetLocale(): Promise<void> {
+    if (this.disposed || !this.started || !this.config.registerPresets) return
+    const nextLocale = this.resolveActiveLocale()
+    if (nextLocale === this.lastPresetLocale) return
+    await this.syncPresets()
+  }
+
+  /** Synchronize registered presets with the current backend list, readiness, and locale. */
+  private syncPresets(): Promise<void> {
+    const run = this.presetSyncTail.catch(() => {}).then(async () => {
+      if (this.disposed) return
+      if (!this.config.registerPresets) {
+        const previous = this.presetRegistrar
+        this.presetRegistrar = undefined
+        if (previous !== undefined) await previous.dispose()
+        return
+      }
+      if (this.agentPresets === undefined) {
+        this.deferPresetRegistration()
+        return
+      }
+      const previous = this.presetRegistrar
+      this.presetRegistrar = undefined
+      if (previous !== undefined) await previous.dispose()
+      if (this.disposed) return
+      const locale = this.resolveActiveLocale()
+      const registrar = new AcpPresetRegistrar({
+        registry: this.agentPresets,
+        readiness: this.readiness,
+        backends: this.backends,
+        logger: this.logger,
+        locale,
+      })
+      this.presetRegistrar = registrar
+      this.lastPresetLocale = locale
+      await registrar.register()
+    })
+    this.presetSyncTail = run
+    return run
+  }
+
   /** Register one identity preset per enabled backend (idempotent). */
   private async registerPresetsNow(): Promise<void> {
-    const registrar = new AcpPresetRegistrar({
-      registry: this.agentPresets,
-      readiness: this.readiness,
-      backends: this.backends,
-      logger: this.logger,
-    })
-    this.presetRegistrar = registrar
-    await registrar.register()
+    await this.syncPresets()
   }
 
   /** Wait for the optional `agentPresets` service, then register presets. */
   private deferPresetRegistration(): void {
+    if (this.presetRegistrationDeferred) return
+    this.presetRegistrationDeferred = true
     try {
       this.ctx.inject(['agentPresets'], (child: Context) => {
         const registry = child.get('agentPresets', false) as AgentPresetRegistryLike | undefined
@@ -869,7 +1005,7 @@ export class AcpBridgeService implements AdapterBridge {
       agent,
       backend,
       cwd,
-      spawner: this.spawner,
+      spawner: this.delegatingSpawner,
       storage: this.storage,
       cacheStore: this.cache,
       diagnostics: this.diagnostics,
@@ -877,7 +1013,7 @@ export class AcpBridgeService implements AdapterBridge {
       questions: this.ctx.get('userQuestions', false) as QuestionsFace | undefined,
       logger: this.logger,
       liveClientCount: () => this.liveClientCount,
-      maxConcurrentSessions: this.config.maxConcurrentSessions,
+      maxConcurrentSessions: () => this.config.maxConcurrentSessions,
       onClientStateChange: () => {},
       onImageCapability: supported => { this.imageCapabilities.set(backend.id, supported) },
       onPromptCapabilities: caps => {
@@ -1080,6 +1216,10 @@ function unavailableSpawner(): AcpProcessSpawner {
 
 function message(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
+}
+
+function backendFingerprint(backends: readonly ResolvedBackend[]): string {
+  return JSON.stringify(backends.map(b => [b.id, b.label, b.command, b.args, b.env, b.icon, b.presetId, b.idleTimeoutMs, b.promptTimeoutMs, b.resume]))
 }
 
 export type { ApprovalOutcome }

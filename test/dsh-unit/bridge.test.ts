@@ -18,6 +18,7 @@ interface Services {
   storageDomain?: unknown
   subprocess?: unknown
   sessionTitle?: unknown
+  settings?: unknown
 }
 
 function fakeContext(services: Services) {
@@ -377,5 +378,48 @@ describe('ACP backend session titles', () => {
     )
     expect(sync).toHaveBeenCalledTimes(1)
     await fixture.bridge.dispose()
+  })
+
+  it('reconfigures volatile settings live and updates preset descriptions when DSH locale changes', async () => {
+    let localePref: string | undefined = 'zh'
+    const registeredPresets: Array<{ id: string; name?: string; description?: string }> = []
+    const disposedPresets: string[] = []
+    const settingsService = {
+      describe: () => [{ ns: 'locale', value: { preference: localePref } }],
+    }
+    const agentPresets = {
+      presetForSession: () => null,
+      register: vi.fn(async (def: { id: string; name?: string; description?: string }) => {
+        registeredPresets.push(def)
+        return async () => { disposedPresets.push(def.id) }
+      }),
+    }
+    const { bridge } = build({
+      services: { settings: settingsService, agentPresets },
+    })
+    await bridge.start()
+    expect(bridge.resolveActiveLocale()).toBe('zh')
+    expect(registeredPresets.find(p => p.id === 'acp-codex')?.description).toContain('Codex CLI')
+    expect(registeredPresets.find(p => p.id === 'acp-codex')?.description).toContain('通过 ACP')
+
+    // Live DSH locale switch refreshes preset descriptions in place.
+    localePref = 'en'
+    registeredPresets.length = 0
+    await bridge.refreshPresetLocale()
+    expect(disposedPresets).toContain('acp-codex')
+    expect(registeredPresets.find(p => p.id === 'acp-codex')?.description).toContain('Run Codex CLI via ACP')
+
+    // Live volatile reconfiguration updates concurrency, cache TTL, icon placement, and backend list.
+    await bridge.reconfigure(resolveConfig({
+      backends: { codex: { command: 'codex-acp', label: 'Codex CLI' } },
+      maxConcurrentSessions: 7,
+      catalogCacheTtlMs: 0,
+      sidebarIconPlacement: 'leading',
+      registerPresets: false,
+    }))
+    expect(bridge.catalogCacheTtlMs).toBe(0)
+    expect(bridge.sidebarIconPlacement).toBe('leading')
+    expect(bridge.listBackends().map(b => b.id)).toEqual(['codex'])
+    await bridge.dispose()
   })
 })

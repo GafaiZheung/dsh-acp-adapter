@@ -33,12 +33,29 @@ describe('backend guidance', () => {
     expect(defaultAuthHint(claudeBuiltin.setup)).toContain('claude auth login')
   })
 
-  it('names the exact install command when a preset is not installed', () => {
-    const description = presetDescription(codex, { status: 'missing', checkedAt: 0 })
-    expect(description).toContain('Not installed')
-    expect(description).toContain('npm install -g @agentclientprotocol/codex-acp')
-    expect(description).toContain('codex login')
-    expect(description).toContain('/acp-status')
+  it('renders concise localized preset descriptions for ready, missing, and error states', () => {
+    const readyEn = presetDescription(codex, { status: 'ready', checkedAt: 0 }, 'en')
+    const readyZh = presetDescription(codex, { status: 'ready', checkedAt: 0 }, 'zh-CN')
+    expect(readyEn).toContain('Codex CLI')
+    expect(readyEn).not.toContain('npm install')
+    expect(readyEn).not.toContain('`')
+    expect(readyZh).toContain('Codex CLI')
+    expect(readyZh).toContain('ACP')
+
+    const missingEn = presetDescription(codex, { status: 'missing', checkedAt: 0 }, 'en')
+    const missingZh = presetDescription(codex, { status: 'missing', checkedAt: 0 }, 'zh')
+    expect(missingEn).toContain('CLI not installed')
+    expect(missingEn).toContain('/acp-status')
+    expect(missingZh).toContain('尚未安装')
+    expect(missingZh).toContain('/acp-status')
+
+    const errorEn = presetDescription(codex, { status: 'error', checkedAt: 0 }, 'en')
+    const errorZh = presetDescription(codex, { status: 'error', checkedAt: 0 }, 'zh')
+    expect(errorEn).toContain('startup failed')
+    expect(errorZh).toContain('启动失败')
+
+    const customZh = presetDescription({ id: 'my-agent', label: 'My Agent', command: 'my-acp' }, { status: 'ready', checkedAt: 0 }, 'zh')
+    expect(customZh).toContain('My Agent')
   })
 
   it('makes missing-executable errors actionable', () => {

@@ -30,9 +30,9 @@ export interface BackendConfig {
   /** Executable path or bare PATH name (`which codex-acp`). Optional when overriding a built-in backend. */
   command?: string
   /** Arguments; never shell-interpreted. */
-  args?: string[]
+  args?: readonly string[]
   /** Explicit environment overrides merged onto the host's scrubbed base. */
-  env?: Record<string, string>
+  env?: Readonly<Record<string, string>>
   /** Client icon key: `codex`, `claude`, `antigravity`, `opencode`, or `generic`. */
   icon?: string
   /** Preset id override; defaults to `acp-<backend-id>`. */
@@ -59,31 +59,42 @@ export interface BackendConfig {
   docsUrl?: string
 }
 
+/** A value that Cordis may wrap in a live `Volatile<T>` reference. */
+export type MaybeVolatile<T> = T | { get(): T }
+
+function unwrapVolatile<T>(value: MaybeVolatile<T> | undefined): T | undefined {
+  if (typeof value === 'object' && value !== null && 'get' in value && typeof value.get === 'function') {
+    return value.get()
+  }
+  return value as T | undefined
+}
+
 /** Plugin configuration. */
 export interface BridgeConfig {
   /** Automatically include all built-in backends and merge overrides on top (Schemastery default true). */
-  includeBuiltins?: boolean
+  includeBuiltins?: MaybeVolatile<boolean | undefined>
   /** Backends keyed by backend id (`codex`, `claude-code`, `antigravity`, `opencode`, …). */
-  backends?: Record<string, BackendConfig>
+  backends?: MaybeVolatile<Readonly<Record<string, BackendConfig>> | undefined>
   /** Register one agent preset per runnable backend (default true). */
-  registerPresets?: boolean
+  registerPresets?: MaybeVolatile<boolean | undefined>
   /** Sidebar icon placement: `leading` (before title when idle) or `trailing` (after timestamp). */
-  sidebarIconPlacement?: SidebarIconPlacement | 'auto'
+  sidebarIconPlacement?: MaybeVolatile<SidebarIconPlacement | 'auto' | undefined>
   /** Allow one-shot non-interactive login shell PATH probing if well-known directories miss the CLI. */
-  shellPathProbe?: boolean
+  shellPathProbe?: MaybeVolatile<boolean | undefined>
   /** Upper bound of concurrently live ACP CLI processes (default 4). */
-  maxConcurrentSessions?: number
+  maxConcurrentSessions?: MaybeVolatile<number | undefined>
   /** Persistent catalog cache TTL in ms (default 86400000 = 24h; 0 disables persistent cache). */
-  catalogCacheTtlMs?: number
+  catalogCacheTtlMs?: MaybeVolatile<number | undefined>
   /** Verbose diagnostics (default false). */
-  debug?: boolean
+  debug?: MaybeVolatile<boolean | undefined>
 }
 
 const DEFAULT_CATALOG_CACHE_TTL_MS = 24 * 60 * 60 * 1000
+const MAX_CATALOG_CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000
 
-/** Schemastery schema exported as the plugin `Config`. */
+/** Schemastery schema exported as the plugin `Config` (volatile fields live-edit in DSH Plugin Settings). */
 export const Config = z.object({
-  includeBuiltins: z.boolean().default(true)
+  includeBuiltins: z.boolean().default(true).volatile()
     .description('Automatically include built-in backends (Codex, Claude Code, Antigravity, OpenCode) and merge per-backend overrides.'),
   backends: z.dict(z.object({
     enabled: z.boolean().default(true).description('Enable this backend and list its preset.'),
@@ -108,16 +119,17 @@ export const Config = z.object({
     authHint: z.string().description('Actionable sign-in hint included in ACP_AUTH_REQUIRED errors and status.'),
     installHint: z.string().description('Install command(s) shown when the executable cannot be resolved.'),
     docsUrl: z.string().description('Official backend documentation URL.'),
-  })).default({}).description('ACP backend overrides (when includeBuiltins is true) or full backend definitions keyed by id.'),
-  registerPresets: z.boolean().default(true).description('Register one ACP identity preset per enabled backend.'),
-  sidebarIconPlacement: z.union(['leading', 'trailing', 'auto'] as const).default('trailing')
+  })).default({}).volatile().description('ACP backend overrides (when includeBuiltins is true) or full backend definitions keyed by id.'),
+  registerPresets: z.boolean().default(true).volatile().description('Register one ACP identity preset per enabled backend.'),
+  sidebarIconPlacement: z.union(['leading', 'trailing', 'auto'] as const).default('trailing').volatile()
     .description('Sidebar session row icon placement: leading (before title when idle) or trailing (after time).'),
-  shellPathProbe: z.boolean().default(false)
+  shellPathProbe: z.boolean().default(false).volatile()
     .description('Probe login shell PATH once when Desktop GUI PATH and standard directories cannot find a CLI.'),
-  maxConcurrentSessions: z.natural().min(1).default(4).description('Maximum concurrently live ACP CLI processes.'),
-  catalogCacheTtlMs: z.natural().max(7 * 24 * 60 * 60 * 1000).default(DEFAULT_CATALOG_CACHE_TTL_MS)
+  maxConcurrentSessions: z.number().step(1).min(1).max(Number.MAX_SAFE_INTEGER).default(4).volatile()
+    .description('Maximum concurrently live ACP CLI processes.'),
+  catalogCacheTtlMs: z.number().step(1).min(0).max(MAX_CATALOG_CACHE_TTL_MS).default(DEFAULT_CATALOG_CACHE_TTL_MS).volatile()
     .description('Persistent model/mode catalog cache TTL in milliseconds (0 disables persistent catalog caching).'),
-  debug: z.boolean().default(false).description('Enable verbose ACP protocol and lifecycle logs.'),
+  debug: z.boolean().default(false).volatile().description('Enable verbose ACP protocol and lifecycle logs.'),
 })
 
 /** One backend after validation, with every default materialized. */
@@ -161,8 +173,8 @@ const BACKEND_ID_PATTERN = /^[a-z0-9-]+$/
 
 /** Validate and normalize a (possibly parsed) plugin config. @throws BridgeError ACP_CONFIG_INVALID */
 export function resolveConfig(config: BridgeConfig | undefined): ResolvedConfig {
-  const includeBuiltins = config?.includeBuiltins === true
-  const rawBackends = config?.backends ?? {}
+  const includeBuiltins = unwrapVolatile(config?.includeBuiltins) === true
+  const rawBackends = unwrapVolatile(config?.backends) ?? {}
   const entries = new Map<string, BackendConfig>()
 
   if (includeBuiltins) {
@@ -267,27 +279,27 @@ export function resolveConfig(config: BridgeConfig | undefined): ResolvedConfig 
     backends.push(resolved)
   }
 
-  const maxConcurrentSessions = config?.maxConcurrentSessions ?? 4
+  const maxConcurrentSessions = unwrapVolatile(config?.maxConcurrentSessions) ?? 4
   if (!Number.isSafeInteger(maxConcurrentSessions) || maxConcurrentSessions <= 0) {
     throw new BridgeError('ACP_CONFIG_INVALID', 'maxConcurrentSessions must be a positive integer')
   }
 
-  const catalogCacheTtlMs = config?.catalogCacheTtlMs ?? DEFAULT_CATALOG_CACHE_TTL_MS
+  const catalogCacheTtlMs = unwrapVolatile(config?.catalogCacheTtlMs) ?? DEFAULT_CATALOG_CACHE_TTL_MS
   if (!Number.isSafeInteger(catalogCacheTtlMs) || catalogCacheTtlMs < 0) {
     throw new BridgeError('ACP_CONFIG_INVALID', 'catalogCacheTtlMs must be a non-negative integer')
   }
 
-  const sidebarIconPlacement: SidebarIconPlacement = config?.sidebarIconPlacement === 'leading' ? 'leading' : 'trailing'
+  const sidebarIconPlacement: SidebarIconPlacement = unwrapVolatile(config?.sidebarIconPlacement) === 'leading' ? 'leading' : 'trailing'
 
   return {
     includeBuiltins,
     backends,
-    registerPresets: config?.registerPresets !== false,
+    registerPresets: unwrapVolatile(config?.registerPresets) !== false,
     sidebarIconPlacement,
-    shellPathProbe: config?.shellPathProbe === true,
+    shellPathProbe: unwrapVolatile(config?.shellPathProbe) === true,
     maxConcurrentSessions,
     catalogCacheTtlMs,
-    debug: config?.debug === true,
+    debug: unwrapVolatile(config?.debug) === true,
   }
 }
 

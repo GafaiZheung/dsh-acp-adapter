@@ -37,6 +37,8 @@ export interface PresetRegistrarOptions {
   readonly readiness: ReadonlyMap<string, BackendReadiness>
   readonly backends: readonly ResolvedBackend[]
   readonly logger: AcpLogger
+  /** Active DSH locale tag (`zh`, `en`, …) used to localize preset descriptions. */
+  readonly locale?: string
 }
 
 /** Registers/deregisters the identity presets for the enabled backends. */
@@ -69,7 +71,7 @@ export class AcpPresetRegistrar {
         const dispose = await registry.register({
           id: backend.presetId,
           name: backend.label,
-          description: presetDescription(guidance, readiness),
+          description: presetDescription(guidance, readiness, this.options.locale),
           order: 500 + index,
           plugins: [],
         })
