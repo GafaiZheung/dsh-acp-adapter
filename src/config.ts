@@ -87,7 +87,7 @@ export const Config = z.object({
     .description('Automatically include built-in backends (Codex, Claude Code, Antigravity, OpenCode) and merge per-backend overrides.'),
   backends: z.dict(z.object({
     enabled: z.boolean().default(true).description('Enable this backend and list its preset.'),
-    label: z.string().description('Display name in the preset picker, model picker, and sidebar.'),
+    label: z.string().description('Display name in the preset picker and sidebar.'),
     command: z.string().description('Executable or absolute path (`which <command>`). Optional when overriding a built-in backend.'),
     args: z.array(z.string()).description('Arguments passed to the CLI; never shell-interpreted.'),
     env: z.dict(z.string()).default({})

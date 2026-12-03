@@ -584,11 +584,10 @@ export class AcpBridgeService implements AdapterBridge {
   }
 
   /**
-   * Attach on demand (model-picker route).
-   *
-   * A Session created from a non-ACP preset but switched to an `acp/<backend>`
-   * model has no binding yet. Attaching here keeps that route usable without
-   * requiring an ACP preset; `attachAgent` is idempotent.
+   * Attach on demand when a prompt or slash command races ahead of async preset
+   * attachment, or when resuming a historical ACP session. Brand-new sessions
+   * created from non-ACP presets (DSH default or third-party presets) are never
+   * lazily attached.
    */
   async ensureAttached(sessionId: SessionId, backend: ResolvedBackend): Promise<AcpSessionBinding | undefined> {
     if (this.disposed) return undefined
@@ -596,6 +595,7 @@ export class AcpBridgeService implements AdapterBridge {
     if (existing?.backend.id === backend.id) return existing
     const agent = this.agentForSession(sessionId)
     if (agent === undefined || agent.session.header.origin === 'subagent') return undefined
+    if (this.presetBackendForAgent(agent) === undefined && !this.hasPersistedAcpSession(agent)) return undefined
     try {
       await this.attachAgent(agent, backend, false)
     } catch (error) {
@@ -755,15 +755,41 @@ export class AcpBridgeService implements AdapterBridge {
 
   // ----------------------------------------------------------------- internals
 
-  private backendForAgent(agent: Agent, preferRoute = false): ResolvedBackend | undefined {
-    const model = agent.model.current()
-    if (model?.provider === 'acp') return this.backendForModel(model.model)
-    if (preferRoute && model !== undefined) return undefined
+  private presetBackendForAgent(agent: Agent): ResolvedBackend | undefined {
     const preset = this.agentPresets?.presetForSession?.(agent.session)
       ?? agent.session.header.agentPreset
       ?? null
     if (preset === null || preset === '') return undefined
     return this.backendByPreset.get(preset)
+  }
+
+  private hasPersistedAcpSession(agent: Agent): boolean {
+    if (this.storage.get(String(agent.session.id)) !== undefined) return true
+    try {
+      return agent.session.deriveMessages().some(
+        msg => msg.role === 'assistant' || msg.role === 'tool',
+      )
+    } catch {
+      return false
+    }
+  }
+
+  private backendForAgent(agent: Agent, isResume = false): ResolvedBackend | undefined {
+    const presetBackend = this.presetBackendForAgent(agent)
+    const model = agent.model.current()
+    if (presetBackend !== undefined) {
+      if (isResume && model !== undefined && model.provider !== 'acp') return undefined
+      return model?.provider === 'acp'
+        ? this.backendForModel(model.model) ?? presetBackend
+        : presetBackend
+    }
+    // Non-ACP presets (DSH default or third-party presets) cannot enter ACP on a
+    // brand-new session; only allow resumed historical sessions that previously
+    // ran on `acp/*` to continue working.
+    if (isResume && model?.provider === 'acp') {
+      return this.backendForModel(model.model)
+    }
+    return undefined
   }
 
   private async attachAgent(agent: Agent, backend: ResolvedBackend, selectRoute = true): Promise<void> {
@@ -783,23 +809,28 @@ export class AcpBridgeService implements AdapterBridge {
   private async createBinding(agent: Agent, backend: ResolvedBackend, selectRoute: boolean): Promise<void> {
     if (this.disposed) return
     const sessionId = agent.session.id
+    const id = String(sessionId)
     const current = agent.model.current()
     if (selectRoute && (current?.provider !== 'acp' || current.model !== backend.id)) {
       agent.model.select({ provider: 'acp', model: backend.id })
     }
-    const existing = this.bindings.get(String(sessionId))
+    const existing = this.bindings.get(id)
     if (existing !== undefined) {
       if (existing.backend.id === backend.id && existing.agent === agent) return
       await this.detach(sessionId)
     }
-    const cwd = await this.resolveCwd(agent)
     if (this.disposed || this.agentForSession(sessionId) !== agent) return
+    // Apply tool and working-directory prompt restrictions synchronously before
+    // any async cwd resolution so an immediate first turn never builds a
+    // `request/header` exposing host tools.
+    this.restrictions.get(id)?.()
+    this.restrictions.delete(id)
     const releases: (() => void)[] = []
     try {
       const release = agent.ctx.tools.restrict({ allow: ['acp_tool'] })
       if (typeof release === 'function') releases.push(release)
     } catch (error) {
-      this.logger.debug(`acp-bridge: tools.restrict skipped for ${String(sessionId)}: ${message(error)}`)
+      this.logger.debug(`acp-bridge: tools.restrict skipped for ${id}: ${message(error)}`)
     }
     try {
       const systemPrompt = agent.ctx.get('systemPrompt', false)
@@ -814,7 +845,25 @@ export class AcpBridgeService implements AdapterBridge {
     } catch (error) {
       this.logger.debug(`acp-bridge: working directory context presentation could not be scoped: ${message(error)}`)
     }
-    this.restrictions.set(String(sessionId), () => { for (const release of releases) release() })
+    const releaseAll = () => { for (const release of releases) release() }
+    this.restrictions.set(id, releaseAll)
+    let cwd: string
+    try {
+      cwd = await this.resolveCwd(agent)
+    } catch (error) {
+      if (this.restrictions.get(id) === releaseAll) {
+        releaseAll()
+        this.restrictions.delete(id)
+      }
+      throw error
+    }
+    if (this.disposed || this.agentForSession(sessionId) !== agent || this.restrictions.get(id) !== releaseAll) {
+      if (this.restrictions.get(id) === releaseAll) {
+        releaseAll()
+        this.restrictions.delete(id)
+      }
+      return
+    }
     const binding = new Binding({
       sessionId,
       agent,

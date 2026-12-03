@@ -101,6 +101,25 @@ const BRIDGE_META = Symbol.for('dsh-acp-bridge.model-directory-bridge')
 const DIRECTORY_HOST = Symbol.for('dsh-acp-bridge.directory-host')
 
 const fallbackHosts = new WeakMap<ModelDirectory, DirectoryBridgeHost>()
+const filteredNativeCache = new WeakMap<ModelState, ModelState>()
+
+/**
+ * Ensure native (non-ACP) sessions never display the internal `acp` provider
+ * group in DSH's model picker even if a stale catalog snapshot cached it.
+ * Referentially stable for `useSyncExternalStore`.
+ */
+function stripAcpProviderGroup(state: ModelState): ModelState {
+  if (!Array.isArray(state?.groups) || !state.groups.some(group => group.id === 'acp')) {
+    return state
+  }
+  const cached = filteredNativeCache.get(state)
+  if (cached !== undefined) return cached
+  const groups = state.groups.filter(group => group.id !== 'acp')
+  const routable = state.current?.provider === 'acp' ? false : state.routable
+  const filtered: ModelState = { ...state, groups, routable }
+  filteredNativeCache.set(state, filtered)
+  return filtered
+}
 
 function failure(message: string): CallResult<never> {
   return { ok: false, error: { code: 'acp/composer', message } }
@@ -220,7 +239,7 @@ function createDirectoryHost(native: ModelDirectory): DirectoryBridgeHost {
         getSnapshot: () => {
           const snapshot = safeReadAcpSnapshot(host.target)
           return snapshot === undefined || snapshot.route === undefined
-            ? native.store.getSnapshot()
+            ? stripAcpProviderGroup(native.store.getSnapshot())
             : snapshot.model
         },
         subscribe: notify => {
@@ -236,15 +255,18 @@ function createDirectoryHost(native: ModelDirectory): DirectoryBridgeHost {
         const target = host.target
         const snapshot = safeReadAcpSnapshot(target)
         if (target === undefined || snapshot === undefined || snapshot.route === undefined) {
-          return native.load()
+          return stripAcpProviderGroup(await native.load())
         }
         await target.load()
-        return safeReadAcpSnapshot(host.target)?.model ?? native.store.getSnapshot()
+        return safeReadAcpSnapshot(host.target)?.model ?? stripAcpProviderGroup(native.store.getSnapshot())
       },
       select(selection) {
         const target = host.target
         const snapshot = safeReadAcpSnapshot(target)
         if (target === undefined || snapshot === undefined || snapshot.route === undefined) {
+          if (selection.provider === 'acp') {
+            return Promise.resolve(failure('Select an ACP Agent preset when creating a new session to use an ACP backend'))
+          }
           return native.select(selection)
         }
         return selectWithAcpState(target, selection)
@@ -323,7 +345,9 @@ function installInPlaceBridge(nativeDir: NativeDirectoryInternals, host: Directo
   const patchedGetSnapshot = (): ModelState => {
     if (nativeInternalDepth > 0 || restored) return origGetSnapshot.call(store)
     const snapshot = safeReadAcpSnapshot(host.target)
-    if (snapshot === undefined || snapshot.route === undefined) return origGetSnapshot.call(store)
+    if (snapshot === undefined || snapshot.route === undefined) {
+      return stripAcpProviderGroup(origGetSnapshot.call(store))
+    }
     lastServedAcp = true
     return snapshot.model
   }
@@ -340,17 +364,23 @@ function installInPlaceBridge(nativeDir: NativeDirectoryInternals, host: Directo
   const patchedLoad = async function (this: NativeDirectoryInternals): Promise<ModelState> {
     const target = host.target
     const snapshot = safeReadAcpSnapshot(target)
-    if (restored || target === undefined || snapshot === undefined || snapshot.route === undefined) {
-      return origLoad.call(this)
+    if (restored) return origLoad.call(this)
+    if (target === undefined || snapshot === undefined || snapshot.route === undefined) {
+      return stripAcpProviderGroup(await origLoad.call(this))
     }
     await target.load()
-    return safeReadAcpSnapshot(host.target)?.model ?? runNativeInternal(() => origGetSnapshot.call(store))
+    return safeReadAcpSnapshot(host.target)?.model
+      ?? stripAcpProviderGroup(runNativeInternal(() => origGetSnapshot.call(store)))
   }
 
   const patchedSelect = function (this: NativeDirectoryInternals, selection: Selection): Promise<CallResult<void>> {
     const target = host.target
     const snapshot = safeReadAcpSnapshot(target)
-    if (restored || target === undefined || snapshot === undefined || snapshot.route === undefined) {
+    if (restored) return origSelect.call(this, selection)
+    if (target === undefined || snapshot === undefined || snapshot.route === undefined) {
+      if (selection.provider === 'acp') {
+        return Promise.resolve(failure('Select an ACP Agent preset when creating a new session to use an ACP backend'))
+      }
       return origSelect.call(this, selection)
     }
     return selectWithAcpState(target, selection)

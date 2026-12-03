@@ -14,7 +14,7 @@ ACP Bridge（`@local/dsh-acp-bridge`）将遵循 [Agent Client Protocol（ACP）
 
 ## 核心能力
 
-- **后端即普通会话**：为每个后端注册身份 preset（`acp-<id>`）及模型选择器路由（`ACP bridge → <backend>`），不替换 DSH 的 `AgentFactory`，也不新增自定义 `SessionEvent`。
+- **后端即普通会话**：为每个后端注册身份 preset（`acp-<id>`），不替换 DSH 的 `AgentFactory`，不新增自定义 `SessionEvent`，也不向非 ACP 预设的原生模型选择器注入 `acp` 提供商。
 - **原生对话体验**：完整支持标准消息、思考过程、停止、排队、`/acp-interrupt`、原生审批弹窗与按后端区分的侧边栏图标。
 - **原生模型、思考强度与权限控制**：在 Composer 中展示后端确认的模型、思考强度和权限模式（重启或新建同后端会话时自动保留与重放），并支持 `/acp-model`、`/acp-effort`、`/acp-permissions`。
 - **Kind 感知原生工具视图**：按 ACP `kind` 将镜像工具调用路由到 DSH 原生终端、Diff、代码阅读、搜索、网页、问答与降级视图，并配备 `ErrorBoundary`。
@@ -64,7 +64,7 @@ pnpm run setup -- install --profile desktop
 
 ### 3. 检查状态并新建会话
 
-打开 **Settings → General → ACP 后端**（或在任意会话运行 `/acp-status`）确认二进制解析与登录状态。新建会话，在 hero 区 preset 选择器（或模型选择器中的 `ACP bridge → <backend>`）选中后端后即可开始对话。
+打开 **Settings → General → ACP 后端**（或在任意会话运行 `/acp-status`）确认二进制解析与登录状态。新建会话，在 hero 区 preset 选择器直接选中对应后端预设（`Codex CLI`、`Claude Code`、`Antigravity`、`OpenCode` 或自定义后端）即可开始对话。
 
 ## 斜杠命令
 

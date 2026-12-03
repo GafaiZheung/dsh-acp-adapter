@@ -98,6 +98,13 @@ async function run(ctx) {
     check('roster lists standard', rosterIds.includes('standard'), JSON.stringify(rosterIds))
     report.meta.roster = roster.map(preset => ({ id: preset.id, name: preset.name, error: preset.error }))
 
+    // ---- native model catalog omits acp provider --------------------------
+    const llm = ctx.get('llm')
+    if (llm !== undefined) {
+      const acpModels = await llm.listModels('acp')
+      check('native model catalog omits acp provider models', Array.isArray(acpModels) && acpModels.length === 0, JSON.stringify(acpModels))
+    }
+
     // ---- create an ACP-preset session the way the browser does ------------
     const resolved = await presets.resolve('acp-fake')
     check('empty preset resolves', resolved.id === 'acp-fake', JSON.stringify(resolved))

@@ -49,11 +49,10 @@ async function collect(iterable: AsyncIterable<StreamChunk>): Promise<StreamChun
 }
 
 describe('AcpLlmAdapter', () => {
-  it('advertises the acp provider and backend models', async () => {
+  it('omits acp models from the native model catalog so ACP is entered via presets', async () => {
     const { adapter } = makeAdapter()
     expect(adapter.providerInfo('acp')).toEqual({ id: 'acp', name: 'ACP bridge' })
-    const models = await adapter.listModels('acp')
-    expect(models[0]).toMatchObject({ provider: 'acp', id: 'codex', name: 'Codex CLI' })
+    await expect(adapter.listModels('acp')).resolves.toEqual([])
     await expect(adapter.listModels('other')).resolves.toEqual([])
   })
 
@@ -144,7 +143,7 @@ describe('AcpLlmAdapter', () => {
     expect(chunks[0]).toMatchObject({ type: 'finish', reason: { kind: 'error', failure: { code: 'ACP_NO_BINDING' } } })
   })
 
-  it('lazily attaches a session that selected an ACP model without an ACP preset', async () => {
+  it('lazily attaches when ensureAttached admits an ACP session (preset race or resumed session)', async () => {
     const { adapter, stub, ensureAttached } = makeAdapter({
       lazyAttach: true,
       events: [{ type: 'text', text: 'lazy' }, { type: 'done', stopReason: 'end_turn' }],

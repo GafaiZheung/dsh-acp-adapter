@@ -44,9 +44,10 @@ export interface AdapterBridge {
   supportsImages?(model: string): boolean | undefined
   stepInput?(sessionId: SessionId, signal: AbortSignal): AcpStepInput | undefined
   /**
-   * Attach a live agent on demand when the session reached `acp` through the
-   * model picker instead of an ACP preset. Returns the new binding, or
-   * `undefined` when the agent is not attachable (not live / subagent).
+   * Attach a live ACP agent on demand (e.g. when a prompt arrives before an
+   * async preset attachment settles, or when resuming a historical ACP session).
+   * Returns `undefined` when the agent is not live, is a subagent, or is a new
+   * session not created with an ACP preset.
    */
   ensureAttached(sessionId: SessionId, backend: ResolvedBackend): Promise<AcpSessionBinding | undefined>
 }
@@ -142,15 +143,14 @@ export class AcpLlmAdapter extends LlmAdapter {
     }
   }
 
-  override async listModels(provider: string): Promise<readonly LlmModelInfo[]> {
-    if (provider !== 'acp') return []
-    return this.bridge.listBackends().map(backend => ({
-      provider,
-      id: backend.id,
-      name: backend.label,
-      description: modelDescription(backend, this.bridge.readinessFor?.(backend.id)),
-      ...this.modalities(backend.id),
-    }))
+  override async listModels(_provider: string): Promise<readonly LlmModelInfo[]> {
+    // ACP backends are entered via their dedicated ACP agent presets (`acp-<id>`)
+    // when creating a new session, never through DSH's native model picker used
+    // by DSH's built-in or third-party presets. Returning an empty list omits
+    // the `acp` provider group from DSH's `buildModelCatalog` and prevents
+    // `session.selectModel` from switching ordinary sessions onto `acp/*`, while
+    // `resolveModel` continues serving preset-bound ACP routes.
+    return []
   }
 
   override async resolveModel(provider: string, model: string, _signal?: AbortSignal): Promise<LlmResolvedModelInfo> {
@@ -206,9 +206,9 @@ export class AcpLlmAdapter extends LlmAdapter {
     }
     let binding = this.bridge.bindingFor(sessionId)
     if (binding === undefined || binding.backend.id !== options.model) {
-      // The session may have reached this provider through the model picker
-      // ("ACP bridge → Codex CLI") without an ACP preset. Attach lazily so that
-      // route works without requiring the user to find the preset control.
+      // Wait for or complete lazy attachment for an ACP-preset session (or a
+      // resumed historical ACP session); brand-new non-ACP preset sessions are
+      // rejected by `ensureAttached`.
       const backend = this.bridge.backendForModel(options.model)
       if (backend === undefined) {
         yield finishError(new BridgeError(
@@ -222,8 +222,8 @@ export class AcpLlmAdapter extends LlmAdapter {
     if (binding === undefined) {
       yield finishError(new BridgeError(
         'ACP_NO_BINDING',
-        'This session cannot attach to the ACP bridge: the agent is not live or is a subagent. '
-        + 'Pick an ACP Agent preset (Codex CLI / Claude Code / …) or an ACP model before prompting.',
+        'This session cannot attach to the ACP bridge: create a new session with an ACP Agent preset '
+        + '(Codex CLI / Claude Code / Antigravity / OpenCode) instead of switching models on a non-ACP preset.',
       ))
       return
     }

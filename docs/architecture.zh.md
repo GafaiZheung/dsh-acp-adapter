@@ -49,7 +49,7 @@ Host 入口 [`src/index.ts`](../src/index.ts) 声明 `inject = ['llm', 'tools', 
 
 | 扩展点 | Host 注册方式 | 职责 |
 |---|---|---|
-| 模型路由 | `ctx.llm.registerAdapter(['acp'], bridge.adapter)` | 将 `acp/<backend>` 请求路由到外部 ACP CLI，并在本地处理 `purpose: 'session-title'`，不把标题生成发给外部 CLI。 |
+| 模型路由 | `ctx.llm.registerAdapter(['acp'], bridge.adapter)` | 将绑定到 ACP 预设的 `acp/<backend>` 请求路由到外部 ACP CLI，并在本地处理 `purpose: 'session-title'`，不把标题生成发给外部 CLI。`listModels('acp')` 返回空目录，从而在非 ACP 预设的原生模型选择器中隐藏 `acp` 提供商。 |
 | 镜像工具 | `ctx.tools.register(bridge.acpTool, { when: ({ modelSelection }) => modelSelection.provider === 'acp' })` | 将 ACP `tool_call` / `tool_call_update` 镜像为原生 `tool/call` 与 `tool/result` 会话事件，不在 DSH 侧重复执行命令。 |
 | 会话身份 | `ctx.agentPresets.register({ id: 'acp-<id>', plugins: [] })` | 为每个启用后端注册空身份 preset；未安装 CLI 时仍注册并在描述中附带安装命令。 |
 | 侧边栏投影 | `ctx.sessionProjections.register({ wire, summary })` | 从 preset 或 `model/selection` 事件推导 `{ backend, label, icon }`，供客户端渲染侧边栏图标。 |
@@ -87,7 +87,7 @@ Host 入口 [`src/index.ts`](../src/index.ts) 声明 `inject = ['llm', 'tools', 
 
 ## 会话生命周期
 
-1. 用户在新建会话时选择 ACP preset（`acp-<id>`），或在模型选择器中选择 `ACP bridge → <backend>`。
+1. 用户在新建会话时直接选择对应 ACP preset（`acp-<id>`）；DSH 及其他插件预设使用的原始模型选择器不暴露 `acp` 提供商。
 2. `agent/created` / `agent-preset/selected` 将 `agent.model` 切至 `acp/<backend>` 并建立绑定，此时不启动 CLI。
 3. 首次发送消息或打开会话选项时懒启动 CLI，完成 `initialize`（v1）后按能力执行 `session/resume` 或抑制回放的 `session/load`，不可恢复时回退 `session/new`。
 4. 文本与思考流映射为标准 assistant 增量；ACP 工具调用镜像为 `acp_tool` 并等待 ACP 完成状态；权限请求走 `ctx.approval.request()`，表单提问走 `ctx.userQuestions`。

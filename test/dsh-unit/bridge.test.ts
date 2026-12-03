@@ -174,15 +174,38 @@ describe('AcpBridgeService', () => {
     await bridge.dispose()
   })
 
-  it('attaches on demand for a model-picker session without an ACP preset', async () => {
+  it('requires an ACP preset for new sessions while allowing preset races and resumed historical ACP sessions', async () => {
     const { bridge, agents } = build()
-    const fake = createFakeAgent({ sessionId: 'sess_lazy', provider: 'acp', model: 'codex' })
-    agents.push(fake.agent)
     await bridge.start()
-    const binding = await bridge.ensureAttached('sess_lazy' as never, backend())
-    expect(binding).toBeDefined()
-    expect(fake.selected).toEqual([])
-    expect(fake.restricted[0]).toEqual({ allow: ['acp_tool'] })
+
+    // Brand-new session using DSH default or third-party preset must NOT attach ACP
+    // even if a stale default model selection still carried `acp/codex`.
+    const nonAcpNew = createFakeAgent({ sessionId: 'sess_non_acp_new', agentPreset: 'default', provider: 'acp', model: 'codex' })
+    agents.push(nonAcpNew.agent)
+    bridge.onAgentCreated({ agent: nonAcpNew.agent, source: 'startup' })
+    await Promise.resolve()
+    expect(bridge.bindingFor('sess_non_acp_new' as never)).toBeUndefined()
+    await expect(bridge.ensureAttached('sess_non_acp_new' as never, backend())).resolves.toBeUndefined()
+
+    // Brand-new session created with an ACP preset attaches on demand.
+    const presetSession = createFakeAgent({ sessionId: 'sess_preset', agentPreset: 'acp-codex', provider: 'acp', model: 'codex' })
+    agents.push(presetSession.agent)
+    const presetBinding = await bridge.ensureAttached('sess_preset' as never, backend())
+    expect(presetBinding).toBeDefined()
+    expect(presetSession.selected).toEqual([])
+    expect(presetSession.restricted[0]).toEqual({ allow: ['acp_tool'] })
+
+    // Resumed historical session that already has transcript history on `acp/codex` still attaches.
+    const historical = createFakeAgent({
+      sessionId: 'sess_hist',
+      provider: 'acp',
+      model: 'codex',
+      messages: [{ role: 'assistant', content: [{ type: 'text', text: 'prior turn' }] }],
+    })
+    agents.push(historical.agent)
+    const historicalBinding = await bridge.ensureAttached('sess_hist' as never, backend())
+    expect(historicalBinding).toBeDefined()
+
     await bridge.dispose()
   })
 
@@ -334,7 +357,7 @@ describe('ACP backend session titles', () => {
   it('forwards a user title to the live binding and ignores its own title event', async () => {
     const fixture = titleFixture()
     await fixture.bridge.start()
-    const fake = createFakeAgent({ sessionId: 'sess_title_sync', provider: 'acp', model: 'codex' })
+    const fake = createFakeAgent({ sessionId: 'sess_title_sync', agentPreset: 'acp-codex', provider: 'acp', model: 'codex' })
     fixture.agents.push(fake.agent)
     const binding = await fixture.bridge.ensureAttached('sess_title_sync' as never, backend())
     expect(binding).toBeDefined()

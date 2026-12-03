@@ -8,9 +8,8 @@
 
 ## DSH 中的使用入口
 
-1. **新建会话的 preset 选择器（推荐）**：在 hero 区的 preset 控件选择 `Codex CLI`、`Claude Code`、`Antigravity` 或 `OpenCode`。未安装的后端仍会显示，并在描述中给出安装命令。
-2. **模型选择器**：选择 `ACP bridge → <backend>`，插件会在首轮自动绑定。
-3. **Settings → General → ACP 后端**：查看已解析的可执行文件并点击**检测**执行 `initialize` 与登录状态读取，或在任意会话运行 `/acp-status`。
+1. **新建会话的 preset 选择器**：新建会话时在 hero 区的 preset 选择器直接选择 `Codex CLI`、`Claude Code`、`Antigravity`、`OpenCode` 或自定义后端预设。未安装的后端仍会显示，并在描述中给出安装命令。DSH 默认预设及其他插件预设使用的原始模型选择器不再展示 `acp` 提供商。
+2. **Settings → General → ACP 后端**：查看已解析的可执行文件并点击**检测**执行 `initialize` 与登录状态读取，或在任意会话运行 `/acp-status`。
 
 ## 配置参考
 
@@ -34,7 +33,7 @@
 | 字段 | 默认值 | 说明 |
 |---|---|---|
 | `enabled` | `true` | 设为 `false` 可禁用某个内置后端并隐藏其 preset。 |
-| `label` | 内置值或 `<id>` | 在 preset 选择器、模型选择器和侧边栏悬停提示中显示的名称。 |
+| `label` | 内置值或 `<id>` | 在 preset 选择器和侧边栏悬停提示中显示的名称。 |
 | `command` | 内置值（自定义必填） | 可执行文件名或绝对路径（`which <command>`）。 |
 | `args` | 内置值或 `[]` | 传给 CLI 的参数数组，绝不经过 shell。 |
 | `env` | 内置值或 `{}` | 在宿主清洗凭据后合并的显式环境变量（仍会过滤 `DSH_*` 与 `DEEPSEEK_*`）。 |

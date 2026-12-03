@@ -49,7 +49,7 @@ Host entry [`src/index.ts`](../src/index.ts) declares `inject = ['llm', 'tools',
 
 | Seam | Host registration | Responsibility |
 |---|---|---|
-| Provider route | `ctx.llm.registerAdapter(['acp'], bridge.adapter)` | Routes `acp/<backend>` model calls to external ACP CLIs and handles local `purpose: 'session-title'` requests without invoking the CLI. |
+| Provider route | `ctx.llm.registerAdapter(['acp'], bridge.adapter)` | Routes preset-bound `acp/<backend>` model calls to external ACP CLIs and handles local `purpose: 'session-title'` requests without invoking the CLI. Returns an empty `listModels('acp')` catalog so DSH's native model picker on non-ACP presets omits `acp`. |
 | Mirrored tool | `ctx.tools.register(bridge.acpTool, { when: ({ modelSelection }) => modelSelection.provider === 'acp' })` | Mirrors ACP `tool_call` / `tool_call_update` frames as native `tool/call` and `tool/result` session events without executing commands in DSH. |
 | Session identity | `ctx.agentPresets.register({ id: 'acp-<id>', plugins: [] })` | Registers one empty identity preset per enabled backend, including unresolved CLIs (with install commands in the description). |
 | Sidebar projection | `ctx.sessionProjections.register({ wire, summary })` | Derives `{ backend, label, icon }` from session preset or `model/selection` events for sidebar icons. |
@@ -87,7 +87,7 @@ Host entry [`src/index.ts`](../src/index.ts) declares `inject = ['llm', 'tools',
 
 ## Session lifecycle
 
-1. User picks an ACP preset (`acp-<id>`) or selects `ACP bridge → <backend>` from the model picker.
+1. User picks an ACP preset (`acp-<id>`) when creating a new session (the `acp` provider is hidden from DSH's native model picker on default and third-party presets).
 2. `agent/created` / `agent-preset/selected` switches `agent.model` to `acp/<backend>` and attaches a binding without spawning the CLI.
 3. First prompt or session option lookup starts the CLI lazily, completes `initialize` (v1), and opens or resumes an ACP session (`session/resume`, or `session/load` with replay suppressed, falling back to `session/new`).
 4. Streaming deltas map to standard assistant text/reasoning chunks; ACP tool calls map to `acp_tool` calls and settle when ACP reports completion; permissions route to `ctx.approval.request()` and form elicitations route to `ctx.userQuestions`.

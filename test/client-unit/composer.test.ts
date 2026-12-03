@@ -258,7 +258,6 @@ describe('ACP native composer integration', () => {
       routable: true,
       groups: [
         { id: 'deepseek-account', name: 'DeepSeek', models: [{ id: 'deepseek-chat', name: 'DeepSeek Chat' }] },
-        { id: 'acp', name: 'ACP bridge', models: [{ id: 'antigravity', name: 'Antigravity' }] },
       ],
       failures: [],
       status: 'ready',
@@ -475,8 +474,8 @@ describe('ACP native composer integration', () => {
 
     const nativeState: ModelState = {
       current: { provider: 'acp', model: 'antigravity' },
-      routable: true,
-      groups: [{ id: 'acp', name: 'ACP bridge', models: [{ id: 'antigravity', name: 'Antigravity' }] }],
+      routable: false,
+      groups: [{ id: 'deepseek-account', name: 'DeepSeek', models: [{ id: 'deepseek-chat', name: 'DeepSeek Chat' }] }],
       failures: [],
       status: 'ready',
       pending: null,
@@ -576,5 +575,73 @@ describe('ACP native composer integration', () => {
     // Explicitly leaving ACP (`acp = null`) restores native `ModelDirectory` immediately.
     emitProjection('acp', null)
     expect(dir.store.getSnapshot()).toBe(nativeState)
+  })
+
+  it('strips any stale acp provider group from native non-ACP sessions and blocks selecting acp models', async () => {
+    const nativeStateWithAcp = {
+      groups: [
+        { id: 'deepseek', name: 'DeepSeek', models: [{ id: 'deepseek-chat', name: 'DeepSeek Chat' }] },
+        { id: 'acp', name: 'ACP bridge', models: [{ id: 'codex', name: 'Codex CLI' }] },
+      ],
+      current: { provider: 'deepseek', model: 'deepseek-chat' },
+      routable: true,
+      status: 'ready' as const,
+      pending: null,
+      failures: [] as [],
+      error: null,
+    }
+    const nativeSelect = vi.fn(async (_selection: unknown) => ({ ok: true as const, value: undefined }))
+    const nativeDirectory: ModelDirectory = {
+      store: {
+        getSnapshot: () => nativeStateWithAcp,
+        subscribe: () => () => {},
+      },
+      load: vi.fn(async () => nativeStateWithAcp),
+      select: nativeSelect,
+    }
+    const ctx = {
+      sessions: {
+        scope: () => ({ get: () => undefined, effect: (cb: () => () => void) => cb() }),
+        binding: () => ({
+          session: {
+            getSnapshot: () => ({ running: false }),
+            subscribe: () => () => {},
+            projections: {
+              faceOf: (name: string) => ({
+                getSnapshot: () => (name === 'acp' ? null : undefined),
+                subscribe: () => () => {},
+              }),
+            },
+          },
+        }),
+      },
+      modelDirectories: { directoryFor: (_sessionId: string) => nativeDirectory },
+      slots: { entries: () => [], subscribe: () => () => {}, inject: () => {}, register: () => () => {} },
+      locale: { bind: () => (k: string) => k },
+      remote: {},
+      effect: (cb: () => () => void) => cb(),
+    } as unknown as Parameters<typeof registerComposerControls>[0]
+
+    registerComposerControls(
+      ctx,
+      { createElement: () => null, useSyncExternalStore: <T>(_s: unknown, r: () => T) => r() },
+      'acpBridge',
+    )
+    const bridged = ctx.modelDirectories.directoryFor('sess_native')
+
+    const snap1 = bridged.store.getSnapshot()
+    const snap2 = bridged.store.getSnapshot()
+    expect(snap1.groups.map(g => g.id)).toEqual(['deepseek'])
+    expect(snap2).toBe(snap1)
+
+    const loaded = await bridged.load()
+    expect(loaded.groups.map(g => g.id)).toEqual(['deepseek'])
+
+    const rejected = await bridged.select({ provider: 'acp', model: 'codex' })
+    expect(rejected.ok).toBe(false)
+    expect(nativeSelect).not.toHaveBeenCalled()
+
+    await bridged.select({ provider: 'deepseek', model: 'deepseek-chat' })
+    expect(nativeSelect).toHaveBeenCalledWith({ provider: 'deepseek', model: 'deepseek-chat' })
   })
 })

@@ -8,9 +8,8 @@ For backend CLI installation, login, and error-code troubleshooting, see [Backen
 
 ## Entry points in DSH
 
-1. **New Session preset picker (recommended):** Choose `Codex CLI`, `Claude Code`, `Antigravity`, or `OpenCode` in the hero preset picker. Uninstalled backends stay visible with install commands in their descriptions.
-2. **Model picker:** Select `ACP bridge → <backend>`; the bridge attaches automatically on the first turn.
-3. **Settings → General → ACP backends:** Inspect resolved binaries, click **Check** to run `initialize` and read advertised sign-in status, or run `/acp-status` in any session.
+1. **New Session preset picker:** Choose `Codex CLI`, `Claude Code`, `Antigravity`, `OpenCode`, or a custom backend preset directly in the hero preset picker when creating a new session. Uninstalled backends stay visible with install commands in their descriptions. The internal `acp` provider is omitted from the native model picker on DSH's default and third-party presets.
+2. **Settings → General → ACP backends:** Inspect resolved binaries, click **Check** to run `initialize` and read advertised sign-in status, or run `/acp-status` in any session.
 
 ## Configuration reference
 
@@ -34,7 +33,7 @@ The default [`cordis.patch.yml`](../cordis.patch.yml) sets `includeBuiltins: tru
 | Field | Default | Description |
 |---|---|---|
 | `enabled` | `true` | Set `false` to disable a built-in backend and hide its preset. |
-| `label` | Built-in or `<id>` | Display name in preset picker, model picker, and sidebar tooltip. |
+| `label` | Built-in or `<id>` | Display name in the preset picker and sidebar tooltip. |
 | `command` | Built-in (required for custom) | Executable name or absolute path (`which <command>`). |
 | `args` | Built-in or `[]` | CLI arguments passed directly without a shell. |
 | `env` | Built-in or `{}` | Explicit environment variables merged after host credential scrubbing (`DSH_*` and `DEEPSEEK_*` are stripped). |

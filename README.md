@@ -14,7 +14,7 @@ ACP Bridge (`@local/dsh-acp-bridge`) connects external [Agent Client Protocol (A
 
 ## Features
 
-- **Backends as ordinary sessions:** Registers an identity preset per backend (`acp-<id>`) and a model-picker route (`ACP bridge → <backend>`) without replacing DSH's `AgentFactory` or adding custom `SessionEvent` types.
+- **Backends as ordinary sessions:** Registers an identity preset per backend (`acp-<id>`) without replacing DSH's `AgentFactory`, adding custom `SessionEvent` types, or polluting the native model picker on non-ACP presets.
 - **Native conversation experience:** Standard user/assistant messages, reasoning, stop, queuing, `/acp-interrupt`, native approval dialogs, and per-backend sidebar icons.
 - **Backend models, effort, and permissions:** Displays backend-confirmed models, thinking effort, and permission modes in the Composer (with persistent replay across restarts and new sessions) plus `/acp-model`, `/acp-effort`, and `/acp-permissions`.
 - **Kind-aware native tool views:** Routes mirrored ACP tool calls by `kind` to DSH native terminal, diff, read, search, web, question, and fallback views behind an `ErrorBoundary`.
@@ -64,7 +64,7 @@ Install and sign in to at least one backend from the table above. Because DSH sc
 
 ### 3. Verify readiness and start a session
 
-Open **Settings → General → ACP backends** (or run `/acp-status` in any session) to verify detected binaries and sign-in state. Create a new session, choose a backend from the hero preset picker (or `ACP bridge → <backend>` in the model picker), and send a message.
+Open **Settings → General → ACP backends** (or run `/acp-status` in any session) to verify detected binaries and sign-in state. Create a new session, choose a backend preset (`Codex CLI`, `Claude Code`, `Antigravity`, `OpenCode`, or a custom backend) from the hero preset picker, and send a message.
 
 ## Slash commands
 
