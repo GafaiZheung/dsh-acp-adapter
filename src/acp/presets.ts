@@ -49,13 +49,18 @@ export function resolveBackendSpec(
   backend: Partial<BackendSpec> & { readonly id: string; readonly command: string },
 ): BackendSpec {
   const builtin = BUILTIN_BACKENDS[backend.id]
-  const mergedEnv = { ...builtin?.env, ...backend.env }
+  const mergedEnv = {
+    ...builtin?.env,
+    ...(backend.experimentalAcpV2 === true ? {} : builtin?.v1Env),
+    ...backend.env,
+  }
   return {
     id: backend.id,
     label: backend.label ?? builtin?.label ?? backend.id,
     command: backend.command,
     args: backend.args ?? builtin?.args ?? [],
     ...Object.keys(mergedEnv).length === 0 ? {} : { env: sanitizeBackendEnv(mergedEnv) },
+    ...backend.experimentalAcpV2 === undefined ? {} : { experimentalAcpV2: backend.experimentalAcpV2 },
     ...backend.authMethodId === undefined ? {} : { authMethodId: backend.authMethodId },
     ...backend.authHint === undefined ? (builtin?.authHint === undefined ? {} : { authHint: builtin.authHint }) : { authHint: backend.authHint },
     ...backend.installHint === undefined

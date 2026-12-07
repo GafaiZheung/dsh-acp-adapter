@@ -3,7 +3,8 @@
  * DSH Markdown / resource address formatting helpers.
  *
  * Shared by Host (Antigravity dialect assistant-text normalizer) and Client
- * (`host-compat/file-link-bridge.ts` for legacy persisted `file://` links).
+ * (`host-compat/file-link-bridge.ts` for ACP chat messages and right-sidebar
+ * Markdown document previews).
  *
  * Zero Node dependencies.
  */
@@ -13,7 +14,7 @@ export interface ParsedLocalLink {
   readonly isAbsolute: boolean
   /** Decoded local filesystem path (normalized with `/` on Windows drive/UNC URIs). */
   readonly path: string
-  /** Optional 1-based start line parsed from `#L10`, `#L10-L20`, `#L10-20`, `:10`, `:10:5`, or `:10-20`. */
+  /** Optional 1-based start line parsed from `#L10`, `#L10-L20`, `#L10-20`, `#L10,L20-L25`, `:10`, `:10:5`, or `:10-20`. */
   readonly line?: number
   /** Optional 1-based end line when a range was present. */
   readonly endLine?: number
@@ -24,13 +25,28 @@ export interface ParsedLocalLink {
   readonly suffix: string
 }
 
+export interface ParsedSessionFileAddress {
+  readonly sessionId: string
+  readonly path: string
+}
+
+export interface ParsedAgentsWorktreePath {
+  readonly repositoryRoot: string
+  readonly worktreeName: string
+  readonly worktreeRoot: string
+  readonly relativePath: string
+}
+
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/u
 const WINDOWS_DRIVE_PATH_RE = /^[A-Za-z]:[/\\]/u
 const ABSOLUTE_LOCAL_RE = /^(?:[/\\]|[A-Za-z]:[/\\])/u
 const URL_SCHEME_RE = /^[A-Za-z][A-Za-z\d+.-]*:/u
 const FILE_URI_PREFIX_RE = /^file:\/\//i
-const HASH_LINE_RE = /^L(\d+)(?:-L?(\d+))?$/u
+const HASH_LINE_LIST_RE = /^L\d+(?:-L?\d+)?(?:,L?\d+(?:-L?\d+)?)*$/u
+const HASH_LINE_FIRST_RE = /^L(\d+)(?:-L?(\d+))?$/u
+const HASH_LINE_NEXT_RE = /^L?(\d+)(?:-L?(\d+))?$/u
 const COLON_LINE_RE = /:(\d+)(?::\d+|-(\d+))?$/u
+const LINKED_WORKTREE_PATH_RE = /^(.+?)\/\.agents\/worktrees\/([^/]+)(?:\/(.*))?$/u
 const WORKTREE_POOL_SEGMENTS = ['.agents/worktrees/', '.git/'] as const
 const FILE_ADDRESS_PREFIX = 'dsh-resource://file/'
 
@@ -224,6 +240,25 @@ export function remapPathToWorktreeCandidate(
 }
 
 /**
+ * Split a DSH-managed linked worktree path (`<repo>/.agents/worktrees/<name>[/<rel>]`)
+ * into its parent repository root, worktree root, and optional relative path.
+ */
+export function parseAgentsWorktreePath(path: string): ParsedAgentsWorktreePath | undefined {
+  const normalized = normalizePosixLike(path)
+  const match = LINKED_WORKTREE_PATH_RE.exec(normalized)
+  if (match === null) return undefined
+  const repositoryRoot = match[1]!
+  const worktreeName = match[2]!
+  const relativePath = match[3] ?? ''
+  return {
+    repositoryRoot,
+    worktreeName,
+    worktreeRoot: `${repositoryRoot}/.agents/worktrees/${worktreeName}`,
+    relativePath,
+  }
+}
+
+/**
  * Build DSH's `dsh-resource://file/session/<sessionId>/<path>` address, matching
  * `@deepseek-ai/dsh-util-workspace-path`'s `fileAddressFor` grammar.
  */
@@ -248,23 +283,72 @@ export function sessionFileAddressFor(
   return `${FILE_ADDRESS_PREFIX}session/${encodeSegment(sessionId)}/${encodedPath}`
 }
 
+/**
+ * Decode a DSH `dsh-resource://file/session/<sessionId>/<path>` address,
+ * matching `@deepseek-ai/dsh-util-workspace-path`'s `parseFileAddress` grammar.
+ */
+export function parseSessionFileAddress(address: string): ParsedSessionFileAddress | undefined {
+  if (!address.startsWith(FILE_ADDRESS_PREFIX)) return undefined
+  const end = address.search(/[?#]/u)
+  const body = address.slice(FILE_ADDRESS_PREFIX.length, end === -1 ? undefined : end)
+  const parts = body.split('/')
+  if (parts[0] !== 'session') return undefined
+  const encodedId = parts[1]
+  const segments = parts.slice(2)
+  if (encodedId === undefined || encodedId === '' || segments.length === 0) return undefined
+  try {
+    return {
+      sessionId: decodeURIComponent(encodedId),
+      path: segments.map(segment => decodeURIComponent(segment)).join('/'),
+    }
+  } catch {
+    return undefined
+  }
+}
+
+function parseHashLineFragment(
+  rawFragment: string,
+): { readonly line: number; readonly endLine?: number; readonly suffix: string } | undefined {
+  if (!HASH_LINE_LIST_RE.test(rawFragment)) return undefined
+  const segments = rawFragment.split(',')
+  let firstStart: number | undefined
+  let firstEnd: number | undefined
+
+  for (let i = 0; i < segments.length; i += 1) {
+    const segment = segments[i]!
+    const match = i === 0 ? HASH_LINE_FIRST_RE.exec(segment) : HASH_LINE_NEXT_RE.exec(segment)
+    if (match === null) return undefined
+    const start = Number(match[1])
+    const end = match[2] === undefined ? undefined : Number(match[2])
+    if (!Number.isSafeInteger(start) || start < 1) return undefined
+    if (end !== undefined && (!Number.isSafeInteger(end) || end < start)) return undefined
+    if (i === 0) {
+      firstStart = start
+      firstEnd = end
+    }
+  }
+
+  if (firstStart === undefined) return undefined
+  const suffix = firstEnd === undefined ? `#L${String(firstStart)}` : `#L${String(firstStart)}-L${String(firstEnd)}`
+  return {
+    line: firstStart,
+    ...(firstEnd === undefined ? {} : { endLine: firstEnd }),
+    suffix,
+  }
+}
+
 function extractLineInfo(
   decodedPath: string,
   rawFragment: string | undefined,
 ): { path: string; line?: number; endLine?: number; suffix: string } {
   if (rawFragment !== undefined) {
-    const hashMatch = HASH_LINE_RE.exec(rawFragment)
-    if (hashMatch !== null) {
-      const start = Number(hashMatch[1])
-      const end = hashMatch[2] === undefined ? undefined : Number(hashMatch[2])
-      if (Number.isSafeInteger(start) && start >= 1 && (end === undefined || (Number.isSafeInteger(end) && end >= start))) {
-        const suffix = end === undefined ? `#L${String(start)}` : `#L${String(start)}-L${String(end)}`
-        return {
-          path: decodedPath,
-          line: start,
-          ...(end === undefined ? {} : { endLine: end }),
-          suffix,
-        }
+    const parsedHash = parseHashLineFragment(rawFragment)
+    if (parsedHash !== undefined) {
+      return {
+        path: decodedPath,
+        line: parsedHash.line,
+        ...(parsedHash.endLine === undefined ? {} : { endLine: parsedHash.endLine }),
+        suffix: parsedHash.suffix,
       }
     }
     return {

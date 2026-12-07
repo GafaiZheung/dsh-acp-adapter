@@ -2,14 +2,14 @@
 
 [English](DETAIL.md) | 中文
 
-`@local/dsh-acp-bridge` 将外部 Agent Client Protocol（ACP）v1 agent CLI —— **Codex CLI**、**Claude Code**、**Antigravity**、**OpenCode** 以及自定义 ACP v1 CLI —— 接入 DeepSeek Harness（DSH），作为普通 DSH 会话使用。
+`@local/dsh-acp-bridge` 将外部 Agent Client Protocol（ACP）v1 及实验性 ACP v2 agent CLI —— **Codex CLI**、**Claude Code**、**Antigravity**、**OpenCode** 以及自定义 ACP CLI —— 接入 DeepSeek Harness（DSH），作为普通 DSH 会话使用。
 
 各后端 CLI 的安装、登录与错误码排错见 [后端安装与授权指南](backend-setup.zh.md)；内部架构与扩展点说明见 [架构说明](architecture.zh.md)。
 
 ## DSH 中的使用入口
 
 1. **新建会话的 preset 选择器**：新建会话时在 hero 区的 preset 选择器直接选择 `Codex CLI`、`Claude Code`、`Antigravity`、`OpenCode` 或自定义后端预设。预设介绍保持精简并跟随 DSH 当前界面语言（中/英）；未安装后端提示运行 `/acp-status` 查看安装指引。DSH 默认预设及其他插件预设使用的原始模型选择器不再展示 `acp` 提供商。
-2. **插件 → ACP 桥接（`plugins.bundle.config`）**：在 DSH 插件详情页直接配置并热生效运行限制（`maxConcurrentSessions`、`catalogCacheTtlMs`）、常规选项（`includeBuiltins`、`registerPresets`、`sidebarIconPlacement`、`shellPathProbe`、`debug`）及各后端启用开关、可执行路径和空闲回收时长。
+2. **插件 → ACP 桥接（`plugins.bundle.config`）**：在 DSH 插件详情页直接配置并热生效运行限制（`maxConcurrentSessions`、`catalogCacheTtlMs`）、常规选项（`includeBuiltins`、`registerPresets`、`experimentalAcpV2`、`sidebarIconPlacement`、`shellPathProbe`、`debug`）及各后端启用开关、可执行路径、空闲回收时长与轮次无更新超时。
 3. **Settings → General → ACP 后端**：查看已解析的可执行文件并点击**检测**执行 `initialize` 与登录状态读取，或在任意会话运行 `/acp-status`。
 
 ## 配置参考
@@ -23,6 +23,7 @@
 | `includeBuiltins` | `true` | 自动启用全部内置后端（`codex`、`claude-code`、`antigravity`、`opencode`），并将 `backends` 中的配置按字段合并覆盖。 |
 | `backends` | `{}` | 后端配置映射（键须匹配 `^[a-z0-9-]+$`）；`includeBuiltins: true` 时只需写覆盖项或自定义后端。 |
 | `registerPresets` | `true` | 是否为每个启用的后端注册 `acp-<id>` 身份 preset。 |
+| `experimentalAcpV2` | `true` | 优先协商实验性 ACP v2 协议（后端仅支持 v1 时自动平滑回退到 ACP v1），并将 ACP v2 后台终端与后台任务接入 DSH 顶部任务栏（`ctx.jobs`）。 |
 | `sidebarIconPlacement` | `trailing` | 侧边栏后端图标位置：`leading`（空闲时位于标题前）或 `trailing`（位于时间后）。 |
 | `shellPathProbe` | `false` | 当 Desktop `PATH` 与常见目录均未找到 CLI 时，是否执行一次非交互登录 shell `PATH` 探测。 |
 | `maxConcurrentSessions` | `4` | 同时存活的外部 ACP CLI 进程上限（超出返回 `ACP_SESSION_LIMIT`）。 |
@@ -43,7 +44,7 @@
 | `dialect` | `auto` | 可选方言覆盖（`auto`、`codex`、`claude-code`、`antigravity`、`opencode`、`generic`）。 |
 | `startupTimeoutMs` | `20000`（OpenCode 为 `30000`） | ACP `initialize` 握手超时（毫秒）。 |
 | `sessionSetupTimeoutMs` | `20000` | `session/new`、`session/resume` 或 `session/load` 超时（毫秒）。 |
-| `promptTimeoutMs` | `600000` | 回合内连续无会话更新的超时时限（`0` 关闭）；等待审批或提问期间自动暂停计时。 |
+| `promptTimeoutMs` | `600000` | 回合内连续无会话更新的超时时限（`0` 关闭）；等待审批、提问或存在运行中的未结束工具调用期间自动暂停计时。 |
 | `cancelGraceMs` | `3000` | 发送 `session/cancel` 后回收 CLI 进程前的宽限时间（毫秒）。 |
 | `idleTimeoutMs` | `600000` | 空闲 CLI 进程回收间隔；保留持久化 ACP session ID 以便后续恢复。 |
 | `resume` | `auto` | `auto` 按后端能力恢复；`never` 每次开启全新 ACP 上下文。 |
@@ -61,7 +62,8 @@
 - **结构化提问**：ACP 表单提问渲染为 DSH 原生问答表单，并将厂商补充字段（Codex `user_note`、Antigravity `_other`、OpenCode `_custom`）折叠为原题的自定义文本入口。
 - **附件**：图片和文件在发送前按握手 `promptCapabilities`（`image`、`embeddedContext`）与 7 MiB 出站预算校验；`/acp-interrupt` 会在取消当前回合前先完成附件预检。
 - **会话标题**：后端 `session_info_update.title` 通过 `ctx.sessionTitle.rename()` 写入（不推送标题的后端在首轮后执行 `session/list` 回退）；用户手动改名后不再被覆盖，且后端声明 `sessionCapabilities.title` 时回写 `session/set_title`。
-- **Worktree 与空闲回收**：自动识别 linked Git worktree，在下一回合前同步 DSH Forge worktree 切换，并静默回收空闲 CLI 进程而不影响 DSH 历史记录。
+- **后台任务与定时提示**：在 ACP v2 连接上（例如 `codex-acp` 2.12+ 以及开启 `experimentalAcpV2: true` 时的 `claude-agent-acp`），代理拥有的后台终端和可取消后台任务会接入 DSH 会话顶部任务栏（`ctx.jobs`），支持实时输出流、停止操作（`terminal/cancel`、`tool_call/cancel`）并在后台任务运行期间暂停空闲回收。ACP 会话同时放行 DSH 原生 `/schedule`（`source.kind === 'schedule'`）。
+- **Worktree 与空闲回收**：自动识别 linked Git worktree，在下一回合前同步 DSH Forge worktree 切换，并静默回收空闲 CLI 进程而不影响 DSH 历史记录（存在活跃后台任务时暂停回收）。
 
 ## 安全与保真概要
 

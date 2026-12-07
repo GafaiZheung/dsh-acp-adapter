@@ -135,6 +135,7 @@ describe('resolveConfig', () => {
       'includeBuiltins',
       'backends',
       'registerPresets',
+      'experimentalAcpV2',
       'sidebarIconPlacement',
       'shellPathProbe',
       'maxConcurrentSessions',
@@ -154,6 +155,7 @@ describe('resolveConfig', () => {
       backends: { codex: { enabled: false } },
     })
     const resolved = resolveConfig(parsed)
+    expect(resolved.experimentalAcpV2).toBe(true)
     expect(resolved.maxConcurrentSessions).toBe(6)
     expect(resolved.catalogCacheTtlMs).toBe(0)
     expect(resolved.sidebarIconPlacement).toBe('leading')
@@ -161,5 +163,17 @@ describe('resolveConfig', () => {
     expect(resolved.debug).toBe(true)
     expect(resolved.backends.some(b => b.id === 'codex')).toBe(false)
     expect(resolved.backends.some(b => b.id === 'claude-code')).toBe(true)
+  })
+
+  it('gates built-in Claude Code v1 protocol env on experimentalAcpV2', () => {
+    const v2Enabled = resolveConfig({ includeBuiltins: true, experimentalAcpV2: true })
+    const claudeV2 = v2Enabled.backends.find(b => b.id === 'claude-code')
+    expect(v2Enabled.experimentalAcpV2).toBe(true)
+    expect(claudeV2?.env['CLAUDE_AGENT_ACP_PROTOCOL']).toBeUndefined()
+
+    const v2Disabled = resolveConfig({ includeBuiltins: true, experimentalAcpV2: false })
+    const claudeV1 = v2Disabled.backends.find(b => b.id === 'claude-code')
+    expect(v2Disabled.experimentalAcpV2).toBe(false)
+    expect(claudeV1?.env['CLAUDE_AGENT_ACP_PROTOCOL']).toBe('v1')
   })
 })

@@ -329,7 +329,7 @@ export function createApply(requireFn: (id: string) => unknown): (ctx: ClientCon
       registerComposerControls(composer, React, LOCALE_NAMESPACE, primitives, composerRemoteSource)
     })
 
-    // Intercept clicks on legacy persisted `file://` links inside ACP chat messages.
+    // Intercept clicks on `file://` links inside ACP chat messages and right-sidebar Markdown previews.
     ctx.inject?.(['sessions', 'sidebarRight'], fileLinks => {
       installFileLinkBridge(fileLinks)
     })

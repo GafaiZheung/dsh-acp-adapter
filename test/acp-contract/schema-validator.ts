@@ -9,32 +9,37 @@
 import { expect } from 'vitest'
 import { Validator } from '@cfworker/json-schema'
 import schemaJson from '@agentclientprotocol/sdk/schema/schema.json'
+import schemaV2Json from '@agentclientprotocol/sdk/schema/v2/schema.unstable.json'
 import type { RecordedMessage } from '../helpers'
 
 interface SchemaDefinition {
   readonly [key: string]: unknown
 }
 
-const schema = schemaJson as unknown as {
+interface AcpSchemaDoc {
   readonly $schema?: string
   readonly $defs: Record<string, SchemaDefinition>
 }
 
+const schema = schemaJson as unknown as AcpSchemaDoc
+const schemaV2 = schemaV2Json as unknown as AcpSchemaDoc
+
 const validators = new Map<string, Validator>()
 
-function validatorForDefinition(name: string): Validator {
-  const cached = validators.get(name)
+function validatorForDefinition(name: string, doc: AcpSchemaDoc = schema, keyPrefix = 'v1'): Validator {
+  const cacheKey = `${keyPrefix}:${name}`
+  const cached = validators.get(cacheKey)
   if (cached !== undefined) return cached
-  const definition = schema.$defs[name]
-  if (definition === undefined) throw new Error(`ACP schema has no definition ${name}`)
-  const validator = new Validator({ $schema: schema.$schema, $defs: schema.$defs, $ref: `#/$defs/${name}` }, '2020-12')
-  validators.set(name, validator)
+  const definition = doc.$defs[name]
+  if (definition === undefined) throw new Error(`ACP ${keyPrefix} schema has no definition ${name}`)
+  const validator = new Validator({ $schema: doc.$schema, $defs: doc.$defs, $ref: `#/$defs/${name}` }, '2020-12')
+  validators.set(cacheKey, validator)
   return validator
 }
 
 /** Definition name carrying `x-method` for one client→agent method. */
-function definitionNameForMethod(method: string): string {
-  const candidates = Object.entries(schema.$defs).filter(([name, definition]) => {
+function definitionNameForMethod(method: string, doc: AcpSchemaDoc = schema): string {
+  const candidates = Object.entries(doc.$defs).filter(([name, definition]) => {
     if (definition['x-method'] !== method) return false
     if (definition['x-side'] !== 'agent') return false
     // Request params and response results share `x-method`; the request family
@@ -58,6 +63,44 @@ export function assertPermissionResponseValid(result: unknown): void {
   const validator = validatorForDefinition('RequestPermissionResponse')
   const outcome = validator.validate(result)
   expect(outcome.valid, `permission response must satisfy ACP v1 schema: ${JSON.stringify(outcome.errors)}`).toBe(true)
+}
+
+/** Validate one outbound ACP v2 message sequence against the SDK's v2 draft schema. */
+export function assertOutboundParamsValidV2(messages: readonly RecordedMessage[], allowedMethods: readonly string[]): void {
+  const allowed = new Set(allowedMethods)
+  for (const [index, message] of messages.entries()) {
+    const raw = message.raw
+    expect(raw['jsonrpc'], `message ${String(index)} must be JSON-RPC 2.0`).toBe('2.0')
+    const method = raw['method']
+    if (typeof method === 'string') {
+      expect(allowed.has(method), `unexpected outbound v2 method ${method}`).toBe(true)
+      const hasId = 'id' in raw
+      const expectsRequest = method !== 'session/cancel'
+      expect(hasId).toBe(expectsRequest)
+      if (method === 'terminal/cancel') {
+        expect(raw['params']).toMatchObject({ sessionId: expect.any(String), terminalId: expect.any(String) })
+        continue
+      }
+      if (method === 'tool_call/cancel') {
+        expect(raw['params']).toMatchObject({ sessionId: expect.any(String), toolCallId: expect.any(String) })
+        continue
+      }
+      const defName = definitionNameForMethod(method, schemaV2)
+      const validator = validatorForDefinition(defName, schemaV2, 'v2')
+      const result = validator.validate(raw['params'])
+      expect(result.valid, `${method} params must satisfy ACP v2 schema: ${JSON.stringify(result.errors)}`).toBe(true)
+      continue
+    }
+    expect('id' in raw).toBe(true)
+    if ('result' in raw && raw['result'] !== undefined && raw['result'] !== null) {
+      const result = raw['result'] as Record<string, unknown>
+      if ('outcome' in result) {
+        const validator = validatorForDefinition('RequestPermissionResponse', schemaV2, 'v2')
+        const outcome = validator.validate(result)
+        expect(outcome.valid, `permission response must satisfy ACP v2 schema: ${JSON.stringify(outcome.errors)}`).toBe(true)
+      }
+    }
+  }
 }
 
 /**

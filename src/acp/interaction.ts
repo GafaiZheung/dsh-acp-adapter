@@ -4,15 +4,21 @@ export const MAX_QUESTION_BYTES = 64 * 1024
 const label = z.string().trim().min(1).max(1_000)
 const description = z.string().max(16_384)
 const valueOption = z.object({ value: z.string().max(4096), name: label, description: description.nullish() })
-const optionGroup = z.object({ group: z.string(), name: label, options: z.array(valueOption).max(256) })
+const optionGroup = z.object({
+  group: z.string().optional(),
+  groupId: z.string().optional(),
+  name: label,
+  options: z.array(valueOption).max(256),
+}).refine(entry => (entry.group ?? entry.groupId) !== undefined)
 const selectOption = z.object({
   type: z.literal('select'),
-  id: label,
+  id: label.optional(),
+  configId: label.optional(),
   name: label,
   category: z.string().nullish(),
   currentValue: z.string(),
   options: z.array(z.union([valueOption, optionGroup])).max(256),
-})
+}).refine(entry => (entry.id ?? entry.configId) !== undefined)
 const sessionModes = z.object({
   currentModeId: z.string(),
   availableModes: z.array(z.object({ id: label, name: label, description: description.nullish() })).max(256),
@@ -37,7 +43,8 @@ export function sessionOptions(options: readonly unknown[], modes?: unknown, mod
   for (const raw of options.slice(0, 128)) {
     const parsed = selectOption.safeParse(raw)
     if (!parsed.success) continue
-    const { id, name, category, currentValue, options: choices } = parsed.data
+    const { id: rawId, configId, name, category, currentValue, options: choices } = parsed.data
+    const id = rawId ?? configId!
     result.push({ id, name, category: category ?? undefined, currentValue,
       options: choices.flatMap(choice => 'options' in choice ? choice.options : [choice]) })
   }

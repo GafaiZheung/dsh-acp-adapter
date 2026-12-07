@@ -12,6 +12,7 @@
  * permission and tool-update planes are pushed through the queue's control
  * channel, so they are never stuck behind a text backlog.
  */
+import { AcpBackgroundTracker } from './background-tracker'
 import { AcpEventQueue } from './event-queue'
 import { AcpError, createAbortError, isAbortError, isAcpError, mapJsonRpcError, measureSetup, redactSecrets } from './errors'
 import type { AcpSetupTrace, RpcErrorPhase } from './errors'
@@ -28,6 +29,7 @@ import type { BackendDialect } from '../backends/types'
 import type {
   AcpAuthStatus,
   AcpAvailableCommand,
+  AcpBackgroundEvent,
   AcpClient,
   AcpContextUsage,
   AcpEvent,
@@ -37,6 +39,7 @@ import type {
   AcpPermissionOption,
   AcpProcessSpawner,
   AcpPromptBlock,
+  AcpProtocolVersion,
   AcpSessionInfo,
   AcpSessionListItem,
   BackendSpec,
@@ -47,11 +50,15 @@ import {
   newSessionResultSchema,
   parseWith,
   promptResultSchema,
-  requestPermissionParamsSchema,
+  promptResultV2Schema,
+  requestPermissionCommandSubjectV2Schema,
+  requestPermissionParamsV1Schema,
+  requestPermissionParamsV2Schema,
+  requestPermissionToolCallSubjectV2Schema,
   resumeSessionResultSchema,
   sessionListResultSchema,
 } from './wire-schema'
-import type { JsonRpcId, RequestPermissionParams } from './wire-schema'
+import type { JsonRpcId, RequestPermissionParamsV1, RequestPermissionParamsV2, StateUpdatePayload } from './wire-schema'
 
 export interface AcpTimeoutBudget {
   resolveTimeoutMs: number
@@ -98,6 +105,10 @@ export interface CreateAcpClientOptions {
   readonly onAuthStatus?: (status: AcpAuthStatus) => void
   /** Backend-pushed `available_commands_update`. */
   readonly onAvailableCommands?: (commands: readonly AcpAvailableCommand[]) => void
+  /** Attempt experimental ACP v2 negotiation before falling back to v1. */
+  readonly experimentalAcpV2?: boolean
+  /** ACP v2 background work lifecycle & output updates (terminals, background tool calls, subagents). */
+  readonly onBackgroundEvent?: (event: AcpBackgroundEvent) => void
 }
 
 interface PromptContext {
@@ -117,6 +128,13 @@ interface PromptContext {
   timeoutError: AcpError | undefined
   lastTextChunk: string | undefined
   trailingText: string
+  v2PromptAccepted: boolean
+  v2SawRunning: boolean
+  v2State: string | undefined
+  v2PendingIdle: {
+    readonly stopReason: string
+    readonly usage?: { readonly inputTokens?: number; readonly outputTokens?: number; readonly totalTokens?: number }
+  } | undefined
 }
 
 interface Capabilities {
@@ -125,6 +143,7 @@ interface Capabilities {
   readonly load: boolean
   readonly list: boolean
   readonly title: boolean
+  readonly options: boolean
   readonly additionalDirectories: boolean
 }
 
@@ -140,14 +159,18 @@ export class StdioAcpClient implements AcpClient {
   private readonly label: string
   private readonly clientInfo: { readonly name: string; readonly title?: string; readonly version: string }
   private readonly timeouts: AcpTimeoutBudget
+  private readonly experimentalAcpV2: boolean
   private readonly permissionGate: PermissionGate
+  private readonly backgroundTracker: AcpBackgroundTracker
   private readonly normalizer: AcpNormalizer
   private readonly optionManager: AcpOptionManager
   private readonly askQuestion: CreateAcpClientOptions['askQuestion']
   private readonly onSessionTitle: CreateAcpClientOptions['onSessionTitle']
   private readonly onAuthStatus: CreateAcpClientOptions['onAuthStatus']
   private readonly onAvailableCommands: CreateAcpClientOptions['onAvailableCommands']
+  private readonly onBackgroundEvent: CreateAcpClientOptions['onBackgroundEvent']
   private resolvedDialect: BackendDialect
+  private negotiatedProtocolVersion: AcpProtocolVersion = 1
   private reportedContext?: { sessionId: string; usage: AcpContextUsage }
   private state: ClientState = 'new'
   private transport: AcpTransport | undefined
@@ -159,6 +182,7 @@ export class StdioAcpClient implements AcpClient {
     load: false,
     list: false,
     title: false,
+    options: false,
     additionalDirectories: false,
   }
   private authStatusValue: AcpAuthStatus | undefined
@@ -185,6 +209,8 @@ export class StdioAcpClient implements AcpClient {
     this.onSessionTitle = options.onSessionTitle
     this.onAuthStatus = options.onAuthStatus
     this.onAvailableCommands = options.onAvailableCommands
+    this.onBackgroundEvent = options.onBackgroundEvent
+    this.experimentalAcpV2 = options.experimentalAcpV2 ?? options.backend.experimentalAcpV2 ?? false
     this.resolvedDialect = resolveBackendDialect({
       backendId: options.backend.id,
       explicitDialect: options.backend.dialect,
@@ -208,8 +234,14 @@ export class StdioAcpClient implements AcpClient {
       mapRpcError: (error, phase) => this.mapRpcError(error, phase),
       onModelChanged: () => { this.reportedContext = undefined },
       getDialect: () => this.resolvedDialect,
+      getProtocolVersion: () => this.negotiatedProtocolVersion,
     })
     this.permissionGate = new PermissionGate(this.logger)
+    this.backgroundTracker = new AcpBackgroundTracker({
+      label: this.label,
+      ...(this.logger === undefined ? {} : { logger: this.logger }),
+      emit: event => this.onBackgroundEvent?.(event),
+    })
     this.normalizer = new AcpNormalizer({
       logger: this.logger,
       label: this.label,
@@ -227,6 +259,30 @@ export class StdioAcpClient implements AcpClient {
       onAvailableCommands: commands => {
         this.onAvailableCommands?.(commands)
       },
+      onStateUpdate: (sessionId, update) => this.handleStateUpdate(sessionId, update),
+      onTerminalUpdate: (sessionId, update) => {
+        if (this.sessionId !== undefined && this.sessionId !== sessionId) return
+        this.backgroundTracker.handleTerminalUpdate(update, !this.promptOpen)
+      },
+      onTerminalOutputChunk: (sessionId, chunk) => {
+        if (this.sessionId !== undefined && this.sessionId !== sessionId) return
+        this.backgroundTracker.handleTerminalOutputChunk(chunk)
+      },
+      onToolCallUpdate: (sessionId, update) => {
+        if (this.negotiatedProtocolVersion !== 2) return
+        if (this.sessionId !== undefined && this.sessionId !== sessionId) return
+        this.backgroundTracker.handleToolCallUpdate(update, !this.promptOpen)
+      },
+      onToolCallContentChunk: (sessionId, chunk) => {
+        if (this.negotiatedProtocolVersion !== 2) return
+        if (this.sessionId !== undefined && this.sessionId !== sessionId) return
+        this.backgroundTracker.handleToolCallContentChunk(chunk)
+      },
+      onSubagentUpdate: (sessionId, update) => {
+        if (this.negotiatedProtocolVersion !== 2) return
+        if (this.sessionId !== undefined && this.sessionId !== sessionId) return
+        this.backgroundTracker.handleSubagentUpdate(update)
+      },
     })
   }
 
@@ -243,6 +299,16 @@ export class StdioAcpClient implements AcpClient {
   /** The initialize result after a successful handshake. */
   get handshake(): AcpInitializeResult | undefined {
     return this.initializeResult
+  }
+
+  /** Negotiated ACP protocol version (`1` or `2`). */
+  get protocolVersion(): AcpProtocolVersion {
+    return this.negotiatedProtocolVersion
+  }
+
+  /** Whether any ACP v2 background work item is currently live. */
+  get hasActiveBackground(): boolean {
+    return this.backgroundTracker.hasActiveBackground()
   }
 
   /** Last observed authentication status, when the agent reports it. */
@@ -482,10 +548,17 @@ export class StdioAcpClient implements AcpClient {
       sessionId,
       prompt: typeof input.text === 'string' ? [{ type: 'text', text: input.text }] : input.text,
     })
-    requestPromise.then(
-      result => this.settlePrompt(ctx, result),
-      error => this.failPrompt(ctx, error),
-    )
+    if (this.negotiatedProtocolVersion === 2) {
+      requestPromise.then(
+        result => this.acceptPromptV2(ctx, result),
+        error => this.failPrompt(ctx, error),
+      )
+    } else {
+      requestPromise.then(
+        result => this.settlePrompt(ctx, result),
+        error => this.failPrompt(ctx, error),
+      )
+    }
 
     try {
       while (true) {
@@ -542,6 +615,56 @@ export class StdioAcpClient implements AcpClient {
     this.permissionGate.respond(requestId, normalized)
   }
 
+  /** Cancel an agent-owned background terminal (ACP v2 `terminal/cancel`). */
+  async cancelTerminal(input: { sessionId: string; terminalId: string; signal?: AbortSignal }): Promise<void> {
+    if (!this.connected || this.negotiatedProtocolVersion !== 2) return
+    if (!this.backgroundTracker.canCancelTerminal(input.terminalId)) return
+    const peer = this.peer
+    if (peer === undefined || peer.closed) return
+    try {
+      await peer.request('terminal/cancel', {
+        sessionId: input.sessionId,
+        terminalId: input.terminalId,
+      }, {
+        timeoutMs: this.timeouts.cancelGraceMs,
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+        timeoutCode: 'ACP_TIMEOUT',
+        label: 'terminal/cancel',
+      })
+    } catch (error) {
+      if (error instanceof JsonRpcRemoteError && (error.code === -32601 || error.code === -32602)) {
+        this.logger?.debug(`${this.label}: terminal/cancel is not supported by this agent`)
+        return
+      }
+      throw this.mapRpcError(error, 'prompt')
+    }
+  }
+
+  /** Cancel a cancellable tool call (ACP v2 `tool_call/cancel`). */
+  async cancelToolCall(input: { sessionId: string; toolCallId: string; signal?: AbortSignal }): Promise<void> {
+    if (!this.connected || this.negotiatedProtocolVersion !== 2) return
+    if (!this.backgroundTracker.canCancelToolCall(input.toolCallId)) return
+    const peer = this.peer
+    if (peer === undefined || peer.closed) return
+    try {
+      await peer.request('tool_call/cancel', {
+        sessionId: input.sessionId,
+        toolCallId: input.toolCallId,
+      }, {
+        timeoutMs: this.timeouts.cancelGraceMs,
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+        timeoutCode: 'ACP_TIMEOUT',
+        label: 'tool_call/cancel',
+      })
+    } catch (error) {
+      if (error instanceof JsonRpcRemoteError && (error.code === -32601 || error.code === -32602)) {
+        this.logger?.debug(`${this.label}: tool_call/cancel is not supported by this agent`)
+        return
+      }
+      throw this.mapRpcError(error, 'prompt')
+    }
+  }
+
   stderrTail(): string {
     return this.transport?.stderrTail() ?? ''
   }
@@ -577,6 +700,26 @@ export class StdioAcpClient implements AcpClient {
   }
 
   private async startConnection(signal: AbortSignal): Promise<void> {
+    if (!this.experimentalAcpV2) {
+      await this.connectAndInitialize(1, signal)
+      return
+    }
+    try {
+      const outcome = await this.connectAndInitialize(2, signal)
+      if (outcome === 'retry-v1') {
+        this.logger?.debug(`${this.label}: agent negotiated ACP v1 during v2 probe; reconnecting with v1 capabilities`)
+        await this.closeTransportQuietly()
+        await this.connectAndInitialize(1, signal)
+      }
+    } catch (error) {
+      if (signal.aborted || !shouldFallbackToV1(error)) throw error
+      this.logger?.debug(`${this.label}: ACP v2 initialize rejected (${errorMessage(error)}); falling back to ACP v1`)
+      await this.closeTransportQuietly()
+      await this.connectAndInitialize(1, signal)
+    }
+  }
+
+  private async connectAndInitialize(attempt: AcpProtocolVersion, signal: AbortSignal): Promise<'ok' | 'retry-v1'> {
     const transport = new AcpTransport({
       spawner: this.spawner,
       spec: {
@@ -594,13 +737,16 @@ export class StdioAcpClient implements AcpClient {
         terminateWaitMs: this.timeouts.terminateWaitMs,
       },
       ...this.logger === undefined ? {} : { logger: this.logger },
-      onMessage: value => this.peer?.handleMessage(value),
+      onMessage: value => {
+        if (this.transport === transport) this.peer?.handleMessage(value)
+      },
       traceSetup: this.traceSetup,
       onFramingError: error => {
+        if (this.transport !== transport) return
         this.peer?.fail(error)
         void this.close()
       },
-      onExit: outcome => this.handleExit(outcome),
+      onExit: outcome => this.handleExit(transport, outcome),
     })
     this.transport = transport
 
@@ -616,18 +762,29 @@ export class StdioAcpClient implements AcpClient {
 
     await transport.start(signal)
 
+    const initParams = attempt === 2
+      ? {
+          protocolVersion: 2,
+          info: this.clientInfo,
+          capabilities: {
+            auth: {},
+            ...(this.askQuestion === undefined ? {} : { elicitation: { form: {} } }),
+          },
+        }
+      : {
+          protocolVersion: 1,
+          clientCapabilities: {
+            fs: { readTextFile: false, writeTextFile: false },
+            terminal: false,
+            auth: { terminal: false },
+            ...(this.askQuestion === undefined ? {} : { elicitation: { form: {} } }),
+          },
+          clientInfo: this.clientInfo,
+        }
+
     let result: unknown
     try {
-      result = await measureSetup('initialize', () => peer.request('initialize', {
-        protocolVersion: 1,
-        clientCapabilities: {
-          fs: { readTextFile: false, writeTextFile: false },
-          terminal: false,
-          auth: { terminal: false },
-          ...(this.askQuestion === undefined ? {} : { elicitation: { form: {} } }),
-        },
-        clientInfo: this.clientInfo,
-      }, {
+      result = await measureSetup('initialize', () => peer.request('initialize', initParams, {
         timeoutMs: this.timeouts.startupTimeoutMs,
         signal,
         timeoutCode: 'ACP_START_TIMEOUT',
@@ -641,57 +798,107 @@ export class StdioAcpClient implements AcpClient {
     }
 
     const parsed = parseWith(initializeResultSchema, result, `${this.label} initialize`)
-    if (parsed.protocolVersion !== 1) {
+    if (parsed.protocolVersion !== 1 && parsed.protocolVersion !== 2) {
       throw new AcpError(
         'ACP_INCOMPATIBLE_PROTOCOL',
-        `${this.label}: agent speaks ACP protocol version ${String(parsed.protocolVersion)}; this bridge supports only version 1`,
+        `${this.label}: agent speaks ACP protocol version ${String(parsed.protocolVersion)}; this bridge supports versions 1 and 2`,
       )
     }
+    if (attempt === 1 && parsed.protocolVersion !== 1) {
+      throw new AcpError(
+        'ACP_INCOMPATIBLE_PROTOCOL',
+        `${this.label}: agent speaks ACP protocol version ${String(parsed.protocolVersion)}; this bridge requested version 1`,
+      )
+    }
+    if (attempt === 2 && parsed.protocolVersion === 1 && this.askQuestion !== undefined) {
+      // Legacy v1-only CLIs ignore v2 `capabilities.elicitation` and only read
+      // v1 `clientCapabilities.elicitation`. Reconnect once with pure v1 params
+      // so interactive form questions remain functional without losing capability.
+      return 'retry-v1'
+    }
+
+    const negotiated: AcpProtocolVersion = parsed.protocolVersion === 2 ? 2 : 1
+    this.negotiatedProtocolVersion = negotiated
     transport.markProtocolReady()
 
     const agentCapabilities = parsed.agentCapabilities ?? {}
-    const sessionCapabilities = agentCapabilities.sessionCapabilities ?? {}
-    const resumeCapability = supportsCapability(sessionCapabilities.resume)
-    const closeCapability = supportsCapability(sessionCapabilities.close)
-    const loadCapability = agentCapabilities.loadSession === true
+    const v1SessionCaps = agentCapabilities.sessionCapabilities ?? {}
+    const v2Caps = parsed.capabilities ?? {}
+    const v2SessionCaps = v2Caps.session ?? undefined
+    const hasV2Session = negotiated === 2 && v2SessionCaps !== undefined && v2SessionCaps !== null
+
+    const resumeCapability = negotiated === 2
+      ? hasV2Session || supportsCapability(v2SessionCaps?.resume) || supportsCapability(v1SessionCaps.resume)
+      : supportsCapability(v1SessionCaps.resume)
+    const closeCapability = negotiated === 2
+      ? hasV2Session || supportsCapability(v2SessionCaps?.close) || supportsCapability(v1SessionCaps.close)
+      : supportsCapability(v1SessionCaps.close)
+    const loadCapability = negotiated === 2 ? false : agentCapabilities.loadSession === true
     const strategy = this.backend.resumeStrategy ?? 'resume-or-load-drop-replay'
-    const additionalDirectoriesCapability = supportsCapability(sessionCapabilities.additionalDirectories)
+    const listCapability = negotiated === 2
+      ? hasV2Session || supportsCapability(v2SessionCaps?.list) || supportsCapability(v1SessionCaps.list)
+      : supportsCapability(v1SessionCaps.list)
+    const titleCapability = negotiated === 2
+      ? supportsCapability(v2SessionCaps?.title) || supportsCapability(v1SessionCaps.title)
+      : supportsCapability(v1SessionCaps.title)
+    const optionsCapability = negotiated === 2
+      ? supportsCapability(v2SessionCaps?.options) || supportsCapability(v1SessionCaps.options)
+      : supportsCapability(v1SessionCaps.options)
+    const additionalDirectoriesCapability = negotiated === 2
+      ? supportsCapability(v2SessionCaps?.additionalDirectories) || supportsCapability(v1SessionCaps.additionalDirectories)
+      : supportsCapability(v1SessionCaps.additionalDirectories)
+
     this.directResume = resumeCapability
     this.capabilities = {
       resume: strategy === 'resume-only' ? resumeCapability : resumeCapability || loadCapability,
       close: closeCapability,
       load: strategy === 'resume-only' ? false : loadCapability,
-      list: supportsCapability(sessionCapabilities.list),
-      title: supportsCapability(sessionCapabilities.title),
+      list: listCapability,
+      title: titleCapability,
+      options: optionsCapability,
       additionalDirectories: additionalDirectoriesCapability,
     }
-    const authStatusCapability = agentCapabilities.auth?.status !== undefined
+    const authStatusCapability = negotiated === 2
+      ? supportsCapability(v2Caps.auth?.status) || supportsCapability(agentCapabilities.auth?.status)
+      : agentCapabilities.auth?.status !== undefined
+    const rawPromptCaps = negotiated === 2
+      ? (v2SessionCaps?.prompt ?? agentCapabilities.promptCapabilities)
+      : agentCapabilities.promptCapabilities
+    const rawInfo = negotiated === 2
+      ? (parsed.info ?? parsed.agentInfo)
+      : (parsed.agentInfo ?? parsed.info)
+
     this.initializeResult = {
-      protocolVersion: String(parsed.protocolVersion),
+      protocolVersion: String(negotiated),
       capabilities: {
         resume: this.capabilities.resume,
         permissions: true,
         list: this.capabilities.list,
         title: this.capabilities.title,
+        ...(this.capabilities.options ? { options: true } : {}),
         authStatus: authStatusCapability,
         additionalDirectories: this.capabilities.additionalDirectories,
       },
-      ...(agentCapabilities.promptCapabilities === undefined ? {} : { promptCapabilities: {
-        image: agentCapabilities.promptCapabilities['image'] === true,
-        embeddedContext: agentCapabilities.promptCapabilities['embeddedContext'] === true,
+      ...(rawPromptCaps === undefined || rawPromptCaps === null ? {} : { promptCapabilities: {
+        image: supportsCapability(rawPromptCaps['image']),
+        embeddedContext: supportsCapability(rawPromptCaps['embeddedContext']),
       } }),
-      ...parsed.authMethods === undefined ? {} : { authMethods: parsed.authMethods.map(method => ({
-        id: method.id,
-        name: method.name ?? method.id,
-        ...method.description === undefined ? {} : { description: method.description },
-        ...method.type === undefined ? {} : { type: method.type },
-        ...method.args === undefined ? {} : { args: method.args },
-        ...method.env === undefined ? {} : { env: method.env },
-      })) },
-      ...parsed.agentInfo === undefined ? {} : { agentInfo: {
-        name: parsed.agentInfo.name,
-        version: parsed.agentInfo.version ?? 'unknown',
-        ...parsed.agentInfo.title === undefined ? {} : { title: parsed.agentInfo.title },
+      ...parsed.authMethods === undefined ? {} : { authMethods: parsed.authMethods.map(method => {
+        const id = method.id ?? method.methodId!
+        const normalizedEnv = normalizeAuthMethodEnv(method.env)
+        return {
+          id,
+          name: method.name ?? id,
+          ...method.description == null ? {} : { description: method.description },
+          ...method.type === undefined ? {} : { type: method.type },
+          ...method.args == null ? {} : { args: method.args },
+          ...normalizedEnv === undefined ? {} : { env: normalizedEnv },
+        }
+      }) },
+      ...rawInfo === undefined ? {} : { agentInfo: {
+        name: rawInfo.name,
+        version: rawInfo.version ?? 'unknown',
+        ...rawInfo.title == null ? {} : { title: rawInfo.title },
       } },
     }
     this.resolvedDialect = resolveBackendDialect({
@@ -706,11 +913,12 @@ export class StdioAcpClient implements AcpClient {
       if (!available) {
         this.logger?.warn(`${this.label}: configured auth method "${methodId}" is not advertised by the agent`)
       } else {
+        const authMethod = negotiated === 2 ? 'auth/login' : 'authenticate'
         try {
-          await measureSetup('authenticate', () => peer.request('authenticate', { methodId }, {
+          await measureSetup('authenticate', () => peer.request(authMethod, { methodId }, {
             timeoutMs: this.timeouts.sessionSetupTimeoutMs,
             signal,
-            label: 'authenticate',
+            label: authMethod,
           }), this.traceSetup)
         } catch (error) {
           throw this.mapRpcError(error, 'authenticate')
@@ -732,6 +940,7 @@ export class StdioAcpClient implements AcpClient {
         this.logger?.debug(`${this.label}: auth/status query failed: ${errorMessage(error)}`)
       }
     }
+    return 'ok'
   }
 
   private acceptAuthStatus(value: unknown, source: 'initialize' | 'update'): void {
@@ -789,6 +998,10 @@ export class StdioAcpClient implements AcpClient {
       timeoutError: undefined,
       lastTextChunk: undefined,
       trailingText: '',
+      v2PromptAccepted: false,
+      v2SawRunning: false,
+      v2State: undefined,
+      v2PendingIdle: undefined,
     }
     ctx.abortListener = () => this.beginPromptCancellation(ctx)
     signal.addEventListener('abort', ctx.abortListener, { once: true })
@@ -797,7 +1010,14 @@ export class StdioAcpClient implements AcpClient {
 
   private refreshPromptTimeout(ctx: PromptContext): void {
     const ms = this.timeouts.promptTimeoutMs
-    if (ctx.settled || ctx.cancelling || ctx.waitingForInput.size > 0 || ms === 0) {
+    if (
+      ctx.settled
+      || ctx.cancelling
+      || ctx.waitingForInput.size > 0
+      || ctx.v2State === 'requires_action'
+      || ctx.tracker.openCallIds().length > 0
+      || ms === 0
+    ) {
       clearTimeout(ctx.idleTimer)
       ctx.idleTimer = undefined
       return
@@ -848,7 +1068,72 @@ export class StdioAcpClient implements AcpClient {
     }
   }
 
+  private acceptPromptV2(ctx: PromptContext, result: unknown): void {
+    if (ctx.settled) return
+    if (ctx.timeoutError !== undefined) {
+      this.failPrompt(ctx, ctx.timeoutError)
+      return
+    }
+    try {
+      parseWith(promptResultV2Schema, result, `${this.label} session/prompt`)
+      ctx.v2PromptAccepted = true
+      const pendingIdle = ctx.v2PendingIdle
+      if (pendingIdle !== undefined) {
+        ctx.v2PendingIdle = undefined
+        this.settlePromptPayload(ctx, pendingIdle.stopReason, pendingIdle.usage)
+      }
+    } catch (error) {
+      const acpError = isAcpError(error) ? error : new AcpError('ACP_PROTOCOL_ERROR', `${this.label}: malformed prompt response: ${errorMessage(error)}`)
+      ctx.tracker.settleAll('failed', acpError.message)
+      ctx.queue.push({ type: 'error', code: acpError.code, message: acpError.message })
+      this.finishPrompt(ctx)
+    }
+  }
+
+  private handleStateUpdate(sessionId: string, update: StateUpdatePayload): void {
+    if (this.sessionId !== undefined && this.sessionId !== sessionId) return
+    this.backgroundTracker.handleStateUpdate(update)
+    const ctx = this.activePrompt
+    if (this.negotiatedProtocolVersion !== 2 || ctx === undefined || ctx.settled || ctx.sessionId !== sessionId) return
+    ctx.v2State = update.state
+    if (update.state === 'running' || update.state === 'requires_action') {
+      ctx.v2SawRunning = true
+      this.refreshPromptTimeout(ctx)
+      return
+    }
+    if (update.state === 'idle') {
+      const stopReason = update.stopReason ?? (ctx.cancelling ? 'cancelled' : 'end_turn')
+      const usage = update.usage ?? undefined
+      if (ctx.v2PromptAccepted || ctx.v2SawRunning) {
+        this.settlePromptPayload(ctx, stopReason, usage)
+      } else if (update.stopReason != null) {
+        ctx.v2PendingIdle = { stopReason, ...(usage === undefined ? {} : { usage }) }
+      }
+    }
+  }
+
   private settlePrompt(ctx: PromptContext, result: unknown): void {
+    if (ctx.settled) return
+    if (ctx.timeoutError !== undefined) {
+      this.failPrompt(ctx, ctx.timeoutError)
+      return
+    }
+    try {
+      const parsed = parseWith(promptResultSchema, result, `${this.label} session/prompt`)
+      this.settlePromptPayload(ctx, parsed.stopReason, parsed.usage)
+    } catch (error) {
+      const acpError = isAcpError(error) ? error : new AcpError('ACP_PROTOCOL_ERROR', `${this.label}: malformed prompt response: ${errorMessage(error)}`)
+      ctx.tracker.settleAll('failed', acpError.message)
+      ctx.queue.push({ type: 'error', code: acpError.code, message: acpError.message })
+      this.finishPrompt(ctx)
+    }
+  }
+
+  private settlePromptPayload(
+    ctx: PromptContext,
+    stopReason: string,
+    usage?: { readonly inputTokens?: number; readonly outputTokens?: number; readonly totalTokens?: number },
+  ): void {
     if (ctx.settled) return
     if (ctx.timeoutError !== undefined) {
       this.failPrompt(ctx, ctx.timeoutError)
@@ -856,8 +1141,7 @@ export class StdioAcpClient implements AcpClient {
     }
     const tracker = ctx.tracker
     try {
-      const parsed = parseWith(promptResultSchema, result, `${this.label} session/prompt`)
-      const cancelled = parsed.stopReason === 'cancelled'
+      const cancelled = stopReason === 'cancelled'
       if (!cancelled && this.resolvedDialect.detectTurnError !== undefined) {
         const trailingLine = ctx.trailingText.trimEnd().split('\n').pop()?.trim() ?? ''
         const detected = (ctx.lastTextChunk !== undefined ? this.resolvedDialect.detectTurnError(ctx.lastTextChunk) : undefined)
@@ -877,22 +1161,18 @@ export class StdioAcpClient implements AcpClient {
       // Settle mirrored tools BEFORE the prompt is marked settled so the final
       // tool updates are still accepted by the queue.
       tracker.settleAll(cancelled ? 'cancelled' : 'completed')
-      if (parsed.usage !== undefined) {
-        const inputTokens = numberOr(parsed.usage.inputTokens, 0)
-        const outputTokens = numberOr(parsed.usage.outputTokens, 0)
+      if (usage !== undefined) {
+        const inputTokens = numberOr(usage.inputTokens, 0)
+        const outputTokens = numberOr(usage.outputTokens, 0)
         ctx.queue.push({
           type: 'usage',
           inputTokens,
           outputTokens,
-          ...parsed.usage.totalTokens === undefined ? {} : { totalTokens: parsed.usage.totalTokens },
+          ...usage.totalTokens === undefined ? {} : { totalTokens: usage.totalTokens },
         })
       }
-      ctx.queue.push({ type: 'done', stopReason: parsed.stopReason })
+      ctx.queue.push({ type: 'done', stopReason })
       this.scheduleTitleFromList()
-    } catch (error) {
-      const acpError = isAcpError(error) ? error : new AcpError('ACP_PROTOCOL_ERROR', `${this.label}: malformed prompt response: ${errorMessage(error)}`)
-      tracker.settleAll('failed', acpError.message)
-      ctx.queue.push({ type: 'error', code: acpError.code, message: acpError.message })
     } finally {
       this.finishPrompt(ctx)
     }
@@ -954,6 +1234,7 @@ export class StdioAcpClient implements AcpClient {
     this.refreshPromptTimeout(ctx)
     ctx.interactions.abort()
     this.permissionGate.cancelAll(ctx.sessionId)
+    this.normalizer.setTracker(this.makeDetachedTracker())
     ctx.queue.close()
     ctx.markSettled()
   }
@@ -1012,6 +1293,7 @@ export class StdioAcpClient implements AcpClient {
     }
     peer?.fail(new AcpError('ACP_CLOSED', `${this.label}: connection closed`))
     await this.transport?.shutdown()
+    this.backgroundTracker.settleAll('killed', `${this.label}: connection closed`)
     this.state = 'closed'
     if (ctx !== undefined && !ctx.settled) this.finishPrompt(ctx)
     this.logger?.debug(`${this.label}: ACP connection closed`)
@@ -1026,7 +1308,11 @@ export class StdioAcpClient implements AcpClient {
     }
   }
 
-  private handleExit(outcome: { readonly exitCode: number | null; readonly signal: string | null; readonly unexpected: boolean }): void {
+  private handleExit(
+    source: AcpTransport,
+    outcome: { readonly exitCode: number | null; readonly signal: string | null; readonly unexpected: boolean },
+  ): void {
+    if (this.transport !== source) return
     if (this.state === 'closing' || this.state === 'closed') return
     if (!outcome.unexpected) return
     const error = new AcpError(
@@ -1035,10 +1321,11 @@ export class StdioAcpClient implements AcpClient {
     )
     this.logger?.warn(error.message)
     this.permissionGate.cancelAll()
+    this.backgroundTracker.settleAll('failed', error.message)
     this.activePrompt?.interactions.abort()
     this.activePrompt?.tracker.settleAll('failed', error.message)
     this.peer?.fail(error)
-    this.state = 'closed'
+    if (this.state !== 'starting') this.state = 'closed'
   }
 
   private handleNotification(method: string, params: unknown): void {
@@ -1106,6 +1393,7 @@ export class StdioAcpClient implements AcpClient {
     ctx.tracker.handleToolCallUpdate({ toolCallId: callId, status: 'completed', content: [{
       type: 'content', content: { type: 'text', text: decision.action },
     }] })
+    this.refreshPromptTimeout(ctx)
     return decision
   }
 
@@ -1133,38 +1421,48 @@ export class StdioAcpClient implements AcpClient {
 
   private async handlePermissionRequest(params: unknown, id: JsonRpcId): Promise<unknown> {
     const cancelledOutcome = { outcome: { outcome: 'cancelled' } }
-    const parsed = requestPermissionParamsSchema.safeParse(params)
-    if (!parsed.success) {
-      this.logger?.warn(`${this.label}: malformed session/request_permission; answering cancelled`)
-      return cancelledOutcome
+    const parsedV1 = requestPermissionParamsV1Schema.safeParse(params)
+    let request:
+      | { readonly version: 1; readonly data: RequestPermissionParamsV1 }
+      | { readonly version: 2; readonly data: RequestPermissionParamsV2 }
+    if (parsedV1.success) {
+      request = { version: 1, data: parsedV1.data }
+    } else {
+      const parsedV2 = requestPermissionParamsV2Schema.safeParse(params)
+      if (!parsedV2.success) {
+        this.logger?.warn(`${this.label}: malformed session/request_permission; answering cancelled`)
+        return cancelledOutcome
+      }
+      request = { version: 2, data: parsedV2.data }
     }
-    const request = parsed.data satisfies RequestPermissionParams
     const ctx = this.activePrompt
-    if (ctx === undefined || ctx.settled || ctx.cancelling || ctx.sessionId !== request.sessionId) {
+    if (ctx === undefined || ctx.settled || ctx.cancelling || ctx.sessionId !== request.data.sessionId) {
       this.logger?.warn(`${this.label}: permission request outside an active prompt; answering cancelled`)
       return cancelledOutcome
     }
     const requestId = String(id)
-    const options: readonly AcpPermissionOption[] = request.options.map(option => ({
+    const options: readonly AcpPermissionOption[] = request.data.options.map(option => ({
       optionId: option.optionId,
       kind: option.kind ?? 'unknown',
       ...option.name === undefined ? {} : { name: option.name },
     }))
-    const tracked = ctx.tracker.get(request.toolCall.toolCallId)
-    const title = request.toolCall.title ?? tracked?.title ?? 'ACP tool'
-    const kind = request.toolCall.kind ?? tracked?.kind
-    const details = boundedRawInput(request.toolCall.rawInput) ?? tracked?.rawInput
+    const extracted = extractPermissionDisplay(request, ctx.tracker)
     const decision = await this.waitForInput(ctx, id, async signal => {
       const cancel = () => this.permissionGate.respond(requestId, { kind: 'cancelled' })
       try {
         return await new Promise<AcpPermissionDecision>((resolve) => {
-          this.permissionGate.register(requestId, request.sessionId, options, resolve)
+          this.permissionGate.register(requestId, request.data.sessionId, options, resolve)
           signal.addEventListener('abort', cancel, { once: true })
           try {
             ctx.queue.push({
-              type: 'permission', requestId, callId: request.toolCall.toolCallId, title, options, signal,
-              ...(kind === undefined ? {} : { kind }),
-              ...(details === undefined ? {} : { description: truncateUtf8(redactSecrets(details), 2000) }),
+              type: 'permission',
+              requestId,
+              ...(extracted.callId === undefined ? {} : { callId: extracted.callId }),
+              title: extracted.title,
+              options,
+              signal,
+              ...(extracted.kind === undefined ? {} : { kind: extracted.kind }),
+              ...(extracted.details === undefined ? {} : { description: truncateUtf8(redactSecrets(extracted.details), 2000) }),
             })
           } catch (error) {
             this.logger?.warn(`${this.label}: could not queue permission request: ${errorMessage(error)}`)
@@ -1248,6 +1546,84 @@ export function createAcpClient(options: CreateAcpClientOptions): StdioAcpClient
 
 function supportsCapability(value: unknown): boolean {
   return value !== undefined && value !== null && value !== false
+}
+
+function shouldFallbackToV1(error: unknown): boolean {
+  if (!isAcpError(error)) return false
+  if (error.code === 'ACP_INCOMPATIBLE_PROTOCOL' || error.code === 'ACP_PROTOCOL_ERROR' || error.code === 'ACP_PROCESS_EXITED' || error.code === 'ACP_CLOSED') {
+    return true
+  }
+  if (error.jsonRpcCode === -32600 || error.jsonRpcCode === -32601 || error.jsonRpcCode === -32602 || error.jsonRpcCode === -32000) {
+    return true
+  }
+  return /protocol version|initialize/i.test(error.message)
+}
+
+function normalizeAuthMethodEnv(
+  raw: Readonly<Record<string, string>> | readonly { readonly name: string; readonly value: string }[] | null | undefined,
+): Record<string, string> | undefined {
+  if (raw === undefined || raw === null) return undefined
+  if (Array.isArray(raw)) {
+    const out: Record<string, string> = {}
+    for (const entry of raw) out[entry.name] = entry.value
+    return Object.keys(out).length === 0 ? undefined : out
+  }
+  const rec = raw as Readonly<Record<string, string>>
+  return Object.keys(rec).length === 0 ? undefined : { ...rec }
+}
+
+function extractPermissionDisplay(
+  request: { readonly version: 1; readonly data: RequestPermissionParamsV1 } | { readonly version: 2; readonly data: RequestPermissionParamsV2 },
+  tracker: ToolCallTracker,
+): { readonly callId?: string; readonly title: string; readonly kind?: string; readonly details?: string } {
+  if (request.version === 1) {
+    const tc = request.data.toolCall
+    const tracked = tracker.get(tc.toolCallId)
+    const kind = tc.kind ?? tracked?.kind
+    const details = boundedRawInput(tc.rawInput) ?? tracked?.rawInput
+    return {
+      callId: tc.toolCallId,
+      title: tc.title ?? tracked?.title ?? 'ACP tool',
+      ...(kind === undefined ? {} : { kind }),
+      ...(details === undefined ? {} : { details }),
+    }
+  }
+  const v2 = request.data
+  const subject = v2.subject
+  if (subject !== undefined && subject !== null) {
+    const tcSubject = requestPermissionToolCallSubjectV2Schema.safeParse(subject)
+    if (tcSubject.success) {
+      const tc = tcSubject.data.toolCall
+      const tracked = tracker.get(tc.toolCallId)
+      const kind = (tc.kind ?? undefined) ?? tracked?.kind
+      const details = (v2.description ?? undefined) ?? boundedRawInput(tc.rawInput) ?? tracked?.rawInput
+      return {
+        callId: tc.toolCallId,
+        title: v2.title || tc.title || tc.name || tracked?.title || 'ACP tool',
+        ...(kind === undefined ? {} : { kind }),
+        ...(details === undefined ? {} : { details }),
+      }
+    }
+    const cmdSubject = requestPermissionCommandSubjectV2Schema.safeParse(subject)
+    if (cmdSubject.success) {
+      const cmd = cmdSubject.data
+      const callId = (cmd.toolCallId ?? undefined) ?? (cmd.terminalId ?? undefined)
+      const commandDetail = cmd.cwd !== undefined && cmd.cwd !== ''
+        ? `${cmd.command} (cwd: ${cmd.cwd})`
+        : cmd.command
+      const details = (v2.description ?? undefined) ?? commandDetail
+      return {
+        ...(callId === undefined ? {} : { callId }),
+        title: v2.title || cmd.command || 'ACP command',
+        kind: 'execute',
+        ...(details === undefined ? {} : { details }),
+      }
+    }
+  }
+  return {
+    title: v2.title || 'ACP tool',
+    ...(v2.description == null || v2.description === '' ? {} : { details: v2.description }),
+  }
 }
 
 function numberOr(value: number | undefined, fallback: number): number {

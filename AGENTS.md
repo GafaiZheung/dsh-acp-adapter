@@ -19,12 +19,13 @@ src/
   presets.ts              ACP identity preset registration (`acp-<id>`)
   projections.ts          `acp` session projection (`wire` + `summary`) driving sidebar icons
   questions.ts            ACP form elicitation bridge to DSH `userQuestions`
+  jobs.ts                 ACP v2 background work bridge to DSH `ctx.jobs`
   attachments.ts          Inbound attachment validation and ACP content-block encoding
   storage.ts              Plugin storage domains (`acp_bridge` sessions, `acp_bridge_cache` catalog/prefs)
   worktree.ts             Linked Git worktree detection and Forge worktree record sync
   backend-guidance.ts     Install/login/verify metadata formatting
   errors.ts               Bridge-layer error codes and user-facing messages
-  acp/                    Zero-SDK ACP v1 NDJSON JSON-RPC 2.0 client, normalizer, tracker, permission gate
+  acp/                    Zero-SDK ACP v1/v2 NDJSON JSON-RPC 2.0 client, normalizer, tool/background trackers, permission gate
   backends/               `BackendDescriptor` & `BackendDialect` SPI, registry, `ExecutableResolver`, built-ins
   bridge/                 Dual session/turn FSM (`session-fsm.ts`) and redacted diagnostics ring (`diagnostics.ts`)
   shared/                 Pure Host/Client shared contracts (`error-catalog.ts`, `file-links.ts`, `question-model.ts`, `tool-presentation.ts`)
@@ -58,7 +59,7 @@ pnpm run doctor           # inspect Node, DSH, build artifacts, and installed ba
 ## Non-negotiable invariants
 
 - **Ordinary DSH sessions only.** Never replace `ctx.agents`'s `AgentFactory`, add custom `SessionEvent` types, or route sessions through subagents. Keep ACP state in plugin storage (`src/storage.ts`).
-- **ACP v1 wire discipline.** Lock `initialize` to `protocolVersion: 1`. Never bundle `@agentclientprotocol/sdk` into `index.js`; keep it in `devDependencies` for contract schema validation only.
+- **ACP v1/v2 wire discipline.** Negotiate ACP v2 when `experimentalAcpV2` is enabled (default `true`) with automatic fallback to `protocolVersion: 1` for v1-only CLIs, or lock `initialize` to `protocolVersion: 1` when disabled. Never bundle `@agentclientprotocol/sdk` into `index.js`; keep it in `devDependencies` for v1/v2 contract schema validation only.
 - **Client bundle isolation.** `client.js` registers through `window.__ModuleLoader__` and consumes host `react`; never bundle React/ReactDOM, and keep `client.js` under the 200 KB budget enforced by `scripts/setup.mjs verify-bundle`. Isolate every DSH host-internal seam inside `src/client/host-compat/` behind capability probes and `ErrorBoundary`.
 - **Fail-closed security and teardown.** Never pass `DSH_*`, `DEEPSEEK_*`, or host model credentials to external CLIs. If `ctx.approval` is unavailable, reject/cancel permissions; map DSH `allowed-once` strictly to ACP `allow_once`. On `cancel()` or `close()`, flush all pending `session/request_permission` requests as `cancelled`, and leave zero orphan CLI processes.
 - **Control plane over data plane.** Route permission requests, questions, and tool-state updates through the priority control lane in `src/acp/event-queue.ts` so text bursts cannot deadlock `acp_tool.execute()`.

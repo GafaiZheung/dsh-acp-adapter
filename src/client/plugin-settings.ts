@@ -13,11 +13,13 @@ export const ACP_SETTINGS_NS = 'acp-bridge'
 export const PLUGIN_BUNDLE_CONFIG_SLOT = 'plugins.bundle.config'
 
 const MAX_TTL_MS = 7 * 24 * 60 * 60 * 1000
+const MAX_PROMPT_TIMEOUT_MS = 2_147_483_647
 const DEFAULTS: Readonly<Record<string, unknown>> = {
   maxConcurrentSessions: 4,
   catalogCacheTtlMs: 24 * 60 * 60 * 1000,
   includeBuiltins: true,
   registerPresets: true,
+  experimentalAcpV2: true,
   sidebarIconPlacement: 'trailing',
   shellPathProbe: false,
   debug: false,
@@ -90,6 +92,7 @@ export interface BackendRowState {
   readonly enabledOverridden: boolean
   readonly command: FieldState
   readonly idleTimeoutMs: FieldState
+  readonly promptTimeoutMs: FieldState
 }
 
 export interface AcpSettingsState {
@@ -105,6 +108,8 @@ export interface AcpSettingsState {
   readonly includeBuiltinsOverridden: boolean
   readonly registerPresets: boolean
   readonly registerPresetsOverridden: boolean
+  readonly experimentalAcpV2: boolean
+  readonly experimentalAcpV2Overridden: boolean
   readonly sidebarIconPlacement: 'leading' | 'trailing'
   readonly sidebarIconPlacementOverridden: boolean
   readonly shellPathProbe: boolean
@@ -148,10 +153,11 @@ function parseIntRange(text: string, min: number, max: number): ParsedField | un
 function parseField(path: readonly string[], text: string): ParsedField | undefined {
   const k = path.length === 1 ? path[0] : (path.length === 3 && path[0] === 'backends' ? `b.${path[2]}` : '')
   if (k === 'maxConcurrentSessions' || k === 'b.idleTimeoutMs') return parseIntRange(text, 1, Number.MAX_SAFE_INTEGER)
+  if (k === 'b.promptTimeoutMs') return parseIntRange(text, 0, MAX_PROMPT_TIMEOUT_MS)
   if (k === 'catalogCacheTtlMs') return parseIntRange(text, 0, MAX_TTL_MS)
   if (k === 'sidebarIconPlacement') return text === 'leading' || text === 'trailing' ? { kind: 'set', value: text } : undefined
   if (k === 'b.command') { const s = text.trim(); return s === '' ? { kind: 'unset' } : { kind: 'set', value: s } }
-  if (k === 'includeBuiltins' || k === 'registerPresets' || k === 'shellPathProbe' || k === 'debug' || k === 'b.enabled') {
+  if (k === 'includeBuiltins' || k === 'registerPresets' || k === 'experimentalAcpV2' || k === 'shellPathProbe' || k === 'debug' || k === 'b.enabled') {
     return text === 'true' ? { kind: 'set', value: true } : text === 'false' ? { kind: 'set', value: false } : undefined
   }
   return undefined
@@ -241,13 +247,13 @@ export class AcpSettingsController {
       const k = path[0]!
       if (k === 'sidebarIconPlacement') return raw === 'leading' ? 'leading' : 'trailing'
       if (k === 'maxConcurrentSessions' || k === 'catalogCacheTtlMs') return typeof raw === 'number' ? raw : DEFAULTS[k]
-      if (k === 'includeBuiltins' || k === 'registerPresets') return raw !== false
+      if (k === 'includeBuiltins' || k === 'registerPresets' || k === 'experimentalAcpV2') return raw !== false
       if (k === 'shellPathProbe' || k === 'debug') return raw === true
     }
     if (path.length === 3 && path[0] === 'backends') {
       if (path[2] === 'enabled') return raw !== false
       if (path[2] === 'command') return typeof raw === 'string' ? raw : undefined
-      if (path[2] === 'idleTimeoutMs') return typeof raw === 'number' ? raw : undefined
+      if (path[2] === 'idleTimeoutMs' || path[2] === 'promptTimeoutMs') return typeof raw === 'number' ? raw : undefined
     }
     return raw
   }
@@ -304,6 +310,7 @@ export class AcpSettingsController {
     const catalogCacheTtlMs = this.field(snap, ['catalogCacheTtlMs'], num)
     const [includeBuiltins, includeBuiltinsOverridden] = this.toggle(snap, ['includeBuiltins'])
     const [registerPresets, registerPresetsOverridden] = this.toggle(snap, ['registerPresets'])
+    const [experimentalAcpV2, experimentalAcpV2Overridden] = this.toggle(snap, ['experimentalAcpV2'])
     const [shellPathProbe, shellPathProbeOverridden] = this.toggle(snap, ['shellPathProbe'])
     const [debug, debugOverridden] = this.toggle(snap, ['debug'])
     const placeEntry = this.drafts.get('sidebarIconPlacement')
@@ -338,11 +345,12 @@ export class AcpSettingsController {
         enabledOverridden,
         command: this.field(snap, ['backends', spec.id, 'command'], str),
         idleTimeoutMs: this.field(snap, ['backends', spec.id, 'idleTimeoutMs'], num),
+        promptTimeoutMs: this.field(snap, ['backends', spec.id, 'promptTimeoutMs'], num),
       }
     })
 
     const invalid = maxConcurrentSessions.invalid || catalogCacheTtlMs.invalid
-      || backends.some(b => b.command.invalid || b.idleTimeoutMs.invalid)
+      || backends.some(b => b.command.invalid || b.idleTimeoutMs.invalid || b.promptTimeoutMs.invalid)
     const ops = available && !invalid ? this.pendingOps(snap) : undefined
     return {
       available,
@@ -357,6 +365,8 @@ export class AcpSettingsController {
       includeBuiltinsOverridden,
       registerPresets,
       registerPresetsOverridden,
+      experimentalAcpV2,
+      experimentalAcpV2Overridden,
       sidebarIconPlacement,
       sidebarIconPlacementOverridden,
       shellPathProbe,
@@ -385,6 +395,7 @@ function tr(t: TranslateSeat | undefined, key: string, params?: Record<string, s
 const TOGGLE_ROWS = [
   { key: 'includeBuiltins', id: 'include-builtins', label: 'acpSettingsIncludeBuiltinsLabel', hint: 'acpSettingsIncludeBuiltinsHint' },
   { key: 'registerPresets', id: 'register-presets', label: 'acpSettingsRegisterPresetsLabel', hint: 'acpSettingsRegisterPresetsHint' },
+  { key: 'experimentalAcpV2', id: 'experimental-v2', label: 'acpSettingsExperimentalV2Label', hint: 'acpSettingsExperimentalV2Hint' },
   { key: 'shellPathProbe', id: 'shell-path-probe', label: 'acpSettingsShellPathProbeLabel', hint: 'acpSettingsShellPathProbeHint' },
   { key: 'debug', id: 'debug', label: 'acpSettingsDebugLabel', hint: 'acpSettingsDebugHint' },
 ] as const
@@ -487,6 +498,7 @@ function createPluginSettingsComponent(React: ReactLike, ctrl: AcpSettingsContro
       h('div', { className: 'acp-settings-backends' }, ...s.backends.map(b => {
         const cmdId = `plugin-config-acp-b-${b.id}-cmd`
         const idleId = `plugin-config-acp-b-${b.id}-idle`
+        const promptId = `plugin-config-acp-b-${b.id}-prompt`
         return h('div', { key: b.id, className: 'acp-settings-backend', 'data-acp-settings-backend': b.id },
           h('div', { className: 'acp-settings-backend-head' },
             h('div', { className: 'acp-settings-row-head' },
@@ -519,6 +531,18 @@ function createPluginSettingsComponent(React: ReactLike, ctrl: AcpSettingsContro
                 onChange: (e: { target?: { value?: string } }) => ctrl.edit(['backends', b.id, 'idleTimeoutMs'], e.target?.value ?? ''),
               }),
               b.idleTimeoutMs.invalid ? h('p', { className: 'acp-settings-error', role: 'alert' }, tr(t, 'acpSettingsBackendIdleInvalid')) : null,
+            ),
+            h('div', { className: 'acp-settings-field' },
+              h('div', { className: 'acp-settings-row-head' },
+                h('label', { htmlFor: promptId, className: 'acp-settings-field-label' }, tr(t, 'acpSettingsBackendPromptTimeoutLabel')),
+                resetBtn(b.promptTimeoutMs.overridden, () => ctrl.resetField(['backends', b.id, 'promptTimeoutMs']), false),
+              ),
+              h('input', {
+                id: promptId, type: 'text', inputMode: 'numeric', className: 'acp-settings-input', value: b.promptTimeoutMs.text,
+                placeholder: '600000', disabled, 'aria-invalid': b.promptTimeoutMs.invalid || undefined,
+                onChange: (e: { target?: { value?: string } }) => ctrl.edit(['backends', b.id, 'promptTimeoutMs'], e.target?.value ?? ''),
+              }),
+              b.promptTimeoutMs.invalid ? h('p', { className: 'acp-settings-error', role: 'alert' }, tr(t, 'acpSettingsBackendPromptTimeoutInvalid')) : null,
             ),
           ) : null,
         )

@@ -248,6 +248,14 @@ export function inferToolKind(input: {
       return 'execute'
     }
     if (
+      parsed['DurationSeconds'] !== undefined
+      || parsed['CronExpression'] !== undefined
+      || parsed['durationSeconds'] !== undefined
+      || parsed['cronExpression'] !== undefined
+    ) {
+      return explicit ?? 'other'
+    }
+    if (
       (asString(parsed['old_string']) !== undefined && typeof parsed['new_string'] === 'string')
       || (asString(parsed['oldText']) !== undefined && typeof parsed['newText'] === 'string')
       || asString(parsed['patch']) !== undefined
@@ -277,6 +285,9 @@ export function inferToolKind(input: {
 
   const title = (input.title ?? '').trim()
   if (title !== '') {
+    if (/^(?:run|exec|execute)\s+(?:schedule|timer|cron|workflow|subagent|agent|question|task)\b/i.test(title)) {
+      return explicit ?? 'other'
+    }
     if (/^(run|exec|execute|bash|shell|terminal)\b/i.test(title) || /^`[^`]+`$/.test(title)) return 'execute'
     if (/^(edit|write|patch|apply_patch|modify|create file|update file)\b/i.test(title)) return 'edit'
     if (/^(delete|remove)\b/i.test(title)) return 'delete'

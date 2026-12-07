@@ -24,6 +24,7 @@ import { unlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
 const MODE = process.env.FAKE_ACP_MODE ?? 'text-and-thought'
+const PROTOCOL_MODE = process.env.FAKE_ACP_PROTOCOL ?? '1'
 const STARTUP_DELAY_MS = Number(process.env.FAKE_ACP_STARTUP_DELAY_MS ?? 0)
 const NOISE_LINES = Number(process.env.FAKE_ACP_NOISE_LINES ?? (MODE === 'startup-noise' ? 2 : MODE === 'startup-noise-excess' ? 6 : 0))
 const CAPS_RAW = process.env.FAKE_ACP_CAPS
@@ -60,6 +61,7 @@ function stopBeat() {
 
 const state = {
   sessionId: null,
+  protocolVersion: 1,
   promptCount: 0,
   cancelled: false,
   activePrompt: null,
@@ -71,6 +73,8 @@ const state = {
   effort: MODE === 'antigravity-orchestrator' ? 'high' : 'low',
   title: undefined,
   exiting: false,
+  bgTerminals: new Map(),
+  bgTools: new Map(),
 }
 
 const pendingReverse = new Map()
@@ -594,6 +598,85 @@ const scenarios = {
     h.text('⚠ NOT_FOUND (code 404): Requested entity was not found.\n')
     h.finish('end_turn')
   },
+
+  async 'long-open-tool'(h) {
+    h.toolCall('sched_1', 'Run schedule', { kind: 'other', rawInput: { DurationSeconds: 900, Prompt: 'Check' } })
+    // Outlasts a short promptTimeoutMs while the tool call stays open.
+    await h.delay(350)
+    h.toolUpdate('sched_1', 'completed', { content: toolContentText('timer fired') })
+    h.text('schedule finished')
+    h.finish('end_turn')
+  },
+
+  async 'v2-bg-terminal'(h) {
+    const tid = 'term_bg_1'
+    state.bgTerminals.set(tid, { running: true })
+    sendUpdate({
+      sessionUpdate: 'terminal_update',
+      terminalId: tid,
+      command: 'npm run dev',
+      cwd: process.cwd(),
+      capabilities: { cancel: {} },
+    })
+    sendUpdate({
+      sessionUpdate: 'terminal_output_chunk',
+      terminalId: tid,
+      data: Buffer.from('dev server starting\n', 'utf8').toString('base64'),
+    })
+    h.text('started background server')
+    h.finish('end_turn', { inputTokens: 5, outputTokens: 7, totalTokens: 12 }, [{ type: 'terminal', terminalId: tid }])
+    // Continue emitting terminal output after foreground turned idle.
+    await h.delay(25)
+    if (state.bgTerminals.get(tid)?.running) {
+      sendUpdate({
+        sessionUpdate: 'terminal_output_chunk',
+        terminalId: tid,
+        data: Buffer.from('listening on :3000\n', 'utf8').toString('base64'),
+      })
+    }
+  },
+
+  async 'v2-permission'(h) {
+    const id = `perm_${++state.permissionSeq}`
+    const outcome = await new Promise((resolve, reject) => {
+      pendingReverse.set(id, {
+        resolve: (result) => resolve(result?.outcome ?? result),
+        reject,
+        kind: 'permission',
+      })
+      send({
+        jsonrpc: '2.0',
+        id,
+        method: 'session/request_permission',
+        params: {
+          sessionId: state.sessionId,
+          title: 'Run deploy script',
+          description: 'Execute ./deploy.sh',
+          subject: { type: 'command', command: './deploy.sh', cwd: process.cwd(), toolCallId: 'cmd_1' },
+          options: [
+            { optionId: 'allow_1', name: 'Allow once', kind: 'allow_once' },
+            { optionId: 'reject_1', name: 'Reject', kind: 'reject_once' },
+          ],
+        },
+      })
+    })
+    h.text(`v2-perm:${outcome?.outcome === 'selected' ? outcome.optionId : outcome?.outcome ?? 'unknown'}`)
+    h.finish('end_turn')
+  },
+
+  async 'v2-bg-tool-cancel'(h) {
+    const tcid = 'tc_bg_1'
+    state.bgTools.set(tcid, { running: true })
+    sendUpdate({
+      sessionUpdate: 'tool_call_update',
+      toolCallId: tcid,
+      title: 'Background index build',
+      status: 'in_progress',
+      capabilities: { cancel: {} },
+    })
+    h.text('indexing in background')
+    h.finish('end_turn', undefined, [{ type: 'tool_call', toolCallId: tcid }])
+  },
 }
 
 async function runPrompt(promptId, textValue, prompt) {
@@ -602,11 +685,27 @@ async function runPrompt(promptId, textValue, prompt) {
   state.cancelled = false
   let finished = false
   const finishResult = { stopReason: 'end_turn' }
+  const isV2 = state.protocolVersion === 2
 
-  const finish = (stopReason, usage) => {
+  if (isV2) {
+    respond(promptId, { messageId: `msg_${state.promptCount}` })
+    sendUpdate({ sessionUpdate: 'state_update', state: 'running' })
+  }
+
+  const finish = (stopReason, usage, background) => {
     if (finished) return
     finished = true
-    respond(promptId, { stopReason, ...(usage === undefined ? {} : { usage }) })
+    if (isV2) {
+      sendUpdate({
+        sessionUpdate: 'state_update',
+        state: 'idle',
+        stopReason,
+        ...(usage === undefined ? {} : { usage }),
+        ...(background === undefined ? {} : { background }),
+      })
+    } else {
+      respond(promptId, { stopReason, ...(usage === undefined ? {} : { usage }) })
+    }
     state.activePrompt = null
   }
 
@@ -670,6 +769,30 @@ async function handleRequest(id, method, params) {
     case 'initialize': {
       if (MODE === 'startup-timeout') return
       if (STARTUP_DELAY_MS > 0) await delay(STARTUP_DELAY_MS)
+      if (PROTOCOL_MODE === 'v1-reject-v2' && params?.protocolVersion === 2) {
+        respondError(id, -32602, 'unsupported ACP protocol version 2')
+        return
+      }
+      if (PROTOCOL_MODE === '2' && params?.protocolVersion === 2) {
+        state.protocolVersion = 2
+        respond(id, {
+          protocolVersion: 2,
+          info: { name: 'fake-acp-v2', title: 'Fake ACP v2', version: '2.0.0' },
+          capabilities: {
+            session: {
+              prompt: { image: {}, embeddedContext: {} },
+              options: {},
+              title: {},
+            },
+          },
+          authMethods: [],
+        })
+        return
+      }
+      state.protocolVersion = 1
+      if (PROTOCOL_MODE === 'v1-downgrade') {
+        marker(`v1-init-elicitation:${String(params?.clientCapabilities?.elicitation?.form !== undefined)}`)
+      }
       const caps = mergeCaps(defaultCaps())
       if (MODE === 'load-only') {
         delete caps.sessionCapabilities.resume
@@ -705,10 +828,16 @@ async function handleRequest(id, method, params) {
         return
       }
       state.sessionId = `sess_fake_${++state.promptCount}`
-      respond(id, { sessionId: state.sessionId, configOptions: configOptions() })
+      const opts = state.protocolVersion === 2
+        ? configOptions().map(({ id: optId, ...rest }) => ({ configId: optId, ...rest }))
+        : configOptions()
+      respond(id, { sessionId: state.sessionId, configOptions: opts })
       return
     }
     case 'session/set_config_option':
+      if (state.protocolVersion === 2 && params?.type !== 'id' && params?.type !== 'boolean') {
+        return respondError(id, -32602, 'v2 session/set_config_option requires type')
+      }
       if (MODE === 'antigravity-orchestrator') {
         if (params?.configId === 'model' && ['model:gemini-4-neon', 'gemini-pro-orchestrator', 'gemini-pro-orchestrator-neon'].includes(params.value)) {
           state.model = params.value
@@ -740,8 +869,42 @@ async function handleRequest(id, method, params) {
         state.effort = params.value
       }
       else return respondError(id, -32602, 'Unknown option')
-      respond(id, { configOptions: configOptions() })
+      respond(id, {
+        configOptions: state.protocolVersion === 2
+          ? configOptions().map(({ id: optId, ...rest }) => ({ configId: optId, ...rest }))
+          : configOptions(),
+      })
       return
+    case 'terminal/cancel': {
+      const tid = params?.terminalId
+      const entry = state.bgTerminals.get(tid)
+      if (entry !== undefined) entry.running = false
+      marker(`terminal-cancel:${String(tid)}`)
+      respond(id, {})
+      sendUpdate({
+        sessionUpdate: 'terminal_update',
+        terminalId: String(tid),
+        exitStatus: { signal: 'SIGTERM' },
+        capabilities: { cancel: null },
+      })
+      sendUpdate({ sessionUpdate: 'state_update', state: 'idle', background: [] })
+      return
+    }
+    case 'tool_call/cancel': {
+      const tcid = params?.toolCallId
+      const entry = state.bgTools.get(tcid)
+      if (entry !== undefined) entry.running = false
+      marker(`tool-call-cancel:${String(tcid)}`)
+      respond(id, {})
+      sendUpdate({
+        sessionUpdate: 'tool_call_update',
+        toolCallId: String(tcid),
+        status: 'cancelled',
+        capabilities: { cancel: null },
+      })
+      sendUpdate({ sessionUpdate: 'state_update', state: 'idle', background: [] })
+      return
+    }
     case 'session/resume': {
       if (MODE === 'resume-404') {
         respondError(id, -32002, 'Resource not found')

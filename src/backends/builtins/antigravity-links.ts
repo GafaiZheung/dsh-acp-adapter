@@ -18,6 +18,7 @@ import { basename, dirname, resolve } from 'node:path'
 import {
   formatDshFileDestination,
   normalizePosixLike,
+  parseAgentsWorktreePath,
   parseFileUri,
   parseLocalLinkDestination,
   remapPathToWorktreeCandidate,
@@ -68,7 +69,7 @@ const IGNORED_SCAN_DIRS = new Set([
 
 const OPEN_FENCE_RE = /^ {0,3}(`{3,}|~{3,})([^\n]*)$/u
 const REF_DEF_RE = /^( {0,3}\[[^\]\n]+\]:[ \t]*)(<[^>\n]+>|[^\s]+)([\t ]*(?:"[^"\n]*"|'[^'\n]*'|\([^)\n]*\))?[\t ]*)$/u
-const INLINE_FILE_TOKEN_RE = /^(?:\.{1,2}\/)?(?:[^/\s`"'<>|*?]+\/)*[^/\s`"'<>|*?]+(?:\.[A-Za-z0-9]{1,12}|(?:Makefile|Dockerfile|Jenkinsfile|Procfile|README|LICENSE))(?::\d+(?::\d+|-\d+)?|#L\d+(?:-L?\d+)?)?$/u
+const INLINE_FILE_TOKEN_RE = /^(?:\.{1,2}\/)?(?:[^/\s`"'<>|*?]+\/)*[^/\s`"'<>|*?]+(?:\.[A-Za-z0-9]{1,12}|(?:Makefile|Dockerfile|Jenkinsfile|Procfile|README|LICENSE))(?::\d+(?::\d+|-\d+)?|#L\d+(?:-L?\d+)?(?:,L?\d+(?:-L?\d+)?)*)?$/u
 
 /** Create a stateful streaming text normalizer for one Antigravity text block. */
 export function createAntigravityLinkNormalizer(
@@ -155,11 +156,38 @@ export function createAntigravityLinkNormalizer(
       }
       return undefined
     }
+    const resolveStaleWorktreePath = (absPath: string): string | undefined => {
+      const parsedWt = parseAgentsWorktreePath(absPath)
+      if (parsedWt === undefined || parsedWt.relativePath === '') return undefined
+      const normActive = activeRoot === '' ? '' : normalizePosixLike(activeRoot)
+      const sameRepo = normActive === parsedWt.repositoryRoot
+        || repoRoots.some(root => normalizePosixLike(root) === parsedWt.repositoryRoot)
+      if (!sameRepo) return undefined
+      if (activeRoot !== '') {
+        const inActive = resolve(activeRoot, parsedWt.relativePath)
+        if (existsFile(inActive)) return inActive
+      }
+      const inRepo = resolve(parsedWt.repositoryRoot, parsedWt.relativePath)
+      if (existsFile(inRepo)) return inRepo
+      return undefined
+    }
+    const resolveDirectoryReadme = (absPath: string): string | undefined => {
+      if (parsed.line !== undefined || !absPath.endsWith('/')) return undefined
+      const readmeCandidate = resolve(absPath, 'README.md')
+      const remapped = remapIfWorktree(readmeCandidate)
+      if (remapped !== undefined) return remapped
+      if (existsFile(readmeCandidate)) return readmeCandidate
+      return resolveStaleWorktreePath(readmeCandidate)
+    }
 
     if (parsed.kind === 'file-uri') {
       const remapped = remapIfWorktree(parsed.path)
       if (remapped !== undefined) return { path: remapped, suffix: parsed.suffix, changed: true }
       if (existsFile(parsed.path)) return { path: parsed.path, suffix: parsed.suffix, changed: true }
+      const dirReadme = resolveDirectoryReadme(parsed.path)
+      if (dirReadme !== undefined) return { path: dirReadme, suffix: parsed.suffix, changed: true }
+      const staleWt = resolveStaleWorktreePath(parsed.path)
+      if (staleWt !== undefined) return { path: staleWt, suffix: parsed.suffix, changed: true }
       const pseudo = resolvePseudoRoot(parsed.path)
       if (pseudo !== undefined) return { path: pseudo, suffix: parsed.suffix, changed: true }
       const observed = resolveBySuffix(parsed.path, getObservedPaths())
@@ -173,6 +201,10 @@ export function createAntigravityLinkNormalizer(
       const remapped = remapIfWorktree(parsed.path)
       if (remapped !== undefined) return { path: remapped, suffix: parsed.suffix, changed: true }
       if (existsFile(parsed.path)) return { path: parsed.path, suffix: parsed.suffix, changed: suffixChanged }
+      const dirReadme = resolveDirectoryReadme(parsed.path)
+      if (dirReadme !== undefined) return { path: dirReadme, suffix: parsed.suffix, changed: true }
+      const staleWt = resolveStaleWorktreePath(parsed.path)
+      if (staleWt !== undefined) return { path: staleWt, suffix: parsed.suffix, changed: true }
       const pseudo = resolvePseudoRoot(parsed.path)
       if (pseudo !== undefined) return { path: pseudo, suffix: parsed.suffix, changed: true }
       const observed = resolveBySuffix(parsed.path, getObservedPaths())

@@ -15,8 +15,21 @@
  * Usage is emitted only from `PromptResponse.usage` (see client.ts).
  */
 import type { AcpAvailableCommand, AcpContextUsage, AcpEvent, AcpLogger } from './types'
-import { parseWith, sessionUpdateEnvelopeSchema } from './wire-schema'
-import type { SessionUpdate } from './wire-schema'
+import {
+  parseWith,
+  sessionUpdateEnvelopeSchema,
+  stateUpdateSchema,
+  terminalOutputChunkSchema,
+  terminalUpdateSchema,
+  toolCallContentChunkSchema,
+} from './wire-schema'
+import type {
+  SessionUpdate,
+  StateUpdatePayload,
+  TerminalOutputChunkPayload,
+  TerminalUpdatePayload,
+  ToolCallContentChunkPayload,
+} from './wire-schema'
 import type { ToolCallTracker } from './tool-tracker'
 
 export interface NormalizerOptions {
@@ -32,6 +45,18 @@ export interface NormalizerOptions {
   readonly onSessionInfo?: (sessionId: string, title: string) => void
   /** Backend-advertised slash commands from `available_commands_update`. */
   readonly onAvailableCommands?: (commands: readonly AcpAvailableCommand[]) => void
+  /** ACP v2 `state_update` notifications. */
+  readonly onStateUpdate?: (sessionId: string, update: StateUpdatePayload) => void
+  /** ACP v2 `terminal_update` notifications. */
+  readonly onTerminalUpdate?: (sessionId: string, update: TerminalUpdatePayload) => void
+  /** ACP v2 `terminal_output_chunk` notifications. */
+  readonly onTerminalOutputChunk?: (sessionId: string, chunk: TerminalOutputChunkPayload) => void
+  /** ACP v2 raw `tool_call_update` hook (for background task tracking across turns). */
+  readonly onToolCallUpdate?: (sessionId: string, update: Record<string, unknown>) => void
+  /** ACP v2 raw `tool_call_content_chunk` hook (for background task output streaming). */
+  readonly onToolCallContentChunk?: (sessionId: string, chunk: ToolCallContentChunkPayload) => void
+  /** ACP v2 `subagent_update` notifications. */
+  readonly onSubagentUpdate?: (sessionId: string, update: Record<string, unknown>) => void
 }
 
 type UpdateRecord = SessionUpdate & Record<string, unknown>
@@ -47,6 +72,8 @@ export class AcpNormalizer {
   private configOptions: unknown
   private currentMode: string | undefined
   private availableCommands: readonly AcpAvailableCommand[] = []
+  private readonly streamedMessageIds = new Set<string>()
+  private readonly streamedThoughtIds = new Set<string>()
 
   constructor(private readonly options: NormalizerOptions) {
     this.logger = options.logger
@@ -58,6 +85,8 @@ export class AcpNormalizer {
   /** Swap the tracker when a new prompt starts. */
   setTracker(tracker: ToolCallTracker): void {
     this.tracker = tracker
+    this.streamedMessageIds.clear()
+    this.streamedThoughtIds.clear()
   }
 
   /** Drop (`true`) or resume (`false`) updates while `session/load` replays history. */
@@ -113,21 +142,45 @@ export class AcpNormalizer {
     } else if (this.suppressing) {
       this.logger?.debug(`${this.label}: suppressed replayed update ${envelope.update.sessionUpdate}`)
     } else {
-      this.dispatch(envelope.update as UpdateRecord)
+      this.dispatch(envelope.sessionId, envelope.update as UpdateRecord)
     }
     return envelope.sessionId
   }
 
-  private dispatch(update: UpdateRecord): void {
+  private dispatch(sessionId: string, update: UpdateRecord): void {
     switch (update.sessionUpdate) {
       case 'agent_message_chunk': {
+        const messageId = typeof update['messageId'] === 'string' ? update['messageId'] : undefined
+        if (messageId !== undefined) this.streamedMessageIds.add(messageId)
         const text = extractContentText(update['content'])
         if (text !== '') this.emitEvent({ type: 'text', text })
         return
       }
+      case 'agent_message': {
+        const messageId = typeof update['messageId'] === 'string' ? update['messageId'] : undefined
+        if (messageId !== undefined && this.streamedMessageIds.has(messageId)) return
+        const text = extractContentText(update['content'])
+        if (text !== '') {
+          if (messageId !== undefined) this.streamedMessageIds.add(messageId)
+          this.emitEvent({ type: 'text', text })
+        }
+        return
+      }
       case 'agent_thought_chunk': {
+        const messageId = typeof update['messageId'] === 'string' ? update['messageId'] : undefined
+        if (messageId !== undefined) this.streamedThoughtIds.add(messageId)
         const text = extractContentText(update['content'])
         if (text !== '') this.emitEvent({ type: 'thought', text })
+        return
+      }
+      case 'agent_thought': {
+        const messageId = typeof update['messageId'] === 'string' ? update['messageId'] : undefined
+        if (messageId !== undefined && this.streamedThoughtIds.has(messageId)) return
+        const text = extractContentText(update['content'])
+        if (text !== '') {
+          if (messageId !== undefined) this.streamedThoughtIds.add(messageId)
+          this.emitEvent({ type: 'thought', text })
+        }
         return
       }
       case 'tool_call':
@@ -135,11 +188,61 @@ export class AcpNormalizer {
         return
       case 'tool_call_update':
         this.tracker.handleToolCallUpdate(update)
+        this.options.onToolCallUpdate?.(sessionId, update)
+        return
+      case 'tool_call_content_chunk': {
+        this.tracker.handleToolCallContentChunk(update)
+        const parsed = toolCallContentChunkSchema.safeParse(update)
+        if (parsed.success) this.options.onToolCallContentChunk?.(sessionId, parsed.data)
+        return
+      }
+      case 'state_update': {
+        const parsed = stateUpdateSchema.safeParse(update)
+        if (parsed.success) {
+          this.options.onStateUpdate?.(sessionId, parsed.data)
+        } else {
+          this.logger?.debug(`${this.label}: ignored malformed state_update`)
+        }
+        return
+      }
+      case 'terminal_update': {
+        const parsed = terminalUpdateSchema.safeParse(update)
+        if (parsed.success) {
+          this.options.onTerminalUpdate?.(sessionId, parsed.data)
+        } else {
+          this.logger?.debug(`${this.label}: ignored malformed terminal_update`)
+        }
+        return
+      }
+      case 'terminal_output_chunk': {
+        const parsed = terminalOutputChunkSchema.safeParse(update)
+        if (parsed.success) {
+          this.options.onTerminalOutputChunk?.(sessionId, parsed.data)
+        } else {
+          this.logger?.debug(`${this.label}: ignored malformed terminal_output_chunk`)
+        }
+        return
+      }
+      case 'subagent_update':
+        this.options.onSubagentUpdate?.(sessionId, update)
         return
       case 'plan': {
         const entries = Array.isArray(update['entries']) ? update['entries'] as readonly unknown[] : []
         this.lastPlan = entries
         this.emitEvent({ type: 'plan', entries })
+        return
+      }
+      case 'plan_update': {
+        const planObj = typeof update['plan'] === 'object' && update['plan'] !== null
+          ? update['plan'] as Record<string, unknown>
+          : undefined
+        if (planObj?.['type'] === 'items' && Array.isArray(planObj['entries'])) {
+          const entries = planObj['entries'] as readonly unknown[]
+          this.lastPlan = entries
+          this.emitEvent({ type: 'plan', entries })
+        } else {
+          this.logger?.debug(`${this.label}: ignored non-item plan_update`)
+        }
         return
       }
       case 'config_option_update':
@@ -189,11 +292,13 @@ export class AcpNormalizer {
         this.logger?.debug(`${this.label}: recorded ${String(commands.length)} available commands`)
         return
       }
+      case 'user_message':
       case 'user_message_chunk':
-      case 'plan_update':
       case 'plan_removed':
       case 'compaction_update':
       case 'compaction_summary_chunk':
+      case 'replay_complete':
+      case 'cursor_update':
         this.logger?.debug(`${this.label}: ignored update ${String(update.sessionUpdate)}`)
         return
       default:

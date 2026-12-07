@@ -51,9 +51,46 @@ export interface AcpPermissionOption {
 export type AcpToolUpdateStatus =
   | 'pending'
   | 'in_progress'
+  | 'paused'
   | 'completed'
   | 'failed'
   | 'cancelled'
+
+export type AcpProtocolVersion = 1 | 2
+
+export type AcpBackgroundItemKind = 'terminal' | 'tool_call' | 'subagent'
+
+export type AcpBackgroundEvent =
+  | {
+      readonly type: 'started'
+      readonly key: string
+      readonly kind: AcpBackgroundItemKind
+      readonly id: string
+      readonly label: string
+      readonly cwd?: string
+      readonly cancellable: boolean
+      readonly initialOutput?: string
+    }
+  | {
+      readonly type: 'updated'
+      readonly key: string
+      readonly label?: string
+      readonly cancellable?: boolean
+      readonly progress?: string
+    }
+  | {
+      readonly type: 'output'
+      readonly key: string
+      readonly text: string
+      readonly channel?: 'stdout' | 'stderr' | 'log'
+      readonly gapBefore?: true
+    }
+  | {
+      readonly type: 'settled'
+      readonly key: string
+      readonly status: 'completed' | 'killed' | 'failed'
+      readonly detail?: string
+    }
 
 export type AcpEvent =
   | { type: 'text'; text: string }
@@ -139,6 +176,7 @@ export interface AcpInitializeResult {
     usage?: boolean
     list?: boolean
     title?: boolean
+    options?: boolean
     authStatus?: boolean
     additionalDirectories?: boolean
   }
@@ -186,6 +224,23 @@ export interface AcpClient {
 
   /** Latest initialize handshake. */
   readonly handshake?: AcpInitializeResult
+
+  /** Negotiated ACP protocol version once connected. */
+  readonly protocolVersion?: AcpProtocolVersion
+
+  /** Cancel an agent-owned background terminal (ACP v2 `terminal/cancel`). */
+  cancelTerminal?(input: {
+    sessionId: string
+    terminalId: string
+    signal?: AbortSignal
+  }): Promise<void>
+
+  /** Cancel a cancellable tool call (ACP v2 `tool_call/cancel`). */
+  cancelToolCall?(input: {
+    sessionId: string
+    toolCallId: string
+    signal?: AbortSignal
+  }): Promise<void>
 
   /** Client-set title, only when `capabilities.title` is advertised. */
   setSessionTitle?(input: {
@@ -266,6 +321,8 @@ export interface BackendSpec {
   readonly resume?: ResumeMode
   readonly resumeStrategy?: ResumeStrategy
   readonly dialect?: string
+  /** Attempt experimental ACP v2 handshake before falling back to v1. */
+  readonly experimentalAcpV2?: boolean
 }
 
 export interface AcpLogger {

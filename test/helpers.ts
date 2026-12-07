@@ -69,6 +69,8 @@ export interface TestClientOptions {
   readonly onSessionTitle?: import('../src/acp/client').CreateAcpClientOptions['onSessionTitle']
   readonly onAuthStatus?: import('../src/acp/client').CreateAcpClientOptions['onAuthStatus']
   readonly onAvailableCommands?: import('../src/acp/client').CreateAcpClientOptions['onAvailableCommands']
+  readonly experimentalAcpV2?: boolean
+  readonly onBackgroundEvent?: import('../src/acp/client').CreateAcpClientOptions['onBackgroundEvent']
 }
 
 export interface TestClient {
@@ -99,6 +101,8 @@ export function createTestClient(options: TestClientOptions = {}): TestClient {
     ...options.onSessionTitle === undefined ? {} : { onSessionTitle: options.onSessionTitle },
     ...options.onAuthStatus === undefined ? {} : { onAuthStatus: options.onAuthStatus },
     ...options.onAvailableCommands === undefined ? {} : { onAvailableCommands: options.onAvailableCommands },
+    ...options.experimentalAcpV2 === undefined ? {} : { experimentalAcpV2: options.experimentalAcpV2 },
+    ...options.onBackgroundEvent === undefined ? {} : { onBackgroundEvent: options.onBackgroundEvent },
   })
   return { client, spawner }
 }

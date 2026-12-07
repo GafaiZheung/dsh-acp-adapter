@@ -1,22 +1,32 @@
 /**
- * Host compatibility bridge for legacy persisted `file://` document links in
- * ACP (Antigravity) chat messages.
+ * Host compatibility bridge for `file://` document links in ACP sessions —
+ * covering both persisted chat messages (`[data-chat-flow]`) and DSH's right-
+ * sidebar Markdown Document Preview (`[data-document-markdown]`).
  *
- * New Antigravity turns have their `file://` and worktree links normalized on
- * the Host so DSH's `MarkdownText` renders native clickable file buttons.
- * Historical messages already saved in DSH session logs before this fix still
- * contain `<a href="file://...">` elements whose clicks are silently dropped by
- * Electron's `will-navigate` gate. This bridge intercepts clicks on those links
- * inside `[data-chat-flow]` for ACP sessions, resolves worktree paths when a
- * link drifted to the parent repository, and opens the document in DSH's right
- * sidebar (`ctx.sidebarRight.openResource`).
+ * New Antigravity chat turns normalize `file://` and worktree links on the Host
+ * so DSH's `MarkdownText` renders native clickable file buttons in chat.
+ * However, Markdown files generated on disk by Antigravity (e.g. design review
+ * reports in Antigravity's brain directory or linked worktrees) still author
+ * `file://` links, and DSH's native `MarkdownBody` renders them as `<a href="file://...">`
+ * without a `MarkdownDelegateProvider` click handler (so Electron's
+ * `will-navigate` gate silently drops them). Historical chat messages saved
+ * before Host normalization hit the same gate.
+ *
+ * This bridge intercepts unmodified primary clicks on `file://` anchors inside
+ * `[data-chat-flow]` and `[data-document-markdown]` strictly for ACP sessions,
+ * resolves linked-worktree / stale-worktree / directory `README.md` paths, and
+ * opens the target document (with line navigation) in DSH's right sidebar
+ * without altering DSH's native Markdown renderer or non-ACP sessions.
  *
  * Strictly capability-probed: missing DSH services or non-ACP sessions are
  * left untouched.
  */
 import {
+  isAbsoluteLocalPath,
   normalizePosixLike,
+  parseAgentsWorktreePath,
   parseFileUri,
+  parseSessionFileAddress,
   remapPathToWorktreeCandidate,
   sessionFileAddressFor,
 } from '../../shared/file-links'
@@ -58,12 +68,23 @@ export interface FileLinkBridgeContext {
   readonly sidebarRight?: {
     readonly mounted?: SnapshotLike<string | undefined>
     openResource?(address: string, options?: { readonly params?: { readonly line?: number } }): void
+    openResourceIn?(sessionId: string, address: string, options?: { readonly params?: { readonly line?: number } }): void
   }
   readonly remote?: {
     readonly workspaceFiles?: WorkspaceFilesStatLike
   }
   get?(name: string): unknown
   effect?(body: () => () => void, label?: string): unknown
+}
+
+export interface LegacyFileLinkCandidateOptions {
+  readonly line?: number
+  readonly previewPath?: string
+}
+
+interface ElementLike {
+  getAttribute?(name: string): string | null
+  closest?(selector: string): ElementLike | null
 }
 
 const STAT_TIMEOUT_MS = 1_500
@@ -108,29 +129,95 @@ function joinUnderRoot(root: string, relativePath: string): string {
   return base === '/' ? `/${cleanRel}` : `${base}/${cleanRel}`
 }
 
-/** Build ordered candidate paths for a clicked legacy `file://` URI. */
+/** Build ordered candidate paths for a clicked `file://` URI. */
 export function buildLegacyFileLinkCandidates(
   parsedPath: string,
   headerCwd: string | undefined,
   workingDir: string | undefined,
+  options?: LegacyFileLinkCandidateOptions,
 ): readonly string[] {
   const candidates: string[] = []
   const pushUnique = (value: string | undefined): void => {
     if (value !== undefined && value !== '' && !candidates.includes(value)) candidates.push(value)
   }
 
-  if (workingDir !== undefined && headerCwd !== undefined && workingDir !== headerCwd) {
-    pushUnique(remapPathToWorktreeCandidate(parsedPath, headerCwd, workingDir))
+  const normHeader = headerCwd !== undefined && headerCwd.trim() !== '' ? normalizePosixLike(headerCwd) : undefined
+  const normWorking = workingDir !== undefined && workingDir.trim() !== '' ? normalizePosixLike(workingDir) : undefined
+  const workingWt = normWorking === undefined ? undefined : parseAgentsWorktreePath(normWorking)
+  const headerWt = normHeader === undefined ? undefined : parseAgentsWorktreePath(normHeader)
+  const previewWt = options?.previewPath === undefined ? undefined : parseAgentsWorktreePath(options.previewPath)
+
+  const activeWorktreeRoot = (normWorking !== undefined && normHeader !== undefined && normWorking !== normHeader)
+    ? normWorking
+    : workingWt?.worktreeRoot ?? headerWt?.worktreeRoot ?? previewWt?.worktreeRoot
+
+  const repoRoots: string[] = []
+  const pushRepo = (root: string | undefined): void => {
+    if (root !== undefined && root !== '' && !repoRoots.includes(root)) repoRoots.push(root)
   }
+  if (normHeader !== undefined && normHeader !== activeWorktreeRoot) pushRepo(normHeader)
+  if (activeWorktreeRoot !== undefined) {
+    pushRepo(parseAgentsWorktreePath(activeWorktreeRoot)?.repositoryRoot)
+  }
+
+  // 1. Remap main-repo drifted paths into the active linked worktree first.
+  if (activeWorktreeRoot !== undefined) {
+    for (const repoRoot of repoRoots) {
+      pushUnique(remapPathToWorktreeCandidate(parsedPath, repoRoot, activeWorktreeRoot))
+    }
+  }
+
+  // 2. Always check the exact link target before any stale-worktree fallback.
   pushUnique(parsedPath)
 
-  // Handle pseudo-root paths (`file:///docs/README.md`) when not rooted in cwd/worktree.
-  if (parsedPath.startsWith('/') && !isPathUnderRoot(parsedPath, workingDir) && !isPathUnderRoot(parsedPath, headerCwd)) {
+  // 3. If the link targets a different (possibly removed) worktree of the same
+  // repository, append current worktree and main-repo fallbacks.
+  const parsedWt = parseAgentsWorktreePath(parsedPath)
+  if (
+    parsedWt !== undefined
+    && parsedWt.relativePath !== ''
+    && parsedWt.worktreeRoot !== activeWorktreeRoot
+  ) {
+    const sameRepo = parsedWt.repositoryRoot === normHeader
+      || parsedWt.repositoryRoot === normWorking
+      || repoRoots.includes(parsedWt.repositoryRoot)
+    if (sameRepo) {
+      if (activeWorktreeRoot !== undefined) {
+        pushUnique(joinUnderRoot(activeWorktreeRoot, parsedWt.relativePath))
+      }
+      pushUnique(joinUnderRoot(parsedWt.repositoryRoot, parsedWt.relativePath))
+    }
+  }
+
+  // 4. Handle pseudo-root paths (`file:///docs/README.md`) when not rooted in cwd/worktree/repo.
+  if (
+    parsedPath.startsWith('/')
+    && !isPathUnderRoot(parsedPath, workingDir)
+    && !isPathUnderRoot(parsedPath, headerCwd)
+    && !isPathUnderRoot(parsedPath, activeWorktreeRoot)
+    && !repoRoots.some(root => isPathUnderRoot(parsedPath, root))
+  ) {
     const rel = parsedPath.slice(1)
     if (rel !== '' && !rel.startsWith('..')) {
+      if (activeWorktreeRoot !== undefined) pushUnique(joinUnderRoot(activeWorktreeRoot, rel))
       if (workingDir !== undefined) pushUnique(joinUnderRoot(workingDir, rel))
       if (headerCwd !== undefined && headerCwd !== workingDir) pushUnique(joinUnderRoot(headerCwd, rel))
     }
+  }
+
+  // 5. Directory URIs (`file:///.../design/`) cannot be previewed directly by
+  // workspaceFiles; prefer `<dir>/README.md` before falling back to the raw path.
+  if (parsedPath.endsWith('/') && options?.line === undefined) {
+    const withReadmes: string[] = []
+    for (const dirCandidate of candidates) {
+      const normDir = normalizePosixLike(dirCandidate)
+      if (normDir !== '' && normDir !== '/') {
+        const readme = `${normDir}/README.md`
+        if (!withReadmes.includes(readme)) withReadmes.push(readme)
+      }
+      if (!withReadmes.includes(dirCandidate)) withReadmes.push(dirCandidate)
+    }
+    return withReadmes
   }
 
   return candidates
@@ -162,34 +249,52 @@ async function selectExistingCandidate(
 }
 
 /**
- * Install the delegated click listener on `document` for legacy `file://` links
- * in ACP chat messages. Returns a disposer (and registers with `ctx.effect`
- * when available).
+ * Install the delegated click listener on `document` for `file://` links in
+ * ACP chat messages and right-sidebar Markdown document previews. Returns a
+ * disposer (and registers with `ctx.effect` when available).
  */
 export function installFileLinkBridge(ctx: FileLinkBridgeContext): () => void {
   if (typeof document === 'undefined' || typeof document.addEventListener !== 'function') {
     return () => {}
   }
   const openResource = ctx.sidebarRight?.openResource
+  const openResourceIn = ctx.sidebarRight?.openResourceIn
   const mounted = ctx.sidebarRight?.mounted
-  if (typeof openResource !== 'function' || typeof mounted?.getSnapshot !== 'function') {
+  if (typeof openResource !== 'function' && typeof openResourceIn !== 'function') {
     return () => {}
   }
 
   const handleClick = (event: MouseEvent): void => {
     if (event.defaultPrevented) return
     if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return
-    const target = event.target as { closest?(selector: string): Element | null } | null
+    const target = event.target as ElementLike | null
     const anchor = target?.closest?.('a[href]')
     if (anchor === null || anchor === undefined) return
-    if (anchor.closest('[data-chat-flow]') === null) return
+    const inChat = anchor.closest?.('[data-chat-flow]') !== null
+    const inDocumentPreview = !inChat && anchor.closest?.('[data-document-markdown]') !== null
+    if (!inChat && !inDocumentPreview) return
 
-    const href = anchor.getAttribute('href')
-    if (href === null) return
+    const href = anchor.getAttribute?.('href')
+    if (href === null || href === undefined) return
     const parsed = parseFileUri(href)
     if (parsed === undefined) return
 
-    const sessionId = mounted.getSnapshot()
+    let previewPath: string | undefined
+    let sessionId: string | undefined
+    if (inDocumentPreview) {
+      const previewUrl = anchor.closest?.('[data-textpreview-url]')?.getAttribute?.('data-textpreview-url')
+      const parsedAddress = typeof previewUrl === 'string' ? parseSessionFileAddress(previewUrl) : undefined
+      if (parsedAddress !== undefined) {
+        sessionId = parsedAddress.sessionId
+        previewPath = parsedAddress.path
+      } else {
+        const sidebarOwner = anchor.closest?.('[data-sidebar-right-session]')?.getAttribute?.('data-sidebar-right-session')
+        if (typeof sidebarOwner === 'string' && sidebarOwner !== '') {
+          sessionId = sidebarOwner
+        }
+      }
+    }
+    sessionId ??= mounted?.getSnapshot?.()
     if (typeof sessionId !== 'string' || sessionId === '') return
     const summary = ctx.sessions?.list?.getSnapshot?.()?.byId?.[sessionId]
     if (!isAcpSession(ctx, sessionId, summary)) return
@@ -199,12 +304,32 @@ export function installFileLinkBridge(ctx: FileLinkBridgeContext): () => void {
 
     const headerCwd = summary?.cwd
     const workingDir = readWorkingDirectory(ctx, sessionId)
-    const candidates = buildLegacyFileLinkCandidates(parsed.path, headerCwd, workingDir)
+    const resolvedPreviewPath = previewPath === undefined
+      ? undefined
+      : isAbsoluteLocalPath(previewPath)
+        ? previewPath
+        : headerCwd !== undefined && headerCwd !== ''
+          ? joinUnderRoot(headerCwd, previewPath)
+          : undefined
+    const candidates = buildLegacyFileLinkCandidates(parsed.path, headerCwd, workingDir, {
+      ...(parsed.line === undefined ? {} : { line: parsed.line }),
+      ...(resolvedPreviewPath === undefined ? {} : { previewPath: resolvedPreviewPath }),
+    })
     const open = (chosenPath: string): void => {
       try {
         const address = sessionFileAddressFor(sessionId, headerCwd, chosenPath)
-        if (parsed.line === undefined) openResource.call(ctx.sidebarRight, address)
-        else openResource.call(ctx.sidebarRight, address, { params: { line: parsed.line } })
+        const mountedId = mounted?.getSnapshot?.()
+        const useScoped = typeof openResourceIn === 'function'
+          && (typeof openResource !== 'function' || mountedId !== sessionId)
+        if (useScoped) {
+          if (parsed.line === undefined) openResourceIn.call(ctx.sidebarRight, sessionId, address)
+          else openResourceIn.call(ctx.sidebarRight, sessionId, address, { params: { line: parsed.line } })
+          return
+        }
+        if (typeof openResource === 'function') {
+          if (parsed.line === undefined) openResource.call(ctx.sidebarRight, address)
+          else openResource.call(ctx.sidebarRight, address, { params: { line: parsed.line } })
+        }
       } catch {
         /* isolate host sidebar errors from user clicks */
       }
@@ -232,7 +357,7 @@ export function installFileLinkBridge(ctx: FileLinkBridgeContext): () => void {
   }
 
   if (typeof ctx.effect === 'function') {
-    ctx.effect(register, 'acp-bridge: legacy file:// link bridge')
+    ctx.effect(register, 'acp-bridge: file:// link bridge')
     return () => {}
   }
   return register()

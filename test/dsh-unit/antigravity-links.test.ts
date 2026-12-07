@@ -10,7 +10,9 @@ import { antigravityDescriptor } from '../../src/backends/builtins/antigravity'
 import { codexDescriptor } from '../../src/backends/builtins/codex'
 import {
   formatDshFileDestination,
+  parseAgentsWorktreePath,
   parseFileUri,
+  parseSessionFileAddress,
   remapPathToWorktreeCandidate,
   sessionFileAddressFor,
 } from '../../src/shared/file-links'
@@ -136,6 +138,41 @@ describe('shared file-link helpers', () => {
       line: 42,
       suffix: ':42',
     })
+    expect(parseFileUri('file:///Users/a/models/purchase_receiving.py#L198,L254-L255,L379-L381,L426-L430')).toEqual({
+      kind: 'file-uri',
+      isAbsolute: true,
+      path: '/Users/a/models/purchase_receiving.py',
+      line: 198,
+      suffix: '#L198',
+    })
+    expect(parseFileUri('file:///Users/a/docs/inventory-and-reconciliation.md#L53-L58,L85-L120')).toEqual({
+      kind: 'file-uri',
+      isAbsolute: true,
+      path: '/Users/a/docs/inventory-and-reconciliation.md',
+      line: 53,
+      endLine: 58,
+      suffix: '#L53-L58',
+    })
+    expect(parseFileUri('file:///Users/a/docs/后端开发规范.md#L33')).toEqual({
+      kind: 'file-uri',
+      isAbsolute: true,
+      path: '/Users/a/docs/后端开发规范.md',
+      line: 33,
+      suffix: '#L33',
+    })
+    expect(parseFileUri('file:///Users/a/docs/%E5%90%8E%E7%AB%AF%E5%BC%80%E5%8F%91%E8%A7%84%E8%8C%83.md#L33')).toEqual({
+      kind: 'file-uri',
+      isAbsolute: true,
+      path: '/Users/a/docs/后端开发规范.md',
+      line: 33,
+      suffix: '#L33',
+    })
+    expect(parseFileUri('file:///Users/a/doc.md#L10,L20-15')).toEqual({
+      kind: 'file-uri',
+      isAbsolute: true,
+      path: '/Users/a/doc.md',
+      suffix: '#L10,L20-15',
+    })
     expect(parseFileUri('https://example.com/README.md')).toBeUndefined()
     expect(parseFileUri('file:///Users/a/doc.md?raw=1')).toBeUndefined()
     expect(parseFileUri('file:///Users/a/%E0%A4%A.md')).toBeUndefined()
@@ -170,11 +207,29 @@ describe('shared file-link helpers', () => {
       .toBeUndefined()
   })
 
-  it('builds DSH session file resource addresses matching dsh-util-workspace-path', () => {
-    expect(sessionFileAddressFor('sess_1', '/Users/dev/proj', '/Users/dev/proj/.agents/worktrees/dsh-1/docs/README.md'))
-      .toBe('dsh-resource://file/session/sess_1/.agents/worktrees/dsh-1/docs/README.md')
-    expect(sessionFileAddressFor('sess_1', '/Users/dev/proj', '/Users/dev/other/README.md'))
-      .toBe('dsh-resource://file/session/sess_1//Users/dev/other/README.md')
+  it('builds and decodes DSH session file resource addresses matching dsh-util-workspace-path', () => {
+    const wtAddr = sessionFileAddressFor('sess_1', '/Users/dev/proj', '/Users/dev/proj/.agents/worktrees/dsh-1/docs/README.md')
+    expect(wtAddr).toBe('dsh-resource://file/session/sess_1/.agents/worktrees/dsh-1/docs/README.md')
+    expect(parseSessionFileAddress(wtAddr)).toEqual({
+      sessionId: 'sess_1',
+      path: '.agents/worktrees/dsh-1/docs/README.md',
+    })
+
+    const externalAddr = sessionFileAddressFor('sess_1', '/Users/dev/proj', '/Users/dev/other/后端开发规范.md')
+    expect(externalAddr).toBe('dsh-resource://file/session/sess_1//Users/dev/other/%E5%90%8E%E7%AB%AF%E5%BC%80%E5%8F%91%E8%A7%84%E8%8C%83.md')
+    expect(parseSessionFileAddress(externalAddr)).toEqual({
+      sessionId: 'sess_1',
+      path: '/Users/dev/other/后端开发规范.md',
+    })
+
+    expect(parseSessionFileAddress('dsh-resource://file/absolute/Users/dev/other/README.md')).toBeUndefined()
+    expect(parseAgentsWorktreePath('/Users/dev/proj/.agents/worktrees/dsh-1/docs/README.md')).toEqual({
+      repositoryRoot: '/Users/dev/proj',
+      worktreeName: 'dsh-1',
+      worktreeRoot: '/Users/dev/proj/.agents/worktrees/dsh-1',
+      relativePath: 'docs/README.md',
+    })
+    expect(parseAgentsWorktreePath('/Users/dev/proj/docs/README.md')).toBeUndefined()
   })
 })
 
@@ -284,6 +339,36 @@ describe('Antigravity dialect document-reference normalizer', () => {
     ].join('\n'))
 
     expect(runNormalizer(input, { cwd: worktreeRoot }, 3)).toBe(output)
+  })
+
+  it('normalizes multi-range line fragments, CJK filenames, stale worktree links, and directory links', () => {
+    const { repoRoot, worktreeRoot, writeWorktreeFile } = createLinkedWorktreeFixture()
+    const receiving = writeWorktreeFile('backend/app/models/purchase_receiving.py', '# py\n')
+    const guide = writeWorktreeFile('docs/development/后端开发规范.md', '# guide\n')
+    const designReadme = writeWorktreeFile('design/lingxing-request-engine/README.md', '# engine\n')
+
+    const input = [
+      `核对 [purchase_receiving.py](file://${receiving}#L198,L254-L255,L379-L381,L426-L430) 与 \`purchase_receiving.py#L198,L254-L255\`。`,
+      `遵循 [后端开发规范](file://${guide}#L33) 并查看 [引擎目录](file://${repoRoot}/design/lingxing-request-engine/)。`,
+      `历史工作树引用：[README.md](file://${repoRoot}/.agents/worktrees/dsh-removed/design/lingxing-request-engine/README.md#L53-L58,L85-L120)。`,
+    ].join('\n')
+
+    const output = runNormalizer(input, {
+      cwd: worktreeRoot,
+      observedPaths: () => [receiving],
+    })
+
+    expect(output).toBe([
+      `核对 [purchase_receiving.py](${receiving}#L198) 与 [\`purchase_receiving.py#L198,L254-L255\`](${receiving}#L198)。`,
+      `遵循 [后端开发规范](${guide}#L33) 并查看 [引擎目录](${designReadme})。`,
+      `历史工作树引用：[README.md](${designReadme}#L53-L58)。`,
+    ].join('\n'))
+
+    for (const match of output.matchAll(/\]\(([^)]+)\)/gu)) {
+      const dest = match[1]!
+      const parsed = dshParseMarkdownFileLink(dest)
+      expect(parsed, `DSH should parse ${dest}`).toBeDefined()
+    }
   })
 
   it('does not guess when a short relative link matches multiple files ambiguously', () => {

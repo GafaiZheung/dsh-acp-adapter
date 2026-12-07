@@ -101,6 +101,8 @@ export interface BackendDescriptor {
   readonly command: string
   readonly args: readonly string[]
   readonly env?: Readonly<Record<string, string>>
+  /** Environment overrides applied only when ACP v1 mode is forced (`experimentalAcpV2: false`). */
+  readonly v1Env?: Readonly<Record<string, string>>
   readonly icon: string
   readonly authHint: string
   readonly setup: BackendSetup

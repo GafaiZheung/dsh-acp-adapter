@@ -283,7 +283,12 @@ function pendingUserInputs(messages: GenerateOptions['messages']) {
   for (let index = messages.length - 1; index >= 0; index -= 1) {
     const message = messages[index]
     if (message?.role === 'assistant' || message?.role === 'tool') break
-    if (message?.role === 'user' && (message.source?.kind === 'user' || message.source === undefined && message.id === undefined)) {
+    const sourceKind = message?.role === 'user' ? (message.source?.kind as string | undefined) : undefined
+    if (message?.role === 'user' && (
+      sourceKind === 'user'
+      || sourceKind === 'schedule'
+      || (message.source === undefined && message.id === undefined)
+    )) {
       pending.push(message)
     }
   }

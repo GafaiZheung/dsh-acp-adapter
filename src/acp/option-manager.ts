@@ -11,7 +11,7 @@ import type { AcpSessionOption } from './interaction'
 import { sessionOptions } from './interaction'
 import { InvalidParamsError, JsonRpcRemoteError } from './jsonrpc'
 import type { JsonRpcPeer } from './jsonrpc'
-import type { AcpInitializeResult, AcpLogger } from './types'
+import type { AcpInitializeResult, AcpLogger, AcpProtocolVersion } from './types'
 import { parseWith, resumeSessionResultSchema } from './wire-schema'
 import type { BackendDialect } from '../backends/types'
 
@@ -24,6 +24,7 @@ export interface OptionManagerContext {
   readonly mapRpcError: (error: unknown, phase: RpcErrorPhase) => Error
   readonly onModelChanged?: () => void
   readonly getDialect?: () => BackendDialect
+  readonly getProtocolVersion?: () => AcpProtocolVersion
 }
 
 export class AcpOptionManager {
@@ -61,21 +62,23 @@ export class AcpOptionManager {
     }
   }
 
-  /** Read sessionless catalog options when advertised by the backend dialect. */
+  /** Read sessionless catalog options when advertised by the agent or backend dialect. */
   async discoverOptions(
     peer: JsonRpcPeer,
     handshake: AcpInitializeResult,
     dialect: BackendDialect,
     signal: AbortSignal,
   ): Promise<readonly AcpSessionOption[] | undefined> {
-    if (dialect.quirks?.supportsSessionOptions?.(handshake.agentInfo) !== true) {
+    const supported = handshake.capabilities.options === true
+      || dialect.quirks?.supportsSessionOptions?.(handshake.agentInfo) === true
+    if (!supported) {
       return undefined
     }
+    const isV2 = this.ctx.getProtocolVersion?.() === 2 || handshake.protocolVersion === '2'
     try {
-      const result = await measureSetup('session/options', () => peer.request('session/options', {
-        cwd: this.ctx.cwd,
-        mcpServers: [],
-      }, { signal, timeoutMs: this.ctx.sessionSetupTimeoutMs, label: 'session/options' }), this.ctx.traceSetup)
+      const result = await measureSetup('session/options', () => peer.request('session/options', isV2
+        ? { cwd: this.ctx.cwd }
+        : { cwd: this.ctx.cwd, mcpServers: [] }, { signal, timeoutMs: this.ctx.sessionSetupTimeoutMs, label: 'session/options' }), this.ctx.traceSetup)
       const parsed = parseWith(resumeSessionResultSchema, result, `${this.ctx.label} session/options`)
       return this.normalize(sessionOptions(parsed.configOptions ?? [], parsed.modes, parsed.models), dialect)
     } catch (error) {
@@ -113,9 +116,15 @@ export class AcpOptionManager {
       throw new InvalidParamsError('The ACP option or value is unavailable')
     }
     const legacy = option.legacy === 'mode'
+    const isV2 = this.ctx.getProtocolVersion?.() === 2
+    const params = legacy
+      ? { sessionId, modeId: value }
+      : isV2
+        ? { sessionId, configId: id, type: 'id', value }
+        : { sessionId, configId: id, value }
     const result = await peer.request(
       legacy ? 'session/set_mode' : 'session/set_config_option',
-      legacy ? { sessionId, modeId: value } : { sessionId, configId: id, value },
+      params,
       { timeoutMs: this.ctx.sessionSetupTimeoutMs, signal },
     )
     if (legacy && typeof this.sessionConfig.modes === 'object' && this.sessionConfig.modes !== null) {

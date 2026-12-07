@@ -78,6 +78,16 @@ describe('DSH plugin settings page (`plugins.bundle.config`)', () => {
     expect(await ctrl.commit()).toBe(false)
     expect(mutate).not.toHaveBeenCalled()
 
+    expect(ctrl.getSnapshot().experimentalAcpV2).toBe(true)
+    ctrl.edit(['experimentalAcpV2'], 'false')
+    ctrl.edit(['backends', 'antigravity', 'promptTimeoutMs'], '0')
+    expect(ctrl.getSnapshot().experimentalAcpV2).toBe(false)
+    expect(ctrl.getSnapshot().backends.find(b => b.id === 'antigravity')?.promptTimeoutMs).toEqual({
+      text: '0',
+      overridden: false,
+      invalid: false,
+    })
+
     // Valid edits + field reset commit in a single revision-fenced mutate().
     ctrl.edit(['maxConcurrentSessions'], '8')
     ctrl.edit(['sidebarIconPlacement'], 'leading')
@@ -91,6 +101,8 @@ describe('DSH plugin settings page (`plugins.bundle.config`)', () => {
     const [ops, rev] = mutate.mock.calls[0]!
     expect(rev).toBe(3)
     expect(ops).toEqual(expect.arrayContaining([
+      { op: 'set', path: ['experimentalAcpV2'], value: false },
+      { op: 'set', path: ['backends', 'antigravity', 'promptTimeoutMs'], value: 0 },
       { op: 'set', path: ['maxConcurrentSessions'], value: 8 },
       { op: 'set', path: ['sidebarIconPlacement'], value: 'leading' },
       { op: 'set', path: ['backends', 'antigravity', 'command'], value: '/opt/agy' },

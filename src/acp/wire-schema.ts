@@ -164,6 +164,27 @@ export const sessionUpdateEnvelopeSchema = z.looseObject({
 export type SessionUpdateEnvelope = z.infer<typeof sessionUpdateEnvelopeSchema>
 export type SessionUpdate = SessionUpdateEnvelope['update']
 
+const authMethodSchema = z.looseObject({
+  id: z.string().optional(),
+  methodId: z.string().optional(),
+  name: z.string().optional(),
+  description: z.string().nullish(),
+  type: z.string().optional(),
+  args: z.array(z.string()).nullish(),
+  env: z.union([
+    z.record(z.string(), z.string()),
+    z.array(z.looseObject({ name: z.string(), value: z.string() })),
+  ]).nullish(),
+}).refine(method => (method.id ?? method.methodId) !== undefined, {
+  message: 'authMethod must include id or methodId',
+})
+
+const implementationSchema = z.looseObject({
+  name: z.string(),
+  title: z.string().nullish(),
+  version: z.string().optional(),
+})
+
 export const initializeResultSchema = z.looseObject({
   protocolVersion: z.number().int(),
   agentCapabilities: z.looseObject({
@@ -173,6 +194,7 @@ export const initializeResultSchema = z.looseObject({
       close: z.unknown().optional(),
       list: z.unknown().optional(),
       title: z.unknown().optional(),
+      options: z.unknown().optional(),
       additionalDirectories: z.unknown().optional(),
     }).optional(),
     auth: z.looseObject({
@@ -182,19 +204,30 @@ export const initializeResultSchema = z.looseObject({
     promptCapabilities: z.looseObject({}).optional(),
     mcpCapabilities: z.looseObject({}).optional(),
   }).optional(),
-  authMethods: z.array(z.looseObject({
-    id: z.string(),
-    name: z.string().optional(),
-    description: z.string().optional(),
-    type: z.string().optional(),
-    args: z.array(z.string()).optional(),
-    env: z.record(z.string(), z.string()).optional(),
-  })).optional(),
-  agentInfo: z.looseObject({
-    name: z.string(),
-    title: z.string().optional(),
-    version: z.string().optional(),
-  }).optional(),
+  capabilities: z.looseObject({
+    session: z.looseObject({
+      prompt: z.looseObject({}).nullish(),
+      mcp: z.looseObject({}).nullish(),
+      delete: z.unknown().optional(),
+      fork: z.unknown().optional(),
+      archive: z.unknown().optional(),
+      status: z.unknown().optional(),
+      options: z.unknown().optional(),
+      title: z.unknown().optional(),
+      additionalDirectories: z.unknown().optional(),
+      resume: z.unknown().optional(),
+      close: z.unknown().optional(),
+      list: z.unknown().optional(),
+    }).nullish(),
+    auth: z.looseObject({
+      logout: z.unknown().optional(),
+      status: z.unknown().optional(),
+    }).nullish(),
+    providers: z.unknown().optional(),
+  }).nullish(),
+  authMethods: z.array(authMethodSchema).optional(),
+  agentInfo: implementationSchema.optional(),
+  info: implementationSchema.optional(),
 })
 
 export const authStatusResponseSchema = z.looseObject({
@@ -238,7 +271,18 @@ export const promptResultSchema = z.looseObject({
   }).optional(),
 })
 
-export const requestPermissionParamsSchema = z.looseObject({
+/** ACP v2 `session/prompt` response acknowledges prompt acceptance (completion arrives via `state_update`). */
+export const promptResultV2Schema = z.looseObject({
+  messageId: z.string().optional(),
+})
+
+const permissionOptionSchema = z.looseObject({
+  optionId: z.string(),
+  name: z.string().optional(),
+  kind: z.string().optional(),
+})
+
+export const requestPermissionParamsV1Schema = z.looseObject({
   sessionId: z.string(),
   toolCall: z.looseObject({
     toolCallId: z.string(),
@@ -246,14 +290,110 @@ export const requestPermissionParamsSchema = z.looseObject({
     kind: z.string().optional(),
     rawInput: z.unknown().optional(),
   }),
-  options: z.array(z.looseObject({
-    optionId: z.string(),
-    name: z.string().optional(),
-    kind: z.string().optional(),
-  })).min(1),
+  options: z.array(permissionOptionSchema).min(1),
 })
 
+export const requestPermissionToolCallSubjectV2Schema = z.looseObject({
+  type: z.literal('tool_call'),
+  toolCall: z.looseObject({
+    toolCallId: z.string(),
+    title: z.string().nullish(),
+    name: z.string().nullish(),
+    kind: z.string().nullish(),
+    rawInput: z.unknown().optional(),
+  }),
+})
+
+export const requestPermissionCommandSubjectV2Schema = z.looseObject({
+  type: z.literal('command'),
+  command: z.string(),
+  cwd: z.string().optional(),
+  toolCallId: z.string().nullish(),
+  terminalId: z.string().nullish(),
+})
+
+const requestPermissionSubjectV2Schema = z.union([
+  requestPermissionToolCallSubjectV2Schema,
+  requestPermissionCommandSubjectV2Schema,
+  z.looseObject({
+    type: z.string(),
+  }),
+])
+
+export const requestPermissionParamsV2Schema = z.looseObject({
+  sessionId: z.string(),
+  title: z.string(),
+  description: z.string().nullish(),
+  subject: requestPermissionSubjectV2Schema.nullish(),
+  options: z.array(permissionOptionSchema).min(1),
+})
+
+export const requestPermissionParamsSchema = z.union([
+  requestPermissionParamsV1Schema,
+  requestPermissionParamsV2Schema,
+])
+
+export type RequestPermissionParamsV1 = z.infer<typeof requestPermissionParamsV1Schema>
+export type RequestPermissionParamsV2 = z.infer<typeof requestPermissionParamsV2Schema>
 export type RequestPermissionParams = z.infer<typeof requestPermissionParamsSchema>
+
+/** ACP v2 `state_update` payload (`session/update`). */
+export const stateUpdateSchema = z.looseObject({
+  sessionUpdate: z.literal('state_update'),
+  state: z.string(),
+  stopReason: z.string().nullish(),
+  usage: z.looseObject({
+    inputTokens: z.number().optional(),
+    outputTokens: z.number().optional(),
+    totalTokens: z.number().optional(),
+  }).nullish(),
+  background: z.array(z.looseObject({
+    type: z.string(),
+    terminalId: z.string().optional(),
+    toolCallId: z.string().optional(),
+    sessionId: z.string().optional(),
+  })).nullish(),
+})
+
+export type StateUpdatePayload = z.infer<typeof stateUpdateSchema>
+
+/** ACP v2 `terminal_update` payload (`session/update`). */
+export const terminalUpdateSchema = z.looseObject({
+  sessionUpdate: z.literal('terminal_update'),
+  terminalId: z.string().min(1),
+  command: z.string().nullish(),
+  cwd: z.string().nullish(),
+  output: z.looseObject({
+    data: z.string(),
+  }).nullish(),
+  exitStatus: z.looseObject({
+    exitCode: z.number().int().nullish(),
+    signal: z.string().nullish(),
+  }).nullish(),
+  capabilities: z.looseObject({
+    cancel: z.record(z.string(), z.unknown()).nullish(),
+  }).nullish(),
+})
+
+export type TerminalUpdatePayload = z.infer<typeof terminalUpdateSchema>
+
+/** ACP v2 `terminal_output_chunk` payload (`session/update`). */
+export const terminalOutputChunkSchema = z.looseObject({
+  sessionUpdate: z.literal('terminal_output_chunk'),
+  terminalId: z.string().min(1),
+  data: z.string(),
+})
+
+export type TerminalOutputChunkPayload = z.infer<typeof terminalOutputChunkSchema>
+
+/** ACP v2 `tool_call_content_chunk` payload (`session/update`). */
+export const toolCallContentChunkSchema = z.looseObject({
+  sessionUpdate: z.literal('tool_call_content_chunk'),
+  toolCallId: z.string().min(1),
+  content: toolCallContentSchema,
+})
+
+export type ToolCallContentChunkPayload = z.infer<typeof toolCallContentChunkSchema>
 
 export const permissionOutcomeSchema = z.union([
   z.looseObject({ outcome: z.literal('selected'), optionId: z.string() }),

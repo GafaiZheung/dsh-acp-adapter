@@ -85,6 +85,8 @@ export interface BridgeConfig {
   maxConcurrentSessions?: MaybeVolatile<number | undefined>
   /** Persistent catalog cache TTL in ms (default 86400000 = 24h; 0 disables persistent cache). */
   catalogCacheTtlMs?: MaybeVolatile<number | undefined>
+  /** Enable experimental ACP v2 protocol negotiation with automatic v1 fallback (default true). */
+  experimentalAcpV2?: MaybeVolatile<boolean | undefined>
   /** Verbose diagnostics (default false). */
   debug?: MaybeVolatile<boolean | undefined>
 }
@@ -129,6 +131,8 @@ export const Config = z.object({
     .description('Maximum concurrently live ACP CLI processes.'),
   catalogCacheTtlMs: z.number().step(1).min(0).max(MAX_CATALOG_CACHE_TTL_MS).default(DEFAULT_CATALOG_CACHE_TTL_MS).volatile()
     .description('Persistent model/mode catalog cache TTL in milliseconds (0 disables persistent catalog caching).'),
+  experimentalAcpV2: z.boolean().default(true).volatile()
+    .description('Enable experimental ACP v2 protocol negotiation (automatically falls back to ACP v1 for v1-only CLIs) and DSH background job integration.'),
   debug: z.boolean().default(false).volatile().description('Enable verbose ACP protocol and lifecycle logs.'),
 })
 
@@ -166,6 +170,7 @@ export interface ResolvedConfig {
   readonly shellPathProbe: boolean
   readonly maxConcurrentSessions: number
   readonly catalogCacheTtlMs: number
+  readonly experimentalAcpV2: boolean
   readonly debug: boolean
 }
 
@@ -174,6 +179,7 @@ const BACKEND_ID_PATTERN = /^[a-z0-9-]+$/
 /** Validate and normalize a (possibly parsed) plugin config. @throws BridgeError ACP_CONFIG_INVALID */
 export function resolveConfig(config: BridgeConfig | undefined): ResolvedConfig {
   const includeBuiltins = unwrapVolatile(config?.includeBuiltins) === true
+  const experimentalAcpV2 = unwrapVolatile(config?.experimentalAcpV2) !== false
   const rawBackends = unwrapVolatile(config?.backends) ?? {}
   const entries = new Map<string, BackendConfig>()
 
@@ -218,7 +224,10 @@ export function resolveConfig(config: BridgeConfig | undefined): ResolvedConfig 
     if (args.some(argument => typeof argument !== 'string')) {
       throw new BridgeError('ACP_CONFIG_INVALID', `backend "${id}" args must be strings`)
     }
-    const env: Record<string, string> = includeBuiltins && builtin?.env !== undefined ? { ...builtin.env } : {}
+    const env: Record<string, string> = {
+      ...(includeBuiltins && builtin?.env !== undefined ? builtin.env : {}),
+      ...(includeBuiltins && !experimentalAcpV2 && builtin?.v1Env !== undefined ? builtin.v1Env : {}),
+    }
     for (const [key, value] of Object.entries(raw.env ?? {})) {
       if (typeof value !== 'string') {
         throw new BridgeError('ACP_CONFIG_INVALID', `backend "${id}" env "${key}" must be a string`)
@@ -299,6 +308,7 @@ export function resolveConfig(config: BridgeConfig | undefined): ResolvedConfig 
     shellPathProbe: unwrapVolatile(config?.shellPathProbe) === true,
     maxConcurrentSessions,
     catalogCacheTtlMs,
+    experimentalAcpV2,
     debug: unwrapVolatile(config?.debug) === true,
   }
 }
@@ -309,13 +319,17 @@ export function describeEmptyBackends(): string {
 }
 
 /** Map a resolved plugin backend to the ACP client's launch/diagnostic spec. */
-export function toBackendSpec(backend: ResolvedBackend): BackendSpec {
+export function toBackendSpec(
+  backend: ResolvedBackend,
+  options?: { readonly experimentalAcpV2?: boolean },
+): BackendSpec {
   return {
     id: backend.id,
     label: backend.label,
     command: backend.command,
     args: backend.args,
     ...Object.keys(backend.env).length === 0 ? {} : { env: backend.env },
+    ...options?.experimentalAcpV2 === undefined ? {} : { experimentalAcpV2: options.experimentalAcpV2 },
     ...backend.dialect === undefined ? {} : { dialect: backend.dialect },
     ...backend.authMethodId === undefined ? {} : { authMethodId: backend.authMethodId },
     ...backend.authHint === undefined ? {} : { authHint: backend.authHint },

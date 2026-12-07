@@ -40,7 +40,7 @@ export const claudeCodeDescriptor: BackendDescriptor = {
   label: 'Claude Code',
   command: 'claude-agent-acp',
   args: [],
-  env: { CLAUDE_AGENT_ACP_PROTOCOL: 'v1' },
+  v1Env: { CLAUDE_AGENT_ACP_PROTOCOL: 'v1' },
   icon: 'claude',
   authHint: defaultAuthHint(CLAUDE_SETUP) ?? 'Run `claude auth login` in a terminal first.',
   setup: CLAUDE_SETUP,

@@ -2,14 +2,14 @@
 
 English | [中文](DETAIL.zh.md)
 
-`@local/dsh-acp-bridge` connects external Agent Client Protocol (ACP) v1 agent CLIs — **Codex CLI**, **Claude Code**, **Antigravity**, **OpenCode**, and custom ACP v1 CLIs — to DeepSeek Harness (DSH) as normal DSH sessions.
+`@local/dsh-acp-bridge` connects external Agent Client Protocol (ACP) v1 and experimental ACP v2 agent CLIs — **Codex CLI**, **Claude Code**, **Antigravity**, **OpenCode**, and custom ACP CLIs — to DeepSeek Harness (DSH) as normal DSH sessions.
 
 For backend CLI installation, login, and error-code troubleshooting, see [Backend Setup & Authentication Guide](backend-setup.md). For internal plugin architecture, see [Architecture](architecture.md).
 
 ## Entry points in DSH
 
 1. **New Session preset picker:** Choose `Codex CLI`, `Claude Code`, `Antigravity`, `OpenCode`, or a custom backend preset directly in the hero preset picker when creating a new session. Preset descriptions stay concise and follow DSH's active UI language (`en` / `zh`); uninstalled backends note `/acp-status` for setup steps. The internal `acp` provider is omitted from the native model picker on DSH's default and third-party presets.
-2. **Plugins → ACP Bridge (`plugins.bundle.config`):** Configure runtime limits (`maxConcurrentSessions`, `catalogCacheTtlMs`), general toggles (`includeBuiltins`, `registerPresets`, `sidebarIconPlacement`, `shellPathProbe`, `debug`), and per-backend enable switches, executable overrides, and idle timeouts directly in DSH's plugin settings page with live hot-apply.
+2. **Plugins → ACP Bridge (`plugins.bundle.config`):** Configure runtime limits (`maxConcurrentSessions`, `catalogCacheTtlMs`), general toggles (`includeBuiltins`, `registerPresets`, `experimentalAcpV2`, `sidebarIconPlacement`, `shellPathProbe`, `debug`), and per-backend enable switches, executable overrides, idle timeouts, and prompt inactivity timeouts directly in DSH's plugin settings page with live hot-apply.
 3. **Settings → General → ACP backends:** Inspect resolved binaries, click **Check** to run `initialize` and read advertised sign-in status, or run `/acp-status` in any session.
 
 ## Configuration reference
@@ -23,6 +23,7 @@ The default [`cordis.patch.yml`](../cordis.patch.yml) sets `includeBuiltins: tru
 | `includeBuiltins` | `true` | Include all built-in backends (`codex`, `claude-code`, `antigravity`, `opencode`) and merge partial overrides from `backends`. |
 | `backends` | `{}` | Backend overrides (when `includeBuiltins: true`) or explicit backend map keyed by `^[a-z0-9-]+$`. |
 | `registerPresets` | `true` | Register one `acp-<id>` identity preset per enabled backend. |
+| `experimentalAcpV2` | `true` | Negotiate experimental ACP v2 (with automatic fallback to ACP v1 for v1-only CLIs) and mirror ACP v2 background terminals/tasks into DSH's header job bar (`ctx.jobs`). |
 | `sidebarIconPlacement` | `trailing` | Place sidebar backend icon `leading` (before title when idle) or `trailing` (after timestamp). |
 | `shellPathProbe` | `false` | Probe login-shell `PATH` once if Desktop `PATH` and well-known directories cannot locate a CLI. |
 | `maxConcurrentSessions` | `4` | Maximum simultaneously live ACP CLI processes (`ACP_SESSION_LIMIT` when exceeded). |
@@ -43,7 +44,7 @@ The default [`cordis.patch.yml`](../cordis.patch.yml) sets `includeBuiltins: tru
 | `dialect` | `auto` | Optional dialect override (`auto`, `codex`, `claude-code`, `antigravity`, `opencode`, `generic`). |
 | `startupTimeoutMs` | `20000` (`30000` for OpenCode) | Timeout for ACP `initialize` handshake. |
 | `sessionSetupTimeoutMs` | `20000` | Timeout for `session/new`, `session/resume`, or `session/load`. |
-| `promptTimeoutMs` | `600000` | Inactivity timeout with no session updates during a turn (`0` disables it). Paused while awaiting approvals or questions. |
+| `promptTimeoutMs` | `600000` | Inactivity timeout with no session updates during a turn (`0` disables it). Automatically paused while awaiting approvals, questions, or open in-flight tool calls. |
 | `cancelGraceMs` | `3000` | Grace period after `session/cancel` before recycling the CLI process. |
 | `idleTimeoutMs` | `600000` | Idle process recycle interval; keeps the persisted ACP session ID for later resume. |
 | `resume` | `auto` | `auto` resumes when supported; `never` always starts a new ACP context. |
@@ -61,7 +62,8 @@ The default [`cordis.patch.yml`](../cordis.patch.yml) sets `includeBuiltins: tru
 - **Structured questions:** ACP form elicitations render as native DSH question forms and fold vendor companion fields (Codex `user_note`, Antigravity `_other`, OpenCode `_custom`) into the original question's custom-text input.
 - **Attachments:** Images and files are validated against negotiated `promptCapabilities` (`image`, `embeddedContext`) within the 7 MiB outbound budget before sending; `/acp-interrupt` validates attachments before cancelling the active turn.
 - **Session titles:** Backend `session_info_update.title` updates pin via `ctx.sessionTitle.rename()` (with `session/list` fallback after turn 1 when a backend does not push titles). Manual user renames are never overwritten and sync back via `session/set_title` when advertised.
-- **Worktrees and idle recycling:** Linked Git worktrees are detected automatically, DSH Forge worktree checkouts synchronize before the next turn, and idle CLI processes recycle quietly without altering DSH session history.
+- **Background jobs and scheduled prompts:** On ACP v2 connections (such as `codex-acp` 2.12+ and `claude-agent-acp` with `experimentalAcpV2: true`), agent-owned background terminals and cancellable background tasks register in DSH's session header job list (`ctx.jobs`) with live output streaming, stop controls (`terminal/cancel`, `tool_call/cancel`), and paused idle recycling while jobs remain active. DSH's native `/schedule` (`source.kind === 'schedule'`) is also admitted on ACP sessions.
+- **Worktrees and idle recycling:** Linked Git worktrees are detected automatically, DSH Forge worktree checkouts synchronize before the next turn, and idle CLI processes recycle quietly without altering DSH session history (paused while background jobs are running).
 
 ## Security and fidelity summary
 

@@ -10,6 +10,9 @@ describe('shared tool presentation & ToolCallTracker', () => {
     expect(inferToolKind({ title: 'Modify file', rawInput: { file_path: 'a.ts', old_string: 'x', new_string: 'y' } })).toBe('edit')
     expect(inferToolKind({ title: 'Fetch page', rawInput: { url: 'https://example.com' } })).toBe('fetch')
     expect(inferToolKind({ title: 'Find files', rawInput: { pattern: '*.ts', path: 'src' } })).toBe('search')
+    expect(inferToolKind({ title: 'Run schedule', rawInput: { DurationSeconds: 900, Prompt: 'Check build' } })).toBe('other')
+    expect(inferToolKind({ title: 'Run schedule' })).toBe('other')
+    expect(extractKindMetadata({ kind: inferToolKind({ title: 'Run schedule' }), title: 'Run schedule' }).terminal).toBeUndefined()
   })
 
   it('extracts structured diffs, locations, and enforces diff count & byte caps', () => {

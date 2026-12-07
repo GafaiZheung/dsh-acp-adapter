@@ -153,6 +153,10 @@ export function registerAcpCommands(ctx: Context, bridge: AcpBridgeService): voi
         lines.push(`  dshWorkingDirectory: ${hostCwd} (will sync before next turn)`)
       }
       if (snap.acpSessionId !== undefined) lines.push(`  acpSessionId: ${snap.acpSessionId}`)
+      if (snap.protocolVersion !== undefined) lines.push(`  protocol: ACP v${String(snap.protocolVersion)}`)
+      if (snap.activeBackgroundJobs !== undefined && snap.activeBackgroundJobs > 0) {
+        lines.push(`  activeBackgroundJobs: ${String(snap.activeBackgroundJobs)}`)
+      }
       if (snap.processId !== undefined) lines.push(`  pid: ${String(snap.processId)}`)
       if (Object.keys(snap.selectedOptions).length > 0) {
         lines.push(`  selectedOptions: ${JSON.stringify(snap.selectedOptions)}`)

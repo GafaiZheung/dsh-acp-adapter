@@ -208,6 +208,28 @@ describe('kind-aware client tool-view router & ErrorBoundary', () => {
     const writeBlock = singleWrite.props['block'] as { call: { name: string }; args: FakeToolArgs }
     expect(writeBlock.call.name).toBe('write')
     expect(writeBlock.args.text('file_path')).toBe('bar.ts')
+
+    // Antigravity "Run schedule" must NOT be misrouted to native bash with synthetic `{ command: "schedule" }`.
+    const { card: cardWithBash } = makeHarness({
+      bash: { component: 'native-bash' },
+      get_goal: { component: 'native-generic' },
+    })
+    const scheduleCard = cardWithBash({
+      sessionId: 's1',
+      callId: 'c_schedule',
+      block: {
+        kind: 'tool-result',
+        call: {
+          name: 'acp_tool',
+          argsRaw: JSON.stringify({
+            title: 'Run schedule',
+            input: JSON.stringify({ DurationSeconds: 900, Prompt: 'Check deployment' }),
+          }),
+        },
+        content: [{ type: 'text', text: 'scheduled' }],
+      },
+    }) as { type: unknown; props: Record<string, unknown> }
+    expect(scheduleCard.type).toBe('native-generic')
   })
 
   it('wraps React.memo components inside ErrorBoundary and falls back cleanly on missing slots or errors', () => {

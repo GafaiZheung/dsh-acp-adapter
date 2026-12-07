@@ -183,6 +183,50 @@ export class ToolCallTracker {
     this.applyUpdate(record, update, true)
   }
 
+  /** Handle one ACP v2 `tool_call_content_chunk` session update. */
+  handleToolCallContentChunk(update: ContentItem): void {
+    const callId = stringField(update['toolCallId'])
+    if (callId === undefined || callId === '') return
+    const contentItem = typeof update['content'] === 'object' && update['content'] !== null
+      ? update['content'] as ContentItem
+      : undefined
+    if (contentItem === undefined) return
+    let record = this.records.get(callId)
+    if (record === undefined) {
+      record = {
+        callId,
+        title: 'ACP tool',
+        kind: undefined,
+        status: 'in_progress',
+        rawInput: undefined,
+        rawLocations: [],
+        diffs: [],
+        diffBytes: 0,
+        rawOutput: undefined,
+        lastUpdateRaw: update,
+        text: '',
+        accumulated: '',
+        terminal: false,
+        syntheticId: false,
+      }
+      this.records.set(callId, record)
+      this.order.push(callId)
+      this.options.emit({ type: 'tool-start', callId, title: record.title })
+    }
+    if (record.terminal) return
+    collectStructuredDiffs([contentItem], record)
+    const rendered = renderToolContent([contentItem], OUTPUT_TEXT_LIMIT)
+    if (rendered === '') return
+    record.text = rendered
+    record.accumulated = truncateUtf8(record.accumulated === '' ? rendered : `${record.accumulated}${rendered}`, OUTPUT_TEXT_LIMIT)
+    this.options.emit({
+      type: 'tool-update',
+      callId: record.callId,
+      status: record.status,
+      text: record.accumulated,
+    })
+  }
+
   /** Close every still-open call with one status; safe to call repeatedly. */
   settleAll(status: AcpToolUpdateStatus, text?: string): void {
     for (const callId of this.openCallIds()) {
@@ -459,6 +503,7 @@ function normalizeStatus(value: string | undefined): AcpToolUpdateStatus | undef
   switch (value) {
     case 'pending':
     case 'in_progress':
+    case 'paused':
     case 'completed':
     case 'failed':
     case 'cancelled':

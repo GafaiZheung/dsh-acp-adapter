@@ -11,7 +11,7 @@
  *   devDependency only; it never enters the plugin runtime).
  */
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { AcpError, type AcpEvent, type StdioAcpClient } from '../../src/acp/index'
+import { AcpError, type AcpBackgroundEvent, type AcpEvent, type StdioAcpClient } from '../../src/acp/index'
 import {
   autoRespond,
   consumePrompt,
@@ -21,7 +21,7 @@ import {
   type RecordingSpawner,
   type TestClientOptions,
 } from '../helpers'
-import { assertOutboundParamsValid } from './schema-validator'
+import { assertOutboundParamsValid, assertOutboundParamsValidV2 } from './schema-validator'
 
 interface Fixture {
   client: StdioAcpClient
@@ -656,5 +656,107 @@ describe('v2 contract scenarios', () => {
     const resumeMsg = spawner.messages.find(m => m.raw['method'] === 'session/resume')
     expect((newMsg?.raw['params'] as Record<string, unknown>)['additionalDirectories']).toEqual([extraDir])
     expect((resumeMsg?.raw['params'] as Record<string, unknown>)['additionalDirectories']).toEqual([extraDir])
+  })
+
+  it('long-open-tool: suppresses prompt inactivity timeout while a schedule/long tool call is open', async () => {
+    const { client, acpSessionId } = await open(undefined, { promptTimeoutMs: 150 })
+    const events = await consumePrompt(client, acpSessionId, { text: '/scenario long-open-tool' })
+    expect(promptText(events)).toContain('schedule finished')
+    expect(events.at(-1)).toEqual({ type: 'done', stopReason: 'end_turn' })
+    const start = events.find(e => e.type === 'tool-start' && e.callId === 'sched_1')
+    expect(start).toMatchObject({ type: 'tool-start', title: 'Run schedule', kind: 'other' })
+  })
+})
+
+describe('Experimental ACP v2 protocol negotiation and background jobs', () => {
+  it('negotiates ACP v2, validates outbound params against SDK v2 schema, runs v2 prompts/options/permissions, and cancels background terminals/tools', async () => {
+    const bgEvents: AcpBackgroundEvent[] = []
+    const { client, spawner, initialize, acpSessionId } = await open(
+      { FAKE_ACP_PROTOCOL: '2' },
+      { experimentalAcpV2: true, onBackgroundEvent: e => bgEvents.push(e) },
+    )
+    expect(client.protocolVersion).toBe(2)
+    expect(initialize.protocolVersion).toBe('2')
+    expect(initialize.capabilities.resume).toBe(true)
+    expect(initialize.capabilities.list).toBe(true)
+    expect(initialize.capabilities.options).toBe(true)
+    expect(initialize.promptCapabilities).toEqual({ image: true, embeddedContext: true })
+
+    // v2 session/set_config_option uses `type: 'id'` and parses `configId`.
+    const modelOpt = client.options.find(opt => opt.category === 'model')
+    expect(modelOpt?.id).toBe('model')
+    await client.setOption('model', 'large', new AbortController().signal)
+    expect(client.options.find(opt => opt.category === 'model')?.currentValue).toBe('large')
+
+    // v2 prompt + background terminal continuing past idle + terminal/cancel.
+    const events = await consumePrompt(client, acpSessionId, { text: '/scenario v2-bg-terminal' })
+    expect(promptText(events)).toContain('started background server')
+    expect(events.find(e => e.type === 'usage')).toMatchObject({ inputTokens: 5, outputTokens: 7, totalTokens: 12 })
+    expect(events.at(-1)).toEqual({ type: 'done', stopReason: 'end_turn' })
+    await sleep(60)
+    expect(client.hasActiveBackground).toBe(true)
+    expect(bgEvents.some(e => e.type === 'started' && e.kind === 'terminal' && e.id === 'term_bg_1' && e.cancellable)).toBe(true)
+    expect(bgEvents.some(e => e.type === 'output' && e.text.includes('listening on :3000'))).toBe(true)
+
+    await client.cancelTerminal({ sessionId: acpSessionId, terminalId: 'term_bg_1' })
+    await sleep(30)
+    expect(client.hasActiveBackground).toBe(false)
+    expect(bgEvents.some(e => e.type === 'settled' && e.status === 'killed' && e.detail === 'signal: SIGTERM')).toBe(true)
+
+    // v2 permission request with command subject.
+    const permEvents = await consumePrompt(client, acpSessionId, {
+      text: '/scenario v2-permission',
+      onEvent: event => {
+        if (event.type === 'permission') {
+          expect(event.title).toBe('Run deploy script')
+          expect(event.kind).toBe('execute')
+          client.respondPermission(event.requestId, 'allow_1')
+        }
+      },
+    })
+    expect(promptText(permEvents)).toContain('v2-perm:allow_1')
+
+    // v2 background tool call cancellation via tool_call/cancel.
+    await consumePrompt(client, acpSessionId, { text: '/scenario v2-bg-tool-cancel' })
+    expect(bgEvents.some(e => e.type === 'started' && e.kind === 'tool_call' && e.id === 'tc_bg_1')).toBe(true)
+    await client.cancelToolCall({ sessionId: acpSessionId, toolCallId: 'tc_bg_1' })
+    await sleep(30)
+    expect(bgEvents.some(e => e.type === 'settled' && e.key === 'tool_call:tc_bg_1' && e.status === 'killed')).toBe(true)
+
+    assertOutboundParamsValidV2(spawner.messages, [
+      'initialize',
+      'session/new',
+      'session/list',
+      'session/set_config_option',
+      'session/prompt',
+      'terminal/cancel',
+      'tool_call/cancel',
+    ])
+  })
+
+  it('falls back cleanly to ACP v1 when a v1-only CLI rejects initialize(v2)', async () => {
+    const { client, initialize, acpSessionId } = await open(
+      { FAKE_ACP_PROTOCOL: 'v1-reject-v2' },
+      { experimentalAcpV2: true },
+    )
+    expect(client.protocolVersion).toBe(1)
+    expect(initialize.protocolVersion).toBe('1')
+    const events = await consumePrompt(client, acpSessionId, { text: '/scenario text-and-thought' })
+    expect(promptText(events)).toContain('Hello from fake ACP.')
+  })
+
+  it('reconnects with pure ACP v1 capabilities when a legacy v1 CLI downgrades a v2 probe and askQuestion is active', async () => {
+    const { client, initialize, acpSessionId } = await open(
+      { FAKE_ACP_PROTOCOL: 'v1-downgrade' },
+      {
+        experimentalAcpV2: true,
+        askQuestion: async () => ({ action: 'accept', content: { approach: 'review' } }),
+      },
+    )
+    expect(client.protocolVersion).toBe(1)
+    expect(initialize.protocolVersion).toBe('1')
+    expect(client.stderrTail()).toContain('FAKE_ACP:EVENT:v1-init-elicitation:true')
+    const events = await consumePrompt(client, acpSessionId, { text: '/scenario question' })
+    expect(promptText(events)).toContain('answer=accept:review')
   })
 })

@@ -17,7 +17,7 @@ import type { ApprovalOutcome } from '@deepseek-ai/dsh-user-approval/types'
 import type {} from '@deepseek-ai/dsh-workspace'
 import { createDshProcessSpawner } from './acp/dsh-spawner'
 import { createAcpClient } from './acp/client'
-import type { AcpLogger, AcpProcessSpawner } from './acp/types'
+import type { AcpLogger, AcpProcessSpawner, AcpProtocolVersion } from './acp/types'
 import { normalizeIconKey } from './acp/presets'
 import { ExecutableResolver } from './backends/executable-resolver'
 import type { PlatformProbeCandidates } from './backends/types'
@@ -42,6 +42,7 @@ import { AcpSessionBinding as Binding } from './bindings'
 import { describeEmptyBackends, toBackendSpec } from './config'
 import type { ResolvedBackend, ResolvedConfig, SidebarIconPlacement } from './config'
 import { BridgeError } from './errors'
+import type { JobsRegistryFace } from './jobs'
 import { AcpPresetRegistrar } from './presets'
 import type { AgentPresetRegistryLike } from './presets'
 import { createAcpProjectionDefinition } from './projections'
@@ -124,6 +125,7 @@ export class AcpBridgeService implements AdapterBridge {
   private readonly readiness = new Map<string, BackendReadiness>()
   private readonly authStatuses = new Map<string, BackendAuthStatus>()
   private readonly agentVersions = new Map<string, string>()
+  private readonly negotiatedV1Fingerprints = new Map<string, string>()
   private readonly appliedTitles = new Map<string, { title: string; eventSeq: number }>()
   private readonly applyingBackendTitle = new Set<string>()
   private presetRegistrar: AcpPresetRegistrar | undefined
@@ -267,6 +269,7 @@ export class AcpBridgeService implements AdapterBridge {
   /** Re-resolve every enabled backend executable (no CLI handshake). */
   async refreshReadiness(): Promise<void> {
     this.resolver?.invalidate()
+    this.negotiatedV1Fingerprints.clear()
     const probe = this.ctx.get('subprocess', false) as ExecutableProbeLike | undefined
     const results = await Promise.all(this.backends.map(async (backend) => {
       if (this.resolver === undefined || probe === undefined) {
@@ -356,14 +359,17 @@ export class AcpBridgeService implements AdapterBridge {
       timer.unref?.()
       const lifetime = AbortSignal.any([signal, controller.signal])
       const previous = this.readiness.get(backend.id)
+      const tryV2 = this.config.experimentalAcpV2 && !this.prefersV1ForBackend(backend)
       const client = createAcpClient({
-        backend: toBackendSpec(backend),
+        backend: toBackendSpec(backend, { experimentalAcpV2: tryV2 }),
+        experimentalAcpV2: tryV2,
         cwd: process.cwd(),
         spawner: this.spawner,
         logger: this.logger,
       })
       try {
         const handshake = await client.initialize(lifetime)
+        this.recordNegotiatedProtocol(backend, client.protocolVersion)
         this.readiness.set(backend.id, {
           status: 'ready',
           ...previous?.resolvedPath === undefined ? {} : { resolvedPath: previous.resolvedPath },
@@ -486,6 +492,9 @@ export class AcpBridgeService implements AdapterBridge {
       const prevBackendsKey = backendFingerprint(previous.backends)
       const nextBackendsKey = backendFingerprint(nextConfig.backends)
       const shellPathChanged = previous.shellPathProbe !== nextConfig.shellPathProbe
+      if (previous.experimentalAcpV2 !== nextConfig.experimentalAcpV2) {
+        this.negotiatedV1Fingerprints.clear()
+      }
 
       this.config = nextConfig
       this.backends = nextConfig.backends
@@ -646,9 +655,15 @@ export class AcpBridgeService implements AdapterBridge {
     const { turn, step, signal, modelSelection } = position
     const id = String(agent.session.id)
     if (modelSelection.provider !== 'acp') return next()
-    const userInput = messages.filter(message => message.source.kind === 'user')
+    const admittedInput = messages.filter(message => isAdmittedPromptSource(message.source.kind))
+    const userInput = admittedInput.filter(message => message.source.kind === 'user')
     if (this.storage.get(id)?.paused === true || this.interrupting.has(id)) {
-      if (userInput.length > 0) agent.inbox.splice(step === 1 ? 'next-turn' : 'next-step', 0, 0, userInput)
+      if (admittedInput.length > 0) agent.inbox.splice(step === 1 ? 'next-turn' : 'next-step', 0, 0, admittedInput)
+      return { kind: 'reject' }
+    }
+    if (step === 1 && messages.length > 0 && admittedInput.length === 0) {
+      // Drop non-user/non-schedule system wakes (e.g. global `dsh-tool-jobs`
+      // completion notices in `dsh-base`) without re-queuing or throwing ACP_EMPTY_PROMPT.
       return { kind: 'reject' }
     }
     if (step > 1 && userInput.length > 0) {
@@ -660,7 +675,7 @@ export class AcpBridgeService implements AdapterBridge {
     const decision = await next()
     if (decision.kind === 'reject') return decision
     const accepted = new Set(decision.messages.map(message => message.id))
-    const inputs = userInput.filter(message => accepted.has(message.id))
+    const inputs = admittedInput.filter(message => accepted.has(message.id))
     this.steps.set(signal, { sessionId: agent.session.id, turn, step, messages: inputs })
     return { ...decision, messages: inputs }
   }
@@ -668,7 +683,18 @@ export class AcpBridgeService implements AdapterBridge {
   /** DSH's native steering actions insert user messages into the next-step inbox. */
   onInboxInserted(agent: Agent, inserted: UserMessage): void {
     const id = String(agent.session.id)
-    if (inserted.source.kind !== 'user' || agent.status !== 'running' || agent.model.current()?.provider !== 'acp'
+    if (agent.model.current()?.provider !== 'acp') return
+    if ((inserted.source.kind as string) === 'tool-jobs') {
+      // In `dsh-base` compositions where `dsh-tool-jobs` is global, drop its
+      // synthetic completion notices before they wake an ACP session.
+      try {
+        agent.inbox.remove(inserted.id)
+      } catch {
+        /* already claimed */
+      }
+      return
+    }
+    if (inserted.source.kind !== 'user' || agent.status !== 'running'
       || this.scheduledSteering.has(id) || !agent.inbox.nextStep.some(item => item.id === inserted.id)) return
     this.scheduledSteering.add(id)
     queueMicrotask(() => {
@@ -981,6 +1007,16 @@ export class AcpBridgeService implements AdapterBridge {
     } catch (error) {
       this.logger.debug(`acp-bridge: working directory context presentation could not be scoped: ${message(error)}`)
     }
+    let agentJobs: JobsRegistryFace | undefined
+    try {
+      const jobs = agent.ctx.get('jobs', false) as JobsRegistryFace | undefined
+      if (jobs !== undefined && typeof jobs.attachController === 'function' && typeof jobs.start === 'function') {
+        agentJobs = jobs
+        releases.push(jobs.attachController('acp-bridge'))
+      }
+    } catch (error) {
+      this.logger.debug(`acp-bridge: jobs controller attach skipped for ${id}: ${message(error)}`)
+    }
     const releaseAll = () => { for (const release of releases) release() }
     this.restrictions.set(id, releaseAll)
     let cwd: string
@@ -1011,6 +1047,10 @@ export class AcpBridgeService implements AdapterBridge {
       diagnostics: this.diagnostics,
       approval: this.approval,
       questions: this.ctx.get('userQuestions', false) as QuestionsFace | undefined,
+      ...(agentJobs === undefined ? {} : { jobs: agentJobs }),
+      experimentalAcpV2: () => this.config.experimentalAcpV2,
+      preferV1ForBackend: () => this.prefersV1ForBackend(backend),
+      onProtocolNegotiated: version => this.recordNegotiatedProtocol(backend, version),
       logger: this.logger,
       liveClientCount: () => this.liveClientCount,
       maxConcurrentSessions: () => this.config.maxConcurrentSessions,
@@ -1191,6 +1231,24 @@ export class AcpBridgeService implements AdapterBridge {
     return headerCwd !== undefined && headerCwd !== '' ? headerCwd : undefined
   }
 
+  private protocolCacheKey(backend: ResolvedBackend): string {
+    const readiness = this.readiness.get(backend.id)
+    return readiness?.fingerprint ?? readiness?.resolvedPath ?? backend.command
+  }
+
+  private prefersV1ForBackend(backend: ResolvedBackend): boolean {
+    const cached = this.negotiatedV1Fingerprints.get(backend.id)
+    return cached !== undefined && cached === this.protocolCacheKey(backend)
+  }
+
+  private recordNegotiatedProtocol(backend: ResolvedBackend, version: AcpProtocolVersion): void {
+    if (version === 1) {
+      this.negotiatedV1Fingerprints.set(backend.id, this.protocolCacheKey(backend))
+    } else {
+      this.negotiatedV1Fingerprints.delete(backend.id)
+    }
+  }
+
   private projectionForPreset(presetId: string): { backend: string; label: string; icon: string } | undefined {
     return this.projectionForBackend(this.backendByPreset.get(presetId))
   }
@@ -1212,6 +1270,10 @@ function unavailableSpawner(): AcpProcessSpawner {
       throw new BridgeError('ACP_DISPOSED', 'The host subprocess service is unavailable; ACP CLIs cannot be started')
     },
   }
+}
+
+function isAdmittedPromptSource(kind: string): boolean {
+  return kind === 'user' || kind === 'schedule'
 }
 
 function message(error: unknown): string {

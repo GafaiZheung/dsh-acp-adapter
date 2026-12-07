@@ -34,7 +34,7 @@ describe('acp_tool definition', () => {
   it('is named acp_tool with a string-only mirror shape', () => {
     const { tool } = makeTool()
     expect(tool.name).toBe(ACP_TOOL_NAME)
-    expect(tool.timeoutMs).toBe(600_000)
+    expect(tool.timeoutMs).toBeUndefined()
     expect(tool.parameters).toMatchObject({
       type: 'object',
       properties: {

@@ -5,6 +5,8 @@
  */
 export { StdioAcpClient, createAcpClient, ACP_CLIENT_INFO, ACP_TIMEOUT_DEFAULTS } from './client'
 export type { CreateAcpClientOptions } from './client'
+export { AcpBackgroundTracker, decodeTerminalBase64, terminalKey, toolCallKey, subagentKey } from './background-tracker'
+export type { AcpBackgroundTrackerOptions } from './background-tracker'
 export { AcpError, isAcpError, isAbortError, createAbortError, redactSecrets, formatStderrTail, mapJsonRpcError, ACP_ERROR_CODES } from './errors'
 export type { AcpErrorCode, AcpErrorOptions } from './errors'
 export { JsonRpcPeer, JsonRpcRemoteError, MethodNotSupportedError } from './jsonrpc'
@@ -33,10 +35,15 @@ export {
   parseEnvelope,
   parseWith,
   promptResultSchema,
+  promptResultV2Schema,
   requestPermissionParamsSchema,
   resumeSessionResultSchema,
   sessionListResultSchema,
   sessionUpdateEnvelopeSchema,
+  stateUpdateSchema,
+  terminalOutputChunkSchema,
+  terminalUpdateSchema,
+  toolCallContentChunkSchema,
   toolCallSchema,
 } from './wire-schema'
 export type {
@@ -46,6 +53,10 @@ export type {
   RequestPermissionParams,
   SessionUpdate,
   SessionUpdateEnvelope,
+  StateUpdatePayload,
+  TerminalOutputChunkPayload,
+  TerminalUpdatePayload,
+  ToolCallContentChunkPayload,
 } from './wire-schema'
 export type {
   AcpAuthAccount,
@@ -53,6 +64,8 @@ export type {
   AcpAuthState,
   AcpAuthStatus,
   AcpAvailableCommand,
+  AcpBackgroundEvent,
+  AcpBackgroundItemKind,
   AcpClient,
   AcpEvent,
   AcpInitializeResult,
@@ -61,6 +74,7 @@ export type {
   AcpPermissionOption,
   AcpProcessHandle,
   AcpProcessSpawner,
+  AcpProtocolVersion,
   AcpSessionInfo,
   AcpSessionInfoUpdate,
   AcpSessionListItem,

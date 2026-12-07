@@ -34,6 +34,7 @@ import type { AcpSessionOption } from './acp/interaction'
 import type {
   AcpAuthStatus,
   AcpAvailableCommand,
+  AcpBackgroundEvent,
   AcpClient,
   AcpEvent,
   AcpInitializeResult,
@@ -41,6 +42,7 @@ import type {
   AcpPermissionOption,
   AcpProcessSpawner,
   AcpPromptBlock,
+  AcpProtocolVersion,
   AcpToolUpdateStatus,
   DshApprovalOutcome,
 } from './acp/types'
@@ -52,6 +54,8 @@ import { SessionFsm } from './bridge/session-fsm'
 import type { SessionFsmSnapshot, SessionNotice } from './bridge/session-fsm'
 import { toBackendSpec } from './config'
 import type { ResolvedBackend } from './config'
+import { AcpBackgroundJobBridge } from './jobs'
+import type { JobsRegistryFace } from './jobs'
 import { ACP_TOOL_NAME } from './tools'
 import type { AcpToolArguments, AcpToolResult } from './tools'
 import { askAcpQuestion } from './questions'
@@ -85,6 +89,14 @@ export interface BindingOptions {
   readonly diagnostics?: SessionDiagnostics
   readonly approval: ApprovalFace | undefined
   readonly questions?: QuestionsFace
+  /** Optional agent-scoped DSH `ctx.jobs` registry for ACP v2 background work. */
+  readonly jobs?: JobsRegistryFace
+  /** Whether experimental ACP v2 protocol negotiation is enabled (default false if omitted). */
+  readonly experimentalAcpV2?: boolean | (() => boolean)
+  /** Optional cached v1 hint (skips redundant v2 probe for known v1-only CLI binaries). */
+  readonly preferV1ForBackend?: () => boolean
+  /** Reports negotiated protocol version after initialize completes. */
+  readonly onProtocolNegotiated?: (version: AcpProtocolVersion) => void
   readonly logger: AcpLogger
   /** Number of bindings currently holding a live CLI process. */
   readonly liveClientCount: () => number
@@ -114,6 +126,8 @@ export interface BindingSessionSnapshot {
   readonly cwd: string
   readonly processId?: number
   readonly acpSessionId?: string
+  readonly protocolVersion?: AcpProtocolVersion
+  readonly activeBackgroundJobs?: number
   readonly agentInfo?: { readonly name: string; readonly version: string }
   readonly paused: boolean
   readonly fsm: SessionFsmSnapshot
@@ -145,6 +159,10 @@ export class AcpSessionBinding {
   private readonly diagnostics: SessionDiagnostics | undefined
   private readonly approval: ApprovalFace | undefined
   private readonly questions: QuestionsFace | undefined
+  private readonly jobBridge: AcpBackgroundJobBridge
+  private readonly experimentalAcpV2Enabled: () => boolean
+  private readonly preferV1ForBackend: (() => boolean) | undefined
+  private readonly onProtocolNegotiated: ((version: AcpProtocolVersion) => void) | undefined
   private readonly logger: AcpLogger
   private readonly liveClientCount: () => number
   private readonly maxConcurrentSessionsLimit: () => number
@@ -204,7 +222,24 @@ export class AcpSessionBinding {
     this.diagnostics = options.diagnostics
     this.approval = options.approval
     this.questions = options.questions
+    this.experimentalAcpV2Enabled = typeof options.experimentalAcpV2 === 'function'
+      ? options.experimentalAcpV2
+      : () => options.experimentalAcpV2 === true
+    this.preferV1ForBackend = options.preferV1ForBackend
+    this.onProtocolNegotiated = options.onProtocolNegotiated
     this.logger = options.logger
+    this.jobBridge = new AcpBackgroundJobBridge({
+      sessionId: options.sessionId,
+      backendLabel: options.backend.label,
+      jobs: options.jobs,
+      logger: options.logger,
+      ...(options.backend.cancelGraceMs === undefined ? {} : { cancelGraceMs: options.backend.cancelGraceMs }),
+      onActiveCountChange: (count) => {
+        if (count > 0) this.clearIdleTimer()
+        else if (this.promptSettled && this.client?.connected === true) this.scheduleIdleRecycle()
+        this.notifyStateChange()
+      },
+    })
     this.liveClientCount = options.liveClientCount
     this.maxConcurrentSessionsLimit = typeof options.maxConcurrentSessions === 'function'
       ? options.maxConcurrentSessions
@@ -316,6 +351,8 @@ export class AcpSessionBinding {
       cwd: this.cwd,
       ...(this.clientProcessId === undefined ? {} : { processId: this.clientProcessId }),
       ...(this.acpSessionId === undefined ? {} : { acpSessionId: this.acpSessionId }),
+      ...(this.client?.connected === true ? { protocolVersion: this.client.protocolVersion } : {}),
+      ...(this.jobBridge.activeCount === 0 ? {} : { activeBackgroundJobs: this.jobBridge.activeCount }),
       ...(this.lastAgentInfo === undefined ? {} : { agentInfo: this.lastAgentInfo }),
       paused: this.paused,
       fsm: this.fsm.snapshot(),
@@ -921,6 +958,7 @@ export class AcpSessionBinding {
         this.logger.debug?.(`ACP: error closing client: ${errorMessage(error)}`)
       }
     }
+    this.jobBridge.settleAll('killed', 'ACP process closed')
     await Promise.allSettled([opening, creating])
     this.markPromptSettled()
     this.fsm.transitionConnection('detached')
@@ -1037,8 +1075,10 @@ export class AcpSessionBinding {
     const diagnosticId = randomUUID().slice(0, 8)
     this.diagnosticId = diagnosticId
     this.fsm.transitionConnection('connecting')
+    const tryV2 = this.experimentalAcpV2Enabled() && this.preferV1ForBackend?.() !== true
     const client = createAcpClient({
-      backend: toBackendSpec(this.backend),
+      backend: toBackendSpec(this.backend, { experimentalAcpV2: tryV2 }),
+      experimentalAcpV2: tryV2,
       cwd: this.cwd,
       spawner: this.spawner,
       logger: this.logger,
@@ -1060,6 +1100,7 @@ export class AcpSessionBinding {
         this.onAvailableCommandsCallback?.(commands)
         this.notifyStateChange()
       },
+      onBackgroundEvent: event => this.handleBackgroundEvent(client, event),
       ...(questions === undefined ? {} : {
         askQuestion: (question, signal) => askAcpQuestion(questions, this.agent, this.backend.label, question, signal, error => {
           const code = typeof error === 'object' && error !== null && 'code' in error ? String(error.code) : 'UNKNOWN'
@@ -1071,6 +1112,7 @@ export class AcpSessionBinding {
     this.onClientStateChange()
     try {
       const capabilities = await client.initialize(signal)
+      this.onProtocolNegotiated?.(client.protocolVersion)
       this.resolvedDialect = resolveBackendDialect({
         backendId: this.backend.id,
         explicitDialect: this.backend.dialect,
@@ -1535,19 +1577,33 @@ export class AcpSessionBinding {
     for (const entry of pending) entry.reject(error)
   }
 
+  private handleBackgroundEvent(client: StdioAcpClient, event: AcpBackgroundEvent): void {
+    if (this.client !== client && event.type !== 'settled') return
+    this.jobBridge.syncEvent(event, async (target) => {
+      if (this.client !== client || !client.connected) return
+      const acpSessionId = this.acpSessionId ?? client.acpSessionId
+      if (acpSessionId === undefined || acpSessionId === '') return
+      if (target.kind === 'terminal') {
+        await client.cancelTerminal({ sessionId: acpSessionId, terminalId: target.id })
+      } else if (target.kind === 'tool_call') {
+        await client.cancelToolCall({ sessionId: acpSessionId, toolCallId: target.id })
+      }
+    })
+  }
+
   /**
    * Recycle the CLI shortly after a cancelled prompt ONLY when the resolved
    * dialect declares the post-cancel wedge quirk (e.g. `codex-acp`).
    */
   private scheduleCancelRecycle(): void {
     this.clearRecycleTimer()
-    if (this.disposed) return
+    if (this.disposed || this.jobBridge.hasActiveJobs) return
     const version = this.lastAgentInfo?.version
     if (!shouldRecycleAfterCancel(this.resolvedDialect, version)) return
     const gen = this.fsm.connectionGen
     this.recycleTimer = setTimeout(() => {
       this.recycleTimer = undefined
-      if (this.disposed || !this.promptSettled || this.fsm.connectionGen !== gen) return
+      if (this.disposed || !this.promptSettled || this.jobBridge.hasActiveJobs || this.fsm.connectionGen !== gen) return
       this.fsm.setNotice('cancel_recycle', `${this.backend.label}: restarted after cancellation for stability; options are preserved.`)
       this.diagnostics?.record({
         backend: this.backend.id,
@@ -1570,13 +1626,13 @@ export class AcpSessionBinding {
 
   private scheduleIdleRecycle(): void {
     this.clearIdleTimer()
-    if (this.disposed) return
+    if (this.disposed || this.jobBridge.hasActiveJobs) return
     const idleMs = this.backend.idleTimeoutMs
     if (!Number.isFinite(idleMs) || idleMs <= 0) return
     const gen = this.fsm.connectionGen
     this.idleTimer = setTimeout(() => {
       this.idleTimer = undefined
-      if (this.disposed || !this.promptSettled || this.fsm.connectionGen !== gen) return
+      if (this.disposed || !this.promptSettled || this.jobBridge.hasActiveJobs || this.fsm.connectionGen !== gen) return
       // Routine idle process reclamation is lossless and transparent (options and
       // acpSessionId are persisted and restored automatically on next use, while
       // the header pill reflects Idle). Record to diagnostics without raising a

@@ -181,7 +181,6 @@ export function createAcpTool(bridge: AcpToolBridge): ToolDefinition {
       render: (_args, value) => [{ type: 'text', text: value.text }],
       presentationMeta: (_args, value) => (value.details === undefined ? null : { acp: value.details }) as JsonValue,
     },
-    timeoutMs: 10 * 60_000,
     isConcurrencySafe: () => true,
     async execute(args, exec) {
       const agent = exec.agent
