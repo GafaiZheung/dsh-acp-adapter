@@ -1,10 +1,10 @@
 /**
  * Browser half of the ACP backend status surface.
  *
- * Registers one Settings → General row that shows the cached executable /
- * sign-in state for every configured backend. "Refresh" re-resolves
- * executables; "Check" starts each backend through initialize (explicit user
- * action) and reads the optional ACP auth status.
+ * Registers one Settings → General group card (`settings.general.group`) that
+ * shows the cached executable / sign-in state for every configured backend.
+ * "Refresh" re-resolves executables; "Check" starts each backend through
+ * initialize (explicit user action) and reads the optional ACP auth status.
  */
 import { summarizeStatus } from '../backend-guidance'
 import type { BackendStatusSnapshot } from '../backend-guidance'
@@ -29,6 +29,9 @@ export interface StatusContext {
     [statusNamespace]: StatusRemote
   }
   slots: ClientContextLike['slots']
+  locale?: {
+    bind?(namespace: string): TranslateSeat
+  }
   effect?(body: () => () => void, label?: string): unknown
 }
 
@@ -155,7 +158,6 @@ function StatusRow(React: ReactFace, store: StatusStore, locale: string) {
     const snapshot = state.snapshot
     const summary = snapshot === undefined ? undefined : summarizeStatus(snapshot)
     const busy = state.phase === 'loading'
-    const title = tBound?.('acpStatusTitle') ?? 'ACP backends'
     const description = tBound?.('acpStatusDescription')
       ?? 'Install and sign in to external ACP CLIs. Run /acp-status in any session for the same details.'
     const summaryText = summary === undefined
@@ -209,7 +211,7 @@ function StatusRow(React: ReactFace, store: StatusStore, locale: string) {
     return React.createElement(
       'div',
       {
-        style: { display: 'grid', gap: '6px', width: '100%', minWidth: 0, padding: '16px 0', borderBottom: '0.5px solid var(--dsw-alias-border-l2)', color: 'var(--dsw-alias-label-primary)' },
+        style: { display: 'grid', gap: '8px', width: '100%', minWidth: 0, padding: '14px 0', color: 'var(--dsw-alias-label-primary)' },
         'data-acp-status': locale,
       },
       React.createElement(
@@ -218,9 +220,8 @@ function StatusRow(React: ReactFace, store: StatusStore, locale: string) {
         React.createElement(
           'div',
           { style: { display: 'grid', gap: '2px' } },
-          React.createElement('div', { style: { fontSize: '14px', lineHeight: '20px', fontWeight: 600 } }, title),
+          React.createElement('div', { style: { fontSize: '14px', lineHeight: '20px', fontWeight: 600 } }, summaryText),
           React.createElement('div', { style: { color: 'var(--dsw-alias-label-secondary)', fontSize: '12px', lineHeight: '18px' } }, description),
-          React.createElement('div', { style: { color: 'var(--dsw-alias-label-secondary)', fontSize: '12px', lineHeight: '18px' } }, summaryText),
         ),
         React.createElement(
           'button',
@@ -255,8 +256,8 @@ function StatusRow(React: ReactFace, store: StatusStore, locale: string) {
 }
 
 /**
- * Register the Settings row. The slot is optional:
- * a Host without `settings.general.item` simply does not render the row and
+ * Register the Settings → General group card. The slot is optional:
+ * a Host without `settings.general.group` simply does not render the card and
  * `/acp-status` remains the text surface.
  */
 export function registerStatusControls(
@@ -268,10 +269,12 @@ export function registerStatusControls(
   const store = new StatusStore(ctx.remote[statusNamespace], onSnapshot)
   ctx.effect?.(() => () => store.dispose(), 'acp-bridge: status store')
   void store.load()
-  ctx.slots.inject('settings.general.item', () => ctx.slots.register({
-    name: 'settings.general.item',
+  const tGroup = ctx.locale?.bind?.(locale)
+  ctx.slots.inject('settings.general.group', () => ctx.slots.register({
+    name: 'settings.general.group',
     id: 'acp-backend-status',
-    order: 40,
+    order: 55,
+    label: () => tGroup?.('acpStatusTitle') ?? 'ACP backends',
     locale,
     inject: () => ({ status: store }),
   }, StatusRow(React, store, locale)))

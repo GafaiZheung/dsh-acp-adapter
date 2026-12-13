@@ -218,10 +218,18 @@ function verifyBundle({ buildIfMissing = false } = {}) {
   if (hostCode.includes('@agentclientprotocol/sdk')) {
     throw new Error('index.js must not import @agentclientprotocol/sdk at runtime')
   }
+  const pkgJson = JSON.parse(readFileSync(join(REPO, 'package.json'), 'utf8'))
+  const peerNames = new Set(Object.keys(pkgJson.peerDependencies ?? {}))
   const bareImports = [...hostCode.matchAll(/(?:^|\n)import\s+(?:[^'"]*from\s+)?['"]([^'"]+)['"]/g)].map(m => m[1] ?? '')
   for (const spec of bareImports) {
     if (!spec.startsWith('@deepseek-ai/') && !spec.startsWith('node:')) {
       throw new Error(`Unexpected external import in index.js: ${spec}`)
+    }
+    if (spec.startsWith('@deepseek-ai/')) {
+      const pkgName = spec.split('/').slice(0, 2).join('/')
+      if (!peerNames.has(pkgName)) {
+        throw new Error(`Runtime import "${spec}" in index.js must be declared in package.json peerDependencies`)
+      }
     }
   }
   if (!clientCode.includes('__ModuleLoader__') || !clientCode.includes('"react"')) {

@@ -31,9 +31,10 @@ const REAL_DSH_HOME = join(process.env.HOME ?? '', '.dsh')
 const args = process.argv.slice(2)
 const keep = args.includes('--keep')
 const homeArgIndex = args.indexOf('--home')
+const tmpBase = process.platform !== 'win32' && existsSync('/tmp') ? '/tmp' : tmpdir()
 const home = homeArgIndex >= 0 && args[homeArgIndex + 1] !== undefined
   ? resolve(args[homeArgIndex + 1])
-  : mkdtempSync(join(tmpdir(), 'dsh-acp-layer3-'))
+  : mkdtempSync(join(tmpBase, 'dsh-acp-layer3-'))
 
 const results = []
 function record(name, ok, detail) {
@@ -71,11 +72,10 @@ function sleep(ms) {
   return new Promise(resolveSleep => setTimeout(resolveSleep, ms))
 }
 
-// Build with the repository's own pnpm/esbuild so the bundles under test are current.
+// Build with the repository's own esbuild/setup runner so the bundles under test are current.
 function buildBundles() {
-  run(process.env.PNPM_BIN ?? 'pnpm', ['run', 'build'], {
+  run(process.execPath, [join(REPO, 'scripts', 'setup.mjs'), 'prepare'], {
     cwd: REPO,
-    env: { ...process.env, npm_config_cache: '/tmp/npm-cache' },
     stdio: 'ignore',
   })
 }

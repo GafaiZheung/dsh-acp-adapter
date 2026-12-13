@@ -16,11 +16,13 @@ import type {
   LlmModelInfo,
   LlmProviderInfo,
   LlmResolvedModelInfo,
+  ModelModality,
   RequestMessage,
   ResolvedRetryPolicy,
   StreamChunk,
   UserMessage,
 } from '@deepseek-ai/dsh-llm'
+import type { ImageAttachmentRef, ImageRequestTarget } from '@deepseek-ai/dsh-attachment'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { modelDescription } from './backend-guidance'
@@ -28,7 +30,7 @@ import type { BackendReadiness } from './backend-guidance'
 import { BridgeError, isBridgeError, toLlmFailure } from './errors'
 import type { ResolvedBackend } from './config'
 import type { AcpSessionBinding } from './bindings'
-import { acpPromptBlocks } from './attachments'
+import { acpPromptBlocks, MAX_EMBEDDED_BYTES } from './attachments'
 import type { AttachmentFace } from './attachments'
 
 /** What the adapter needs from the bridge service. */
@@ -143,6 +145,16 @@ export class AcpLlmAdapter extends LlmAdapter {
     }
   }
 
+  override imageRequestTarget(_provider: string, _model: string, image: ImageAttachmentRef): ImageRequestTarget {
+    const targetBytes = Math.max(1, Math.min(image.bytes, MAX_EMBEDDED_BYTES))
+    return {
+      width: image.width,
+      height: image.height,
+      maxImageBytes: MAX_EMBEDDED_BYTES,
+      imageTargetBytes: targetBytes,
+    }
+  }
+
   override async listModels(_provider: string): Promise<readonly LlmModelInfo[]> {
     // ACP backends are entered via their dedicated ACP agent presets (`acp-<id>`)
     // when creating a new session, never through DSH's native model picker used
@@ -164,20 +176,21 @@ export class AcpLlmAdapter extends LlmAdapter {
         `ACP backend "${model}" is not configured. Known backends: ${this.bridge.listBackends().map(item => item.id).join(', ') || '(none)'}.`,
       )
     }
+    const inputModalities = this.modalities(backend.id)
     return {
       provider,
       id: backend.id,
       name: backend.label,
       description: modelDescription(backend, this.bridge.readinessFor?.(backend.id)),
-      ...this.modalities(backend.id),
+      ...(inputModalities === undefined ? {} : { inputModalities }),
     }
   }
 
-  private modalities(model: string): Pick<LlmModelInfo, 'inputModalities'> {
-    if (this.bridge.attachmentStore?.() === undefined) return { inputModalities: ['text'] }
+  private modalities(model: string): readonly ModelModality[] | undefined {
+    if (this.bridge.attachmentStore?.() === undefined) return ['text']
     const supported = this.bridge.supportsImages?.(model)
-    if (supported === undefined) return {}
-    return { inputModalities: supported ? ['text', 'image'] : ['text'] }
+    if (supported === undefined) return undefined
+    return supported ? ['text', 'image'] : ['text']
   }
 
   override async *stream(options: GenerateOptions): AsyncGenerator<StreamChunk> {

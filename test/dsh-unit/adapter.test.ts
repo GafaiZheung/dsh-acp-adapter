@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import { AcpLlmAdapter, deriveLocalTitle, pendingUserText } from '../../src/adapter'
 import type { AcpStepInput, AdapterBridge } from '../../src/adapter'
+import { acpPromptBlocks, MAX_EMBEDDED_BYTES } from '../../src/attachments'
 import { BridgeError } from '../../src/errors'
 import type { AcpEvent } from '../../src/acp/types'
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
@@ -66,6 +67,63 @@ describe('AcpLlmAdapter', () => {
     await expect(adapter.resolveModel('acp', 'codex')).resolves.toMatchObject({ id: 'codex', name: 'Codex CLI' })
     await expect(adapter.resolveModel('acp', 'nope')).rejects.toMatchObject({ code: 'ACP_UNKNOWN_BACKEND' })
     await expect(adapter.resolveModel('other', 'codex')).rejects.toMatchObject({ code: 'ACP_ROUTE_MISMATCH' })
+  })
+
+  it('computes valid DSH 0.3 image request targets and encodes image blocks with maxImageBytes/imageTargetBytes', async () => {
+    const { adapter } = makeAdapter()
+    const target = adapter.imageRequestTarget('acp', 'codex', {
+      attachmentId: 'img_1' as never,
+      mediaType: 'image/png',
+      bytes: 1024,
+      width: 64,
+      height: 32,
+    })
+    expect(target).toEqual({
+      width: 64,
+      height: 32,
+      maxImageBytes: MAX_EMBEDDED_BYTES,
+      imageTargetBytes: 1024,
+    })
+    const oversized = adapter.imageRequestTarget('acp', 'codex', {
+      attachmentId: 'img_2' as never,
+      mediaType: 'image/png',
+      bytes: MAX_EMBEDDED_BYTES * 3,
+      width: 1200,
+      height: 800,
+    })
+    expect(oversized.imageTargetBytes).toBe(MAX_EMBEDDED_BYTES)
+    expect(oversized.imageTargetBytes).toBeLessThanOrEqual(oversized.maxImageBytes)
+
+    const readImageRequest = vi.fn(async () => ({
+      mediaType: 'image/png' as const,
+      data: new Uint8Array([1, 2, 3]),
+    }))
+    const blocks = await acpPromptBlocks(
+      [{
+        type: 'image',
+        attachment: {
+          attachmentId: 'img_1' as never,
+          mediaType: 'image/png',
+          bytes: 3,
+          width: 12,
+          height: 12,
+          name: 'pixel.png',
+        },
+      }],
+      {
+        readImageRequest: readImageRequest as never,
+        readFileStream: (async function* () {}) as never,
+        fileHostPath: () => undefined,
+      },
+      { image: true, embeddedContext: false },
+      new AbortController().signal,
+    )
+    expect(readImageRequest).toHaveBeenCalledWith(
+      expect.objectContaining({ width: 12, height: 12 }),
+      { width: 12, height: 12, maxImageBytes: MAX_EMBEDDED_BYTES, imageTargetBytes: MAX_EMBEDDED_BYTES },
+      expect.any(AbortSignal),
+    )
+    expect(blocks).toEqual([{ type: 'image', mimeType: 'image/png', data: 'AQID' }])
   })
 
   it('starts a prompt with the pending user text and forwards consume chunks', async () => {

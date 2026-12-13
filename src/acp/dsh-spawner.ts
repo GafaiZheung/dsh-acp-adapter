@@ -17,6 +17,7 @@
  */
 import type { Readable, Writable } from 'node:stream'
 import type { SubprocessHandle, SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
+import { createSystemProxyResolver } from './system-proxy'
 import type { AcpProcessHandle, AcpProcessSpawner, AcpSpawnSpec } from './types'
 
 /** The subset of the host service this adapter needs (tests may pass a fake). */
@@ -51,17 +52,38 @@ function processIdOf(handle: SubprocessHandle): number | undefined {
   return typeof candidate === 'number' ? candidate : undefined
 }
 
+export interface DshProcessSpawnerOptions {
+  /** Inherit macOS system proxy when host & backend env omit HTTP_PROXY/HTTPS_PROXY (default true). */
+  readonly systemProxyFallback?: boolean | (() => boolean)
+  /** Injectable resolver for tests. */
+  readonly resolveSystemProxy?: (extraEnv?: Readonly<Record<string, string | undefined>>) => Record<string, string>
+}
+
 /** Create the ACP spawner seam backed by the host subprocess service. */
-export function createDshProcessSpawner(subprocess: DshSubprocessLike): AcpProcessSpawner {
+export function createDshProcessSpawner(
+  subprocess: DshSubprocessLike,
+  options: DshProcessSpawnerOptions = {},
+): AcpProcessSpawner {
+  const resolveSystemProxy = options.resolveSystemProxy ?? createSystemProxyResolver()
+  const useSystemProxy = (): boolean => (
+    typeof options.systemProxyFallback === 'function'
+      ? options.systemProxyFallback()
+      : options.systemProxyFallback !== false
+  )
+
   return {
     resolveExecutable(command, env, signal) {
       return subprocess.resolveExecutable(command, env, signal)
     },
     spawn(spec: AcpSpawnSpec): AcpProcessHandle {
+      const proxyEnv = useSystemProxy() ? resolveSystemProxy(spec.env) : {}
+      const mergedEnv = Object.keys(proxyEnv).length === 0
+        ? spec.env
+        : { ...proxyEnv, ...spec.env }
       const handle = subprocess.spawn({
         argv: spec.argv,
         cwd: spec.cwd,
-        ...spec.env === undefined ? {} : { env: spec.env },
+        ...mergedEnv === undefined ? {} : { env: mergedEnv },
         stdio: {
           stdin: 'pipe',
           stdout: 'pipe',

@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { Context } from '@deepseek-ai/cordis'
 import { AcpBridgeService } from '../../src/bridge'
+import { apply as applyBridgePlugin } from '../../src/index'
 import { resolveConfig } from '../../src/config'
 import { AcpSessionBinding } from '../../src/bindings'
 import type { ResolvedConfig } from '../../src/config'
@@ -421,5 +422,53 @@ describe('ACP backend session titles', () => {
     expect(bridge.sidebarIconPlacement).toBe('leading')
     expect(bridge.listBackends().map(b => b.id)).toEqual(['codex'])
     await bridge.dispose()
+  })
+
+  it('syncs binding working directory on DSH 0.3 workspace-root/change session events', async () => {
+    const fake = createFakeAgent({ sessionId: 'sess_ws_root', agentPreset: 'acp-codex', cwd: '/repo' })
+    const agents = [fake.agent]
+    const listeners = new Map<string, (...args: unknown[]) => unknown>()
+    const disposers: Array<() => unknown> = []
+    const onWdChanged = vi.spyOn(AcpBridgeService.prototype, 'onWorkingDirectoryChanged')
+    const services: Record<string, unknown> = {
+      agents: { list: () => agents, get: (id: unknown) => agents.find(agent => String(agent.session.id) === String(id)) },
+      workingDirectory: { ensure: async () => '/repo', get: () => '/repo' },
+      sessionProjections: { register: async () => ({ dispose: async () => {}, stateOf: () => null, readerFor: () => () => null }) },
+      agentPresets: {
+        register: async () => async () => {},
+        presetForSession: (session: { header: { agentPreset?: string } }) => session.header.agentPreset ?? null,
+      },
+      subprocess: {
+        resolveExecutable: async (command: string) => `/usr/bin/${command}`,
+        spawn: () => { throw new Error('not used') },
+      },
+    }
+    const ctx = {
+      logger: recordingLogger(),
+      llm: { registerAdapter: () => () => {} },
+      tools: { include: () => () => {} },
+      inject: () => {},
+      get: (name: string) => services[name],
+      effect: (body: () => unknown) => {
+        const dispose = body()
+        if (typeof dispose === 'function') disposers.push(dispose as () => unknown)
+        return dispose
+      },
+      on: (event: string, listener: (...args: unknown[]) => unknown) => {
+        listeners.set(event, listener)
+        return () => {}
+      },
+    }
+    try {
+      await applyBridgePlugin(ctx as unknown as Context, {
+        backends: { codex: { command: 'codex-acp', label: 'Codex CLI' } },
+      })
+      const sessionEvent = listeners.get('session/event')!
+      sessionEvent(fake.agent.session, { type: 'workspace-root/change', data: { cwd: '/repo/.agents/worktrees/wt-1' } })
+      expect(onWdChanged).toHaveBeenCalledWith(fake.agent.session.id, '/repo/.agents/worktrees/wt-1')
+      for (const dispose of disposers.reverse()) await dispose()
+    } finally {
+      onWdChanged.mockRestore()
+    }
   })
 })

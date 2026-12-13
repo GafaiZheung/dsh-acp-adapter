@@ -7,7 +7,7 @@ import { BridgeError } from './errors'
 export type AttachmentFace = Pick<AttachmentStore, 'readImageRequest' | 'readFileStream' | 'fileHostPath'>
 
 const MAX_PROMPT_BYTES = 7 * 1024 * 1024
-const MAX_EMBEDDED_BYTES = 4 * 1024 * 1024
+export const MAX_EMBEDDED_BYTES = 4 * 1024 * 1024
 
 export async function acpPromptBlocks(
   content: readonly ContentBlock[],
@@ -33,7 +33,8 @@ export async function acpPromptBlocks(
       const image = await store.readImageRequest(block.attachment, {
         width: block.attachment.width,
         height: block.attachment.height,
-        maxBytes: MAX_EMBEDDED_BYTES,
+        maxImageBytes: MAX_EMBEDDED_BYTES,
+        imageTargetBytes: MAX_EMBEDDED_BYTES,
       }, signal)
       if (image.data.byteLength > MAX_EMBEDDED_BYTES) {
         throw new BridgeError(

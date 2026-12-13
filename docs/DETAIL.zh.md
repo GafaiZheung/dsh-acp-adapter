@@ -26,6 +26,7 @@
 | `experimentalAcpV2` | `true` | 优先协商实验性 ACP v2 协议（后端仅支持 v1 时自动平滑回退到 ACP v1），并将 ACP v2 后台终端与后台任务接入 DSH 顶部任务栏（`ctx.jobs`）。 |
 | `sidebarIconPlacement` | `trailing` | 侧边栏后端图标位置：`leading`（空闲时位于标题前）或 `trailing`（位于时间后）。 |
 | `shellPathProbe` | `false` | 当 Desktop `PATH` 与常见目录均未找到 CLI 时，是否执行一次非交互登录 shell `PATH` 探测。 |
+| `systemProxyFallback` | `true` | 当宿主进程与单后端配置中均未设置 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` 时，自动继承已启用的 macOS 系统代理（`scutil --proxy`）给外部 ACP CLI。 |
 | `maxConcurrentSessions` | `4` | 同时存活的外部 ACP CLI 进程上限（超出返回 `ACP_SESSION_LIMIT`）。 |
 | `catalogCacheTtlMs` | `86400000` | 持久化模型/权限模式目录缓存有效期（毫秒，默认 24 小时；`0` 关闭持久缓存）。 |
 | `debug` | `false` | 是否输出详细 ACP 协议与生命周期日志。 |
@@ -43,7 +44,7 @@
 | `presetId` | `acp-<id>` | 全局唯一的 DSH agent preset ID。 |
 | `dialect` | `auto` | 可选方言覆盖（`auto`、`codex`、`claude-code`、`antigravity`、`opencode`、`generic`）。 |
 | `startupTimeoutMs` | `20000`（OpenCode 为 `30000`） | ACP `initialize` 握手超时（毫秒）。 |
-| `sessionSetupTimeoutMs` | `20000` | `session/new`、`session/resume` 或 `session/load` 超时（毫秒）。 |
+| `sessionSetupTimeoutMs` | `20000`（Antigravity 为 `35000`） | `session/new`、`session/resume` 或 `session/load` 超时（毫秒）。 |
 | `promptTimeoutMs` | `600000` | 回合内连续无会话更新的超时时限（`0` 关闭）；等待审批、提问或存在运行中的未结束工具调用期间自动暂停计时。 |
 | `cancelGraceMs` | `3000` | 发送 `session/cancel` 后回收 CLI 进程前的宽限时间（毫秒）。 |
 | `idleTimeoutMs` | `600000` | 空闲 CLI 进程回收间隔；保留持久化 ACP session ID 以便后续恢复。 |

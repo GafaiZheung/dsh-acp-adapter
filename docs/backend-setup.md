@@ -2,7 +2,7 @@
 
 English | [中文](backend-setup.zh.md)
 
-This document is the canonical setup, authentication, PATH discovery, and error-code guide for ACP Bridge (`DSH >= 0.2.2-rc.5`, ACP v1). Backend CLI flags evolve over time; verify exact flags with each CLI's `--help` output and official docs.
+This document is the canonical setup, authentication, PATH discovery, and error-code guide for ACP Bridge (`DSH >= 0.3.0-rc.1`, ACP v1). Backend CLI flags evolve over time; verify exact flags with each CLI's `--help` output and official docs.
 
 ## Quick checklist
 
@@ -16,6 +16,8 @@ This document is the canonical setup, authentication, PATH discovery, and error-
 > **API keys:** DSH's `ctx.subprocess` scrubs inherited environment variables matching `KEY`, `PASSWORD`, `SECRET`, `TOKEN`, and all `DSH_*` variables. Pass API keys explicitly under `backends.<id>.env` rather than relying on shell exports.
 >
 > **Sign-in reuse:** ACP Bridge never copies or reads backend credentials; it launches the CLI with `HOME` preserved so the CLI reuses its own stored login state.
+>
+> **macOS System Proxy:** When DSH Desktop launches from Finder/Dock without shell `HTTP_PROXY`/`HTTPS_PROXY` variables, ACP Bridge automatically reads active macOS System Proxy settings (`scutil --proxy`) for spawned CLIs (`systemProxyFallback: true`, default). Explicit `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` values in the host environment or `backends.<id>.env` always take precedence.
 
 ## Status and guidance surfaces
 

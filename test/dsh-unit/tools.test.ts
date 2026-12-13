@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest'
 import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { ACP_TOOL_NAME, createAcpTool } from '../../src/tools'
 import type { AcpToolBridge } from '../../src/tools'
+import { admitsAcpTool, createAcpToolSource } from '../../src/index'
 import { AcpSessionBinding } from '../../src/bindings'
 import { AcpEventQueue } from '../../src/acp/event-queue'
 import type { AcpEvent } from '../../src/acp/types'
@@ -31,9 +32,10 @@ function makeTool() {
 }
 
 describe('acp_tool definition', () => {
-  it('is named acp_tool with a string-only mirror shape', () => {
+  it('is named acp_tool with host independent and a string-only mirror shape', () => {
     const { tool } = makeTool()
     expect(tool.name).toBe(ACP_TOOL_NAME)
+    expect(tool.host).toBe('independent')
     expect(tool.timeoutMs).toBeUndefined()
     expect(tool.parameters).toMatchObject({
       type: 'object',
@@ -44,6 +46,32 @@ describe('acp_tool definition', () => {
       },
       required: ['title'],
     })
+  })
+
+  it('exposes acp_tool only for unscoped catalog queries and ACP-routed agents', () => {
+    const { tool } = makeTool()
+    const source = createAcpToolSource(tool)
+    const acpAgent = createFakeAgent({ provider: 'acp', model: 'codex' }).agent
+    const plainAgent = createFakeAgent({ provider: 'deepseek', model: 'deepseek-chat' }).agent
+    const unknownScope = {} as never
+
+    expect(admitsAcpTool(undefined)).toBe(true)
+    expect(admitsAcpTool(acpAgent)).toBe(true)
+    expect(admitsAcpTool(plainAgent)).toBe(false)
+    expect(admitsAcpTool(unknownScope)).toBe(false)
+
+    expect(source.getAll(undefined)).toEqual([tool])
+    expect(source.get(ACP_TOOL_NAME, undefined)).toBe(tool)
+    expect(source.get('other_tool', undefined)).toBeUndefined()
+
+    expect(source.getAll(acpAgent)).toEqual([tool])
+    expect(source.get(ACP_TOOL_NAME, acpAgent)).toBe(tool)
+
+    expect(source.getAll(plainAgent)).toEqual([])
+    expect(source.get(ACP_TOOL_NAME, plainAgent)).toBeUndefined()
+
+    expect(source.getAll(unknownScope)).toEqual([])
+    expect(source.get(ACP_TOOL_NAME, unknownScope)).toBeUndefined()
   })
 
   it('renders the mirrored text as the model-facing content', () => {

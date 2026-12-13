@@ -7,6 +7,7 @@ describe('resolveConfig', () => {
   it('materializes defaults and preset ids', () => {
     const resolved = resolveConfig({ backends: { codex: { command: 'codex-acp' } } })
     expect(resolved.registerPresets).toBe(true)
+    expect(resolved.systemProxyFallback).toBe(true)
     expect(resolved.maxConcurrentSessions).toBe(4)
     expect(resolved.backends[0]).toMatchObject({
       id: 'codex',
@@ -80,6 +81,16 @@ describe('resolveConfig', () => {
       startupTimeoutMs: 30_000,
       authHint: 'Run `opencode auth login`.',
     })
+  })
+
+  it('ships built-in Antigravity sessionSetupTimeoutMs and allows disabling systemProxyFallback', () => {
+    expect(BUILTIN_BACKENDS.antigravity?.sessionSetupTimeoutMs).toBe(35_000)
+    const resolved = resolveConfig({
+      includeBuiltins: true,
+      systemProxyFallback: false,
+    })
+    expect(resolved.systemProxyFallback).toBe(false)
+    expect(resolved.backends.find(b => b.id === 'antigravity')?.sessionSetupTimeoutMs).toBe(35_000)
   })
 
   it('accepts an explicit zero to disable the ACP prompt inactivity timeout', () => {

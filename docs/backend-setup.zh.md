@@ -2,7 +2,7 @@
 
 [English](backend-setup.md) | 中文
 
-本文是 ACP Bridge 的权威安装、登录、PATH 发现与错误码排错指南（适用基线：DSH `>= 0.2.2-rc.5`、ACP v1）。后端 CLI 的命令和参数会随版本演进，具体参数以各后端 `--help` 与官方文档为准。
+本文是 ACP Bridge 的权威安装、登录、PATH 发现与错误码排错指南（适用基线：DSH `>= 0.3.0-rc.1`、ACP v1）。后端 CLI 的命令和参数会随版本演进，具体参数以各后端 `--help` 与官方文档为准。
 
 ## 快速检查清单
 
@@ -16,6 +16,8 @@
 > **API key：**DSH 的 `ctx.subprocess` 会清洗父进程中匹配 `KEY`、`PASSWORD`、`SECRET`、`TOKEN` 的环境变量以及全部 `DSH_*` 变量。API key 必须显式写在 `backends.<id>.env` 中，不能只依赖 shell export。
 >
 > **登录态复用：**ACP Bridge 不会读取或复制凭据；它保留 `HOME` 并启动 CLI，由 CLI 自行复用本地登录态。
+>
+> **macOS 系统代理：**当从 Finder/Dock 启动 DSH Desktop 且未继承终端 `HTTP_PROXY`/`HTTPS_PROXY` 环境变量时，ACP Bridge 默认会读取已启用的 macOS 系统代理（`scutil --proxy`）并注入给外部 CLI（`systemProxyFallback: true`）。若宿主环境或 `backends.<id>.env` 中已显式设置代理变量，始终以显式配置为准。
 
 ## 状态与诊断入口
 

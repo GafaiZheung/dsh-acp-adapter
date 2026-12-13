@@ -397,6 +397,11 @@ async function run(ctx) {
       selection: afterSwitch,
     }
     check('leaving ACP restores the default model', afterSwitch?.provider === 'deepseek-official', JSON.stringify(report.meta.blankSwitch))
+    const toolsService = ctx.get('tools')
+    if (toolsService !== undefined) {
+      const standardToolNames = toolsService.getAll(blank).map(tool => tool.name)
+      check('non-ACP standard session does not see acp_tool', !standardToolNames.includes('acp_tool'), JSON.stringify(standardToolNames))
+    }
 
     // ---- archive closes the CLI; the next prompt resumes ---------------
     // The outer runner samples the process table around these phase markers.
@@ -418,7 +423,8 @@ async function run(ctx) {
     progress('resume-done')
     progress('dispose-start')
     try {
-      const disposing = ctx.root.fiber.dispose()
+      const rootCtx = ctx[Symbol.for('cordis.root')] ?? ctx.root
+      const disposing = rootCtx.fiber.dispose()
       await Promise.race([disposing, sleep(3_000)])
     } catch (error) {
       report.meta.disposeError = String(error)

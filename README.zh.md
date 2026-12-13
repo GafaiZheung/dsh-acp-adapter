@@ -36,7 +36,7 @@ ACP Bridge（`@local/dsh-acp-bridge`）将遵循 [Agent Client Protocol（ACP）
 
 ### 1. 安装插件
 
-环境要求：Node.js `>= 22.0.0`，DSH `>= 0.2.2-rc.5`。
+环境要求：Node.js `>= 22.0.0`，DSH `>= 0.3.0-rc.1`。
 
 **从 GitHub 直接安装：**
 

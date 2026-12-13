@@ -72,7 +72,7 @@ export function resolveBackendSpec(
       ? (builtin?.setup?.docs === undefined ? {} : { docsUrl: builtin.setup.docs })
       : { docsUrl: backend.docsUrl },
     ...backend.startupTimeoutMs === undefined ? (builtin?.startupTimeoutMs === undefined ? {} : { startupTimeoutMs: builtin.startupTimeoutMs }) : { startupTimeoutMs: backend.startupTimeoutMs },
-    ...backend.sessionSetupTimeoutMs === undefined ? {} : { sessionSetupTimeoutMs: backend.sessionSetupTimeoutMs },
+    ...backend.sessionSetupTimeoutMs === undefined ? (builtin?.sessionSetupTimeoutMs === undefined ? {} : { sessionSetupTimeoutMs: builtin.sessionSetupTimeoutMs }) : { sessionSetupTimeoutMs: backend.sessionSetupTimeoutMs },
     ...backend.promptTimeoutMs === undefined ? (builtin?.promptTimeoutMs === undefined ? {} : { promptTimeoutMs: builtin.promptTimeoutMs }) : { promptTimeoutMs: backend.promptTimeoutMs },
     ...backend.cancelGraceMs === undefined ? {} : { cancelGraceMs: backend.cancelGraceMs },
     ...backend.resolveTimeoutMs === undefined ? {} : { resolveTimeoutMs: backend.resolveTimeoutMs },

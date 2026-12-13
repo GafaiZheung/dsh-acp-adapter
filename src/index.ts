@@ -16,7 +16,8 @@ import type {} from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-session-projection'
 import type {} from '@deepseek-ai/dsh-system-prompt'
 import type {} from '@deepseek-ai/dsh-agent-preset-registry'
-import type {} from '@deepseek-ai/dsh-tools'
+import type { ScopeKey } from '@deepseek-ai/dsh-scope'
+import type { ToolDefinition, ToolRegistry } from '@deepseek-ai/dsh-tools'
 import type {} from '@deepseek-ai/dsh-working-directory'
 import type {} from '@deepseek-ai/dsh-workspace'
 import { Config, resolveConfig } from './config'
@@ -43,6 +44,25 @@ interface SettingsPresentationService {
   configure?(presentation: { auto?: boolean }, owner?: unknown): () => void
 }
 
+/**
+ * Admit `acp_tool` in the unscoped catalog (so `ctx.tools.include()` conflict
+ * checks and `agent.ctx.tools.restrict({ allow: ['acp_tool'] })` recognize the
+ * inherited tool name) and for scoped Agent queries whose active route is `acp`.
+ */
+export function admitsAcpTool(scope: ScopeKey | undefined): boolean {
+  if (scope === undefined) return true
+  const model = (scope as { model?: { current?: () => { provider?: string } | undefined } }).model
+  return model?.current?.()?.provider === 'acp'
+}
+
+/** Build the scoped `ToolRegistry` source exposing `acp_tool` only to ACP agents. */
+export function createAcpToolSource(tool: ToolDefinition): Pick<ToolRegistry, 'get' | 'getAll'> {
+  return {
+    get: (toolName, scope) => (toolName === tool.name && admitsAcpTool(scope) ? tool : undefined),
+    getAll: scope => (admitsAcpTool(scope) ? [tool] : []),
+  }
+}
+
 /** Plugin activation. */
 export async function apply(ctx: Context, config: BridgeConfig): Promise<void> {
   const resolved = resolveConfig(config)
@@ -61,14 +81,10 @@ export async function apply(ctx: Context, config: BridgeConfig): Promise<void> {
   // 1. Provider route first: it must exist before any session can select it.
   ctx.effect(() => ctx.llm.registerAdapter(['acp'], bridge.adapter), 'acp-bridge: llm adapter')
 
-  // 2. The mirrored tool is global and step-filtered by the model selection, so
-  //    ordinary sessions never see it and no dynamic registration races exist.
-  ctx.effect(
-    () => ctx.tools.register(bridge.acpTool, {
-      when: ({ modelSelection }) => modelSelection.provider === 'acp',
-    }),
-    'acp-bridge: acp_tool',
-  )
+  // 2. The mirrored tool is included via a scoped tool source so ordinary
+  //    non-ACP sessions never see or dispatch it while ACP agents always do.
+  const acpToolSource = createAcpToolSource(bridge.acpTool)
+  ctx.effect(() => ctx.tools.include(acpToolSource), 'acp-bridge: acp_tool')
 
   // 3. Projection + backend presets (probe CLIs; skip missing ones with a warning).
   await bridge.start()
@@ -91,7 +107,9 @@ export async function apply(ctx: Context, config: BridgeConfig): Promise<void> {
   ctx.on('session/event', (session, event) => {
     if (event.type === 'model/selection') bridge.onModelSelected(session.id)
     if (event.type === 'session/title') bridge.onSessionTitleEvent(session, event)
-    if (event.type === 'working-directory/change') bridge.onWorkingDirectoryChanged(session.id, event.data.cwd)
+    if (event.type === 'workspace-root/change' || event.type === 'working-directory/change') {
+      bridge.onWorkingDirectoryChanged(session.id, event.data.cwd)
+    }
     if ((event as { type: string }).type === FORGE_WORKTREE_RECORD_TYPE) {
       bridge.onForgeWorktreeEvent(session.id, (event as { data?: unknown }).data)
     }

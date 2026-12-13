@@ -30,20 +30,23 @@ const snapshot: BackendStatusSnapshot = {
   }],
 }
 
-describe('ACP backend status settings row', () => {
-  it('loads the cached snapshot and registers one settings item', async () => {
+describe('ACP backend status settings group', () => {
+  it('loads the cached snapshot and registers one settings.general.group card', async () => {
     const list = vi.fn(async () => ({ ok: true as const, value: snapshot }))
     const refresh = vi.fn(async () => ({ ok: true as const, value: snapshot }))
     const check = vi.fn(async () => ({ ok: true as const, value: snapshot }))
     let registration: { options: Record<string, unknown>; component: (props: Record<string, unknown>) => Element | null } | undefined
-    let itemName: string | undefined
+    let slotName: string | undefined
     const ctx = {
       remote: {
         acpStatus: { list, refresh, check },
       },
+      locale: {
+        bind: () => (key: string) => key,
+      },
       slots: {
         inject: (name: string, register: () => unknown) => {
-          itemName = name
+          slotName = name
           register()
           return () => {}
         },
@@ -55,8 +58,11 @@ describe('ACP backend status settings row', () => {
       effect: (body: () => () => void) => body(),
     }
     registerStatusControls(ctx as never, fakeReact, 'acpBridge')
-    expect(itemName).toBe('settings.general.item')
-    expect(registration?.options).toMatchObject({ id: 'acp-backend-status', order: 40 })
+    expect(slotName).toBe('settings.general.group')
+    expect(registration?.options).toMatchObject({ id: 'acp-backend-status', order: 55 })
+    const labelThunk = registration?.options['label'] as (() => string) | undefined
+    expect(typeof labelThunk).toBe('function')
+    expect(labelThunk?.()).toBe('acpStatusTitle')
     await vi.waitFor(() => expect(list).toHaveBeenCalledTimes(1))
     const inject = registration?.options['inject'] as (() => { status: unknown }) | undefined
     const status = inject?.().status
@@ -64,8 +70,9 @@ describe('ACP backend status settings row', () => {
       t: (key: string) => key,
       status,
     })
+    expect((rendered?.props?.['style'] as Record<string, unknown> | undefined)?.['borderBottom']).toBeUndefined()
     const text = JSON.stringify(rendered)
-    expect(text).toContain('acpStatusTitle')
+    expect(text).toContain('acpStatusDescription')
     expect(text).toContain('Codex CLI')
     expect(text).toContain('npm install -g @agentclientprotocol/codex-acp')
   })

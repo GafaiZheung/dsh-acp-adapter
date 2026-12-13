@@ -10,7 +10,7 @@
 
 - Node.js `>= 22.0.0`
 - `pnpm`（推荐 v10+；也可通过 `npx pnpm@10` 运行）
-- 可选：本机安装 DeepSeek Harness（`dsh >= 0.2.2-rc.5`），用于运行 Layer 3 隔离集成测试或本地 profile 链接调试
+- 可选：本机安装 DeepSeek Harness（`dsh >= 0.3.0-rc.1`），用于运行 Layer 3 隔离集成测试或本地 profile 链接调试
 
 ### 首次构建与校验
 
@@ -34,7 +34,7 @@ pnpm test
 
 | 产物 | 入口 | 格式 | 强制校验项（`scripts/setup.mjs verify-bundle`） |
 |---|---|---|---|
-| `index.js` | `src/index.ts` | Node 22 ESM | 禁止引入 `@agentclientprotocol/sdk`；外部裸导入仅允许 `@deepseek-ai/*` 与 `node:*`。 |
+| `index.js` | `src/index.ts` | Node 22 ESM | 禁止引入 `@agentclientprotocol/sdk`；外部裸导入仅允许 `@deepseek-ai/*` 与 `node:*`，且每个运行时 `@deepseek-ai/*` 导入都必须在 `package.json#peerDependencies` 中声明。 |
 | `client.js` | `src/client/index.ts` | Browser IIFE（ES2022） | 必须通过 `window.__ModuleLoader__` 注册并消费宿主 `react`，禁止打包 React/ReactDOM，且 UTF-8 体积小于 200 KB。 |
 
 如果 DSH profile 以 `link:` 方式挂载本仓库，每次修改 `src/` 后都必须重新执行 `pnpm run build` 并重启 DSH。

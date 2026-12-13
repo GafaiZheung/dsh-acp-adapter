@@ -36,7 +36,7 @@ Full installation, authentication, Desktop `PATH`, custom backend, and error-cod
 
 ### 1. Install the plugin
 
-Requires Node.js `>= 22.0.0` and DSH `>= 0.2.2-rc.5`.
+Requires Node.js `>= 22.0.0` and DSH `>= 0.3.0-rc.1`.
 
 **From GitHub (direct git install):**
 

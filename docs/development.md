@@ -10,7 +10,7 @@ The setup tutorial gets a new contributor from a fresh clone to passing checks. 
 
 - Node.js `>= 22.0.0`
 - `pnpm` (v10+ recommended; `npx pnpm@10` also works)
-- Optional: a local DeepSeek Harness (`dsh >= 0.2.2-rc.5`) installation for Layer 3 isolated integration tests and local profile linking
+- Optional: a local DeepSeek Harness (`dsh >= 0.3.0-rc.1`) installation for Layer 3 isolated integration tests and local profile linking
 
 ### First build and check
 
@@ -34,7 +34,7 @@ pnpm test
 
 | Artifact | Entry | Format | Enforced invariants (`scripts/setup.mjs verify-bundle`) |
 |---|---|---|---|
-| `index.js` | `src/index.ts` | Node 22 ESM | Must not import `@agentclientprotocol/sdk`; bare imports are restricted to `@deepseek-ai/*` and `node:*`. |
+| `index.js` | `src/index.ts` | Node 22 ESM | Must not import `@agentclientprotocol/sdk`; bare imports are restricted to `@deepseek-ai/*` and `node:*`, and every runtime `@deepseek-ai/*` import must be declared in `package.json#peerDependencies`. |
 | `client.js` | `src/client/index.ts` | Browser IIFE (ES2022) | Must register via `window.__ModuleLoader__` using host `react`, must not bundle React/ReactDOM, and must stay under 200 KB UTF-8. |
 
 Always run `pnpm run build` after modifying `src/` when a DSH profile links this checkout via `link:`.

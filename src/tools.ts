@@ -7,8 +7,9 @@
  * ACP `tool_call_update` to settle, returning its text as the tool result. That
  * keeps timeline rendering, replay, and the session log on native DSH machinery.
  *
- * Registered globally with `when: modelSelection.provider === 'acp'`, so ordinary
- * sessions never see or dispatch it.
+ * Included in `ctx.tools` via an Agent-scoped tool source that exposes it only
+ * when `agent.model.current()?.provider === 'acp'`, so ordinary sessions never
+ * see or dispatch it.
  */
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import type { ToolDefinition, ToolResult, ToolRunContext } from '@deepseek-ai/dsh-tools'
@@ -87,6 +88,7 @@ function extractResultText(result: ToolResult): string {
 export function createAcpTool(bridge: AcpToolBridge): ToolDefinition {
   return defineTool({
     name: ACP_TOOL_NAME,
+    host: 'independent',
     description:
       'Mirrors a tool executed by an external ACP agent. The ACP CLI already runs the tool; '
       + 'this entry only reports its result. Never call it directly.',

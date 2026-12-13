@@ -181,6 +181,7 @@ export const antigravityDescriptor: BackendDescriptor = {
   authHint: defaultAuthHint(ANTIGRAVITY_SETUP) ?? 'Run `agy acp --login` in a terminal first.',
   setup: ANTIGRAVITY_SETUP,
   resumeStrategy: 'resume-or-load-drop-replay',
+  sessionSetupTimeoutMs: 35_000,
   probeCandidates: {
     darwin: ['~/.local/bin/agy', '/usr/local/bin/agy', '/opt/homebrew/bin/agy'],
     linux: ['~/.local/bin/agy', '/usr/local/bin/agy'],

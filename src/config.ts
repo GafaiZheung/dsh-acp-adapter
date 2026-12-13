@@ -81,6 +81,8 @@ export interface BridgeConfig {
   sidebarIconPlacement?: MaybeVolatile<SidebarIconPlacement | 'auto' | undefined>
   /** Allow one-shot non-interactive login shell PATH probing if well-known directories miss the CLI. */
   shellPathProbe?: MaybeVolatile<boolean | undefined>
+  /** Inherit active macOS system proxy (`scutil --proxy`) when host and backend env omit HTTP(S)_PROXY (default true). */
+  systemProxyFallback?: MaybeVolatile<boolean | undefined>
   /** Upper bound of concurrently live ACP CLI processes (default 4). */
   maxConcurrentSessions?: MaybeVolatile<number | undefined>
   /** Persistent catalog cache TTL in ms (default 86400000 = 24h; 0 disables persistent cache). */
@@ -127,6 +129,8 @@ export const Config = z.object({
     .description('Sidebar session row icon placement: leading (before title when idle) or trailing (after time).'),
   shellPathProbe: z.boolean().default(false).volatile()
     .description('Probe login shell PATH once when Desktop GUI PATH and standard directories cannot find a CLI.'),
+  systemProxyFallback: z.boolean().default(true).volatile()
+    .description('Inherit active macOS system proxy settings (scutil --proxy) for spawned ACP CLIs when HTTP_PROXY/HTTPS_PROXY are unset in the host environment.'),
   maxConcurrentSessions: z.number().step(1).min(1).max(Number.MAX_SAFE_INTEGER).default(4).volatile()
     .description('Maximum concurrently live ACP CLI processes.'),
   catalogCacheTtlMs: z.number().step(1).min(0).max(MAX_CATALOG_CACHE_TTL_MS).default(DEFAULT_CATALOG_CACHE_TTL_MS).volatile()
@@ -168,6 +172,7 @@ export interface ResolvedConfig {
   readonly registerPresets: boolean
   readonly sidebarIconPlacement: SidebarIconPlacement
   readonly shellPathProbe: boolean
+  readonly systemProxyFallback: boolean
   readonly maxConcurrentSessions: number
   readonly catalogCacheTtlMs: number
   readonly experimentalAcpV2: boolean
@@ -273,7 +278,7 @@ export function resolveConfig(config: BridgeConfig | undefined): ResolvedConfig 
       ...(raw.dialect === undefined || raw.dialect.trim() === '' ? {} : { dialect: raw.dialect.trim() }),
       ...(builtin?.probeCandidates === undefined ? {} : { probeCandidates: builtin.probeCandidates }),
       startupTimeoutMs: raw.startupTimeoutMs ?? builtin?.startupTimeoutMs,
-      sessionSetupTimeoutMs: raw.sessionSetupTimeoutMs,
+      sessionSetupTimeoutMs: raw.sessionSetupTimeoutMs ?? builtin?.sessionSetupTimeoutMs,
       promptTimeoutMs: raw.promptTimeoutMs ?? builtin?.promptTimeoutMs,
       cancelGraceMs: raw.cancelGraceMs,
       idleTimeoutMs: raw.idleTimeoutMs ?? 600_000,
@@ -306,6 +311,7 @@ export function resolveConfig(config: BridgeConfig | undefined): ResolvedConfig 
     registerPresets: unwrapVolatile(config?.registerPresets) !== false,
     sidebarIconPlacement,
     shellPathProbe: unwrapVolatile(config?.shellPathProbe) === true,
+    systemProxyFallback: unwrapVolatile(config?.systemProxyFallback) !== false,
     maxConcurrentSessions,
     catalogCacheTtlMs,
     experimentalAcpV2,

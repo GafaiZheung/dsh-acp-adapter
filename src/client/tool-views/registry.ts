@@ -5,7 +5,7 @@
  * `edit`, `write`, `read`, `grep`, `glob`, `web_fetch`, `web_search`,
  * `ask_user_question`, or generic `DetailsRow`, preserving the exact `ToolArgs`
  * (`PartialArguments`) and `ToolCallBlock` wire contracts expected by DSH
- * `0.2.2-rc.5`. Guarantees graceful fallback to semantic lightweight cards
+ * `0.3.0-rc.1`. Guarantees graceful fallback to semantic lightweight cards
  * whenever a native slot entry is missing or throws.
  */
 import type { ClientContextLike, SlotProps } from '../index'

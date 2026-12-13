@@ -26,6 +26,7 @@ The default [`cordis.patch.yml`](../cordis.patch.yml) sets `includeBuiltins: tru
 | `experimentalAcpV2` | `true` | Negotiate experimental ACP v2 (with automatic fallback to ACP v1 for v1-only CLIs) and mirror ACP v2 background terminals/tasks into DSH's header job bar (`ctx.jobs`). |
 | `sidebarIconPlacement` | `trailing` | Place sidebar backend icon `leading` (before title when idle) or `trailing` (after timestamp). |
 | `shellPathProbe` | `false` | Probe login-shell `PATH` once if Desktop `PATH` and well-known directories cannot locate a CLI. |
+| `systemProxyFallback` | `true` | Inherit active macOS System Proxy (`scutil --proxy`) for spawned ACP CLIs when `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` are unset in the host and backend environment. |
 | `maxConcurrentSessions` | `4` | Maximum simultaneously live ACP CLI processes (`ACP_SESSION_LIMIT` when exceeded). |
 | `catalogCacheTtlMs` | `86400000` | Persistent model/mode catalog cache TTL in ms (24 hours; `0` disables persistent caching). |
 | `debug` | `false` | Enable verbose ACP protocol and lifecycle logging. |
@@ -43,7 +44,7 @@ The default [`cordis.patch.yml`](../cordis.patch.yml) sets `includeBuiltins: tru
 | `presetId` | `acp-<id>` | Globally unique DSH agent preset ID. |
 | `dialect` | `auto` | Optional dialect override (`auto`, `codex`, `claude-code`, `antigravity`, `opencode`, `generic`). |
 | `startupTimeoutMs` | `20000` (`30000` for OpenCode) | Timeout for ACP `initialize` handshake. |
-| `sessionSetupTimeoutMs` | `20000` | Timeout for `session/new`, `session/resume`, or `session/load`. |
+| `sessionSetupTimeoutMs` | `20000` (`35000` for Antigravity) | Timeout for `session/new`, `session/resume`, or `session/load`. |
 | `promptTimeoutMs` | `600000` | Inactivity timeout with no session updates during a turn (`0` disables it). Automatically paused while awaiting approvals, questions, or open in-flight tool calls. |
 | `cancelGraceMs` | `3000` | Grace period after `session/cancel` before recycling the CLI process. |
 | `idleTimeoutMs` | `600000` | Idle process recycle interval; keeps the persisted ACP session ID for later resume. |

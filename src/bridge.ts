@@ -164,7 +164,9 @@ export class AcpBridgeService implements AdapterBridge {
         shellPathProbe: config.shellPathProbe,
       })
       this.spawner = this.resolver.wrapSpawner(
-        createDshProcessSpawner(subprocess),
+        createDshProcessSpawner(subprocess, {
+          systemProxyFallback: () => this.config.systemProxyFallback,
+        }),
         command => this.probeCandidatesForCommand(command),
       )
     }
@@ -512,7 +514,9 @@ export class AcpBridgeService implements AdapterBridge {
           shellPathProbe: nextConfig.shellPathProbe,
         })
         this.spawner = this.resolver.wrapSpawner(
-          createDshProcessSpawner(this.subprocess),
+          createDshProcessSpawner(this.subprocess, {
+            systemProxyFallback: () => this.config.systemProxyFallback,
+          }),
           command => this.probeCandidatesForCommand(command),
         )
       }
@@ -997,8 +1001,8 @@ export class AcpBridgeService implements AdapterBridge {
     try {
       const systemPrompt = agent.ctx.get('systemPrompt', false)
       if (systemPrompt !== undefined) {
-        // On 0.2.2-rc.5, prompt refresh re-adds required providers after
-        // assembly. Scope the empty working-directory presentation to ACP.
+        // Prompt refresh re-adds required providers after assembly;
+        // scope an empty working-directory presentation to ACP sessions.
         releases.push(systemPrompt.context({
           name: 'working-directory:current', order: systemPrompt.getContextOrder('WORKING_DIRECTORY'),
           text: '', interpolate: false,
