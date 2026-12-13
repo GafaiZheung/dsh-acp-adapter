@@ -112,6 +112,8 @@ export interface BindingOptions {
   readonly onSessionTitle?: (title: string) => void
   /** Backend authentication state from initialize, auth/status, or updates. */
   readonly onAuthStatus?: (status: AcpAuthStatus) => void
+  /** Backend `agentInfo` observed during `initialize` handshake. */
+  readonly onAgentInfo?: (info: { readonly name: string; readonly version: string }) => void
   /** Backend account quota snapshot from ACP wire or `_meta`. */
   readonly onQuotaStatus?: (status: AcpQuotaSnapshot) => void
   /** Read the bridge-cached account quota snapshot for this backend. */
@@ -184,6 +186,7 @@ export class AcpSessionBinding {
   private readonly onAvailableCommandsCallback: BindingOptions['onAvailableCommands']
   private readonly onSessionTitle: BindingOptions['onSessionTitle']
   private readonly onAuthStatus: BindingOptions['onAuthStatus']
+  private readonly onAgentInfo: BindingOptions['onAgentInfo']
   private readonly onQuotaStatus: BindingOptions['onQuotaStatus']
   private readonly getQuotaStatus: BindingOptions['getQuotaStatus']
   private readonly onTurnSettled: BindingOptions['onTurnSettled']
@@ -267,6 +270,7 @@ export class AcpSessionBinding {
     this.onAvailableCommandsCallback = options.onAvailableCommands
     this.onSessionTitle = options.onSessionTitle
     this.onAuthStatus = options.onAuthStatus
+    this.onAgentInfo = options.onAgentInfo
     this.onQuotaStatus = options.onQuotaStatus
     this.getQuotaStatus = options.getQuotaStatus
     this.onTurnSettled = options.onTurnSettled
@@ -365,9 +369,19 @@ export class AcpSessionBinding {
     this.notifyStateChange()
   }
 
+  /** Whether the live ACP client advertised `capabilities.quota`. */
+  get supportsQuotaStatus(): boolean {
+    return this.client?.connected === true && this.client.handshake?.capabilities.quota === true
+  }
+
+  /** Last negotiated `agentInfo` for this binding, when observed. */
+  get agentInfo(): { readonly name: string; readonly version: string } | undefined {
+    return this.lastAgentInfo
+  }
+
   /** Poll `quota/status` on the live ACP connection when supported by the backend. */
   async refreshClientQuota(signal: AbortSignal): Promise<AcpQuotaSnapshot | undefined> {
-    if (this.client?.connected === true && this.client.handshake?.capabilities.quota === true) {
+    if (this.supportsQuotaStatus && this.client !== undefined) {
       return this.client.queryQuotaStatus(signal)
     }
     return undefined
@@ -905,6 +919,7 @@ export class AcpSessionBinding {
     if (this.disposed) return
     this.currentCwd = nextCwd
     this.acpSessionId = undefined
+    this.sessionCostValue = undefined
     this.observedToolPaths.clear()
     if (hadHistory) {
       this.lastResetReason = 'cwd_changed'
@@ -1133,6 +1148,7 @@ export class AcpSessionBinding {
     this.diagnosticId = diagnosticId
     this.fsm.transitionConnection('connecting')
     const tryV2 = this.experimentalAcpV2Enabled() && this.preferV1ForBackend?.() !== true
+    let lastNotifiedQuota: AcpQuotaSnapshot | undefined
     const client = createAcpClient({
       backend: toBackendSpec(this.backend, { experimentalAcpV2: tryV2 }),
       experimentalAcpV2: tryV2,
@@ -1153,8 +1169,12 @@ export class AcpSessionBinding {
         },
       },
       onQuotaStatus: status => {
-        this.onQuotaStatus?.(status)
-        this.notifyStateChange()
+        lastNotifiedQuota = status
+        if (this.onQuotaStatus !== undefined) {
+          this.onQuotaStatus(status)
+        } else {
+          this.notifyStateChange()
+        }
       },
       onSessionCost: cost => {
         this.sessionCostValue = cost
@@ -1185,6 +1205,7 @@ export class AcpSessionBinding {
       })
       if (capabilities.agentInfo !== undefined) {
         this.lastAgentInfo = { name: capabilities.agentInfo.name, version: capabilities.agentInfo.version }
+        this.onAgentInfo?.(this.lastAgentInfo)
       }
       this.onImageCapability?.(capabilities.promptCapabilities?.image === true)
       if (capabilities.promptCapabilities !== undefined) {
@@ -1194,7 +1215,8 @@ export class AcpSessionBinding {
         this.authStatusValue = capabilities.authStatus
         this.onAuthStatus?.(capabilities.authStatus)
       }
-      if (capabilities.quotaStatus !== undefined) {
+      if (capabilities.quotaStatus !== undefined && capabilities.quotaStatus !== lastNotifiedQuota) {
+        lastNotifiedQuota = capabilities.quotaStatus
         this.onQuotaStatus?.(capabilities.quotaStatus)
       }
       signal.throwIfAborted()
@@ -1345,6 +1367,7 @@ export class AcpSessionBinding {
       signal,
     })
     this.acpSessionId = info.acpSessionId
+    this.sessionCostValue = undefined
     await this.persistRecord({ acpSessionId: info.acpSessionId, lastUsedAt: Date.now() })
   }
 

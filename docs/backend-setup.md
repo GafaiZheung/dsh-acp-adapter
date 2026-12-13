@@ -26,7 +26,8 @@ This document is the canonical setup, authentication, PATH discovery, and error-
 | **Settings → General → ACP backends** | Shows executable resolution and sign-in status for every enabled backend; **Check** spawns the CLI for `initialize` and reads `auth.status` when advertised. |
 | `/acp-status` | Runs in any session; prints cached readiness, install, sign-in, and verify commands. |
 | `/acp-status refresh` | Re-resolves backend executables without spawning CLIs. |
-| `/acp-status check [backend]` | Explicitly initializes one or all backends and reads advertised auth state. |
+| `/acp-status check [backend]` | Explicitly initializes one or all backends and reads advertised auth/quota state. |
+| `/acp-usage [refresh\|all\|<backend>]` | Displays plan quota windows, reset countdowns, context occupancy, and cumulative session cost. |
 | `/acp-doctor [refresh\|check]` | Combines backend status with the active session's FSM state, cwd/worktree info, selected options, and recent redacted diagnostics. |
 | Preset & model descriptions | Show install commands or `not installed` / `startup failed` before a turn fails. |
 

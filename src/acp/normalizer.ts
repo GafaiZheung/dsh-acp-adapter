@@ -153,7 +153,7 @@ export class AcpNormalizer {
           })
         }
       }
-      if (typeof _meta === 'object' && _meta !== null && !Array.isArray(_meta)) {
+      if (!this.suppressing && typeof _meta === 'object' && _meta !== null && !Array.isArray(_meta)) {
         this.options.onUsageMeta?.(envelope.sessionId, _meta as Record<string, unknown>)
       }
     } else if (this.suppressing) {

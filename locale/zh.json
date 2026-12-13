@@ -62,6 +62,7 @@
   "acpDockRunningTools": "{label}：正在执行 {count} 个工具",
   "acpDockPlan": "计划",
   "acpDockQuotaWarning": "{label} 套餐用量已达 {percent}%（{meter}）",
+  "acpDockQuotaWarningNoPercent": "{label} 套餐用量接近上限（{meter}）",
   "acpDockQuotaExhausted": "{label} 套餐配额已用尽（{meter}）",
   "acpDockQuotaResetDetail": "{time}后重置 · 如需继续可使用 /acp-model 切换模型",
   "acpDockQuotaSwitchDetail": "可使用 /acp-model 切换模型，或等待当前配额窗口重置",

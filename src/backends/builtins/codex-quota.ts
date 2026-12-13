@@ -13,7 +13,10 @@ import { minutesToIsoWindow, normalizeResetTimestamp } from '../../shared/quota-
 import type { QuotaProbeContext } from '../types'
 
 const TAIL_READ_BYTES = 64 * 1024
+const MAX_TAIL_READ_BYTES = 512 * 1024
 const MAX_CANDIDATE_FILES = 4
+const MAX_STAT_FILES_PER_DAY = 64
+const MAX_TOTAL_STAT_FILES = 96
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -66,7 +69,7 @@ export function parseCodexRateLimits(
   if (secondary !== undefined) meters.push(secondary)
 
   const credits = asRecord(rec['credits'])
-  if (credits !== undefined && credits['unlimited'] !== true) {
+  if (credits !== undefined && credits['unlimited'] !== true && credits['has_credits'] !== false) {
     const rawBal = credits['balance']
     const balance = typeof rawBal === 'number'
       ? rawBal
@@ -150,7 +153,7 @@ async function findRecentCodexSessionFiles(sessionsRoot: string, signal: AbortSi
       for (const day of days) {
         if (signal.aborted) break
         const dayPath = join(monthPath, day)
-        const jsonls = (await listSortedEntries(dayPath)).filter(name => name.endsWith('.jsonl')).slice(0, 4)
+        const jsonls = (await listSortedEntries(dayPath)).filter(name => name.endsWith('.jsonl')).slice(0, MAX_STAT_FILES_PER_DAY)
         for (const file of jsonls) {
           const full = join(dayPath, file)
           try {
@@ -159,10 +162,11 @@ async function findRecentCodexSessionFiles(sessionsRoot: string, signal: AbortSi
           } catch {
             /* file rotated or removed */
           }
+          if (files.length >= MAX_TOTAL_STAT_FILES) break
         }
-        if (files.length >= MAX_CANDIDATE_FILES * 2) break
+        if (files.length >= MAX_TOTAL_STAT_FILES) break
       }
-      if (files.length >= MAX_CANDIDATE_FILES * 2) break
+      if (files.length >= MAX_TOTAL_STAT_FILES) break
     }
   }
   return files
@@ -171,12 +175,15 @@ async function findRecentCodexSessionFiles(sessionsRoot: string, signal: AbortSi
     .map(item => item.path)
 }
 
-async function readTailText(filePath: string): Promise<{ text: string; mtimeMs: number } | undefined> {
+async function readTailText(
+  filePath: string,
+  maxBytes = TAIL_READ_BYTES,
+): Promise<{ text: string; mtimeMs: number; truncated: boolean } | undefined> {
   const handle = await open(filePath, 'r')
   try {
     const st = await handle.stat()
     if (!st.isFile() || st.size <= 0) return undefined
-    const length = Math.min(st.size, TAIL_READ_BYTES)
+    const length = Math.min(st.size, maxBytes)
     const offset = st.size - length
     const buf = Buffer.allocUnsafe(length)
     const { bytesRead } = await handle.read(buf, 0, length, offset)
@@ -186,7 +193,7 @@ async function readTailText(filePath: string): Promise<{ text: string; mtimeMs: 
       const firstNewline = raw.indexOf('\n')
       if (firstNewline >= 0) raw = raw.slice(firstNewline + 1)
     }
-    return { text: raw, mtimeMs: st.mtimeMs }
+    return { text: raw, mtimeMs: st.mtimeMs, truncated: offset > 0 }
   } finally {
     await handle.close().catch(() => {})
   }
@@ -225,10 +232,19 @@ export async function probeCodexLocalQuota(context: QuotaProbeContext): Promise<
     const candidates = await findRecentCodexSessionFiles(sessionsRoot, context.signal)
     for (const filePath of candidates) {
       if (context.signal.aborted) return undefined
-      const tail = await readTailText(filePath).catch(() => undefined)
+      const tail = await readTailText(filePath, TAIL_READ_BYTES).catch(() => undefined)
       if (tail === undefined) continue
       const snapshot = parseCodexSessionJsonlTail(tail.text, Math.round(tail.mtimeMs))
       if (snapshot !== undefined) return snapshot
+      // When the newest session ends with >64 KiB of large tool outputs after
+      // the last `token_count`, widen once before falling back to older files.
+      if (tail.truncated && !context.signal.aborted) {
+        const wider = await readTailText(filePath, MAX_TAIL_READ_BYTES).catch(() => undefined)
+        if (wider !== undefined) {
+          const widerSnapshot = parseCodexSessionJsonlTail(wider.text, Math.round(wider.mtimeMs))
+          if (widerSnapshot !== undefined) return widerSnapshot
+        }
+      }
     }
   } catch (error) {
     context.logger?.debug(`codex quota probe skipped: ${error instanceof Error ? error.message : String(error)}`)

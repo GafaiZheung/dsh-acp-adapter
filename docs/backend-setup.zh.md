@@ -26,7 +26,8 @@
 | **Settings → General → ACP 后端** | 查看每个启用后端的可执行文件解析结果与登录状态；**检测**会启动 CLI 执行 `initialize`，并在后端声明时读取 `auth.status`。 |
 | `/acp-status` | 任意会话可运行；输出缓存的就绪状态、安装、登录与验证命令。 |
 | `/acp-status refresh` | 重新解析各后端可执行文件，不启动 CLI。 |
-| `/acp-status check [backend]` | 显式初始化单个或全部后端，并读取其声明的登录状态。 |
+| `/acp-status check [backend]` | 显式初始化单个或全部后端，并读取其声明的登录与配额状态。 |
+| `/acp-usage [refresh\|all\|<backend>]` | 查看套餐配额窗口、重置倒计时、上下文占用与单会话累计费用。 |
 | `/acp-doctor [refresh\|check]` | 汇总后端就绪度、当前会话 FSM 状态、cwd/worktree 信息、已选配置项以及最近脱敏诊断记录。 |
 | Preset 与模型描述 | 在真正发消息报错前提示安装命令或 `not installed` / `startup failed`。 |
 

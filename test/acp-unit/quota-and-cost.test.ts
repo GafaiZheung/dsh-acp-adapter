@@ -28,6 +28,9 @@ describe('shared quota model and ACP protocol usage/quota extensions', () => {
     expect(formatMeterLabel({ meterId: 'primary', window: 'PT5H' })).toBe('5h')
     expect(formatMeterLabel({ meterId: 'secondary', window: 'P7D' })).toBe('7d')
     expect(formatMeterLabel({ meterId: 'seven_day_opus' })).toBe('Opus 7d')
+    expect(formatMeterLabel({ meterId: 'seven_day_opus', window: 'P7D' })).toBe('Opus 7d')
+    expect(formatMeterLabel({ meterId: 'seven_day_sonnet', window: 'P7D' })).toBe('Sonnet 7d')
+    expect(formatMeterLabel({ meterId: 'overage', window: 'P1M' })).toBe('Extra usage')
     expect(formatMeterLabel({ meterId: 'gemini-5h', window: '5 hours' })).toBe('5h')
 
     const nowMs = Date.parse('2026-12-14T00:00:00Z')
@@ -45,6 +48,23 @@ describe('shared quota model and ACP protocol usage/quota extensions', () => {
       { multiPool: true, nowMs },
     )
     expect(line).toBe('Gemini · 5h: 42% · resets in 2h 15m')
+
+    // Remaining + limit clearly indicates remaining allowance and resets cleanly when expired.
+    expect(formatQuotaMeterLine(
+      { poolId: 'billing', meters: [] },
+      { meterId: 'monthly', remaining: 20, limit: 100, unit: 'USD', resetsAt: '2026-12-15T00:00:00Z' },
+      { nowMs },
+    )).toBe('30d: $20.00 / $100.00 left · resets in 1d')
+    expect(formatQuotaMeterLine(
+      { poolId: 'billing', meters: [] },
+      { meterId: 'monthly', used: 100, limit: 100, unit: 'USD', resetsAt: '2026-12-13T23:00:00Z' },
+      { nowMs },
+    )).toBe('30d: $0.00 / $100.00')
+    expect(formatQuotaMeterLine(
+      { poolId: 'billing', meters: [] },
+      { meterId: 'monthly', remaining: 0, limit: 100, unit: 'USD', resetsAt: '2026-12-13T23:00:00Z' },
+      { nowMs },
+    )).toBe('30d: $100.00 / $100.00 left')
   })
 
   it('evaluates quota alert levels and suppresses warnings for already-expired reset windows', () => {
@@ -94,6 +114,25 @@ describe('shared quota model and ACP protocol usage/quota extensions', () => {
       headline: { meterLabel: '5h', usedPercent: 88, resetsIn: '1h 30m' },
     })
 
+    // 99.6% (or 996/1000) stays at 99% warning rather than rounding up to 100% exhausted prematurely.
+    const almostExhausted: AcpQuotaSnapshot = {
+      pools: [{
+        poolId: 'codex',
+        meters: [
+          { meterId: 'primary', usedPercent: 99.6, window: 'PT5H', resetsAt: '2026-12-14T12:00:00Z' },
+          { meterId: 'secondary', used: 996, limit: 1000, window: 'P7D', resetsAt: '2026-12-20T00:00:00Z' },
+        ],
+      }],
+      updatedAt: nowMs,
+    }
+    expect(effectiveMeterPercent(almostExhausted.pools[0]!.meters[0]!, nowMs)).toBe(99)
+    expect(effectiveMeterPercent(almostExhausted.pools[0]!.meters[1]!, nowMs)).toBe(99)
+    expect(summarizeQuotaAlert(almostExhausted, nowMs)).toMatchObject({
+      level: 'warning',
+      pillWarning: true,
+      highestPercent: 99,
+    })
+
     // Stale 100% meter whose reset time is already in the past does not raise a false exhausted alert.
     const expiredExhausted: AcpQuotaSnapshot = {
       pools: [{
@@ -129,6 +168,45 @@ describe('shared quota model and ACP protocol usage/quota extensions', () => {
       source: 'protocol',
     }
     expect(mergeQuotaSnapshots(merged, fullProtocol)).toEqual(fullProtocol)
+
+    // Incremental _meta updates never clobber or downgrade an authoritative protocol snapshot.
+    const staleMeta: AcpQuotaSnapshot = {
+      pools: [{ poolId: 'claude', label: 'Claude', meters: [{ meterId: 'five_hour', usedPercent: 90, window: 'PT5H' }] }],
+      updatedAt: 400,
+      source: 'meta',
+    }
+    expect(mergeQuotaSnapshots(fullProtocol, staleMeta)).toBe(fullProtocol)
+
+    // Incremental _meta updates merge into an existing probe snapshot without discarding sibling meters.
+    const fullProbe: AcpQuotaSnapshot = {
+      pools: [{
+        poolId: 'codex',
+        label: 'Codex (Pro)',
+        meters: [
+          { meterId: 'primary', usedPercent: 40, window: 'PT5H' },
+          { meterId: 'secondary', usedPercent: 12, window: 'P7D' },
+          { meterId: 'credits', label: 'Credits', remaining: 25, unit: 'credits' },
+        ],
+      }],
+      updatedAt: 350,
+      source: 'probe',
+    }
+    const partialMeta: AcpQuotaSnapshot = {
+      pools: [{
+        poolId: 'codex',
+        label: 'Codex (Pro)',
+        meters: [{ meterId: 'primary', usedPercent: 55, window: 'PT5H' }],
+      }],
+      updatedAt: 450,
+      source: 'meta',
+    }
+    const probeMerged = mergeQuotaSnapshots(fullProbe, partialMeta)
+    expect(probeMerged.source).toBe('probe')
+    expect(probeMerged.pools[0]?.meters).toEqual([
+      { meterId: 'primary', usedPercent: 55, window: 'PT5H' },
+      { meterId: 'secondary', usedPercent: 12, window: 'P7D' },
+      { meterId: 'credits', label: 'Credits', remaining: 25, unit: 'credits' },
+    ])
   })
 
   it('extracts context usage, cumulative session cost, and _meta from ACP usage_update', () => {
@@ -159,6 +237,23 @@ describe('shared quota model and ACP protocol usage/quota extensions', () => {
     expect(costs).toEqual([{ amount: 0.245, currency: 'USD' }])
     expect(metas).toHaveLength(1)
     expect(metas[0]?.['_claude/rateLimit']).toBeDefined()
+
+    // During session/load replay suppression, context & cumulative cost still restore,
+    // but historical _meta rate-limit frames are ignored so live account quota is not polluted.
+    normalizer.setReplaySuppression(true)
+    normalizer.handleUpdate({
+      sessionId: 'sess_1',
+      update: {
+        sessionUpdate: 'usage_update',
+        used: 8_000,
+        size: 200_000,
+        cost: { amount: 0.11, currency: 'USD' },
+        _meta: { '_claude/rateLimit': { rateLimitType: 'five_hour', utilization: 0.99, status: 'rejected' } },
+      },
+    })
+    expect(contexts).toHaveLength(2)
+    expect(costs).toHaveLength(2)
+    expect(metas).toHaveLength(1)
   })
 
   it('maps JSON-RPC -32003 quota exceeded errors to ACP_QUOTA_EXCEEDED', () => {

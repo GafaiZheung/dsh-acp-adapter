@@ -56,7 +56,7 @@ Override backend binary paths during Layer 4 probes with `ACP_SMOKE_CODEX_BIN`, 
 
 Built-in backends are defined through the SPI in `src/backends/` so protocol quirks stay out of `src/acp/` and `src/bridge.ts`:
 
-1. Create `src/backends/builtins/<id>.ts` exporting `<name>Descriptor` (`BackendDescriptor`) and `<name>Dialect` (`BackendDialect`), including `setup` metadata (`install`, `login`, `env`, `verify`, `docs`, `note`) and any `probeCandidates`, `companionFieldRule`, `normalizeSessionOptions`, `classifyError`, or `quirks`.
+1. Create `src/backends/builtins/<id>.ts` exporting `<name>Descriptor` (`BackendDescriptor`) and `<name>Dialect` (`BackendDialect`), including `setup` metadata (`install`, `login`, `env`, `verify`, `docs`, `note`) and any `probeCandidates`, `companionFieldRule`, `normalizeSessionOptions`, `classifyError`, `extractQuotaFromUsageMeta`, `probeQuota`, or `quirks`.
 2. Export and register both in `src/backends/builtins/index.ts`.
 3. Add light and dark icon assets in `src/client/assets/provider-icons.json` and update `ICON_KEYS` in `src/acp/presets.ts` if introducing a new icon key.
 4. Update `BUILTINS` in `scripts/setup.mjs` so `pnpm run doctor` checks the new CLI.

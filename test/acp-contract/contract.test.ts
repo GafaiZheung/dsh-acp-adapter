@@ -766,6 +766,7 @@ describe('Experimental ACP v2 protocol negotiation and background jobs', () => {
     const { client, initialize, acpSessionId, spawner } = await open(
       { FAKE_ACP_CAPS: JSON.stringify({ quota: {} }) },
       {
+        backendId: 'codex',
         onQuotaStatus: status => { quotaUpdates.push(status) },
         onSessionCost: cost => { costUpdates.push(cost) },
       },
@@ -788,5 +789,25 @@ describe('Experimental ACP v2 protocol negotiation and background jobs', () => {
       'session/new',
       'session/prompt',
     ])
+
+    // Subsequent usage_update._meta must not clobber or downgrade authoritative protocol quota.
+    const updatesBeforeMeta = quotaUpdates.length
+    const metaEvents = await consumePrompt(client, acpSessionId, { text: '/scenario quota-meta-ignored-when-protocol' })
+    expect(promptText(metaEvents)).toContain('meta-sent')
+    expect(client.quotaStatus?.source).toBe('protocol')
+    expect(client.quotaStatus?.pools[0]?.meters[0]?.usedPercent).toBe(67)
+    expect(quotaUpdates).toHaveLength(updatesBeforeMeta)
+  })
+
+  it('preserves ACP_QUOTA_EXCEEDED resetsAt hint even on backends with generic rate-limit classifyError rules', async () => {
+    const { client, acpSessionId } = await open(undefined, { backendId: 'claude-code' })
+    const events = await consumePrompt(client, acpSessionId, { text: '/scenario quota-exceeded' })
+    const errorEvent = events.find((e): e is Extract<AcpEvent, { type: 'error' }> => e.type === 'error')
+    expect(errorEvent).toMatchObject({
+      type: 'error',
+      code: 'ACP_QUOTA_EXCEEDED',
+      retryable: true,
+    })
+    expect(errorEvent?.hint).toContain('2026-12-14T18:00:00Z')
   })
 })

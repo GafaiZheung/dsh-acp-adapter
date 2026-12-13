@@ -325,6 +325,11 @@ export class AcpBridgeService implements AdapterBridge {
     for (const [id, readiness] of results) {
       const prevFingerprint = this.readiness.get(id)?.fingerprint
       this.readiness.set(id, readiness)
+      if ((prevFingerprint !== undefined && prevFingerprint !== readiness.fingerprint) || readiness.status === 'missing') {
+        this.agentVersions.delete(id)
+        this.quotaStatuses.delete(id)
+        this.lastQuotaProbeAt.delete(id)
+      }
       if (prevFingerprint !== undefined && prevFingerprint !== readiness.fingerprint) {
         void this.cache.invalidateBackend(id)
       }
@@ -366,7 +371,9 @@ export class AcpBridgeService implements AdapterBridge {
 
   /** Merge and broadcast an account quota snapshot for `backendId`. */
   recordQuotaStatus(backendId: string, snapshot: AcpQuotaSnapshot): AcpQuotaSnapshot {
-    const merged = mergeQuotaSnapshots(this.quotaStatuses.get(backendId), snapshot)
+    const previous = this.quotaStatuses.get(backendId)
+    const merged = mergeQuotaSnapshots(previous, snapshot)
+    if (merged === previous) return merged
     this.quotaStatuses.set(backendId, merged)
     for (const binding of this.bindings.values()) {
       if (binding.backend.id === backendId) {
@@ -387,21 +394,35 @@ export class AcpBridgeService implements AdapterBridge {
     if (this.disposed) return undefined
     const backend = this.backendById.get(backendId)
     if (backend === undefined) return undefined
-    const effectiveSignal = options?.signal === undefined
-      ? this.landingClient.signal
-      : AbortSignal.any([this.landingClient.signal, options.signal])
-    if (effectiveSignal.aborted) return this.quotaStatuses.get(backendId)
-
-    for (const binding of this.bindings.values()) {
-      if (binding.backend.id === backendId && binding.hasLiveClient) {
-        const liveQuota = await binding.refreshClientQuota(effectiveSignal)
-        if (liveQuota !== undefined) {
-          return this.recordQuotaStatus(backendId, liveQuota)
-        }
-      }
+    if (this.landingClient.signal.aborted || options?.signal?.aborted) {
+      return this.quotaStatuses.get(backendId)
     }
 
     const existing = this.quotaStatuses.get(backendId)
+    const lastProbe = this.lastQuotaProbeAt.get(backendId) ?? 0
+    if (options?.force !== true && Date.now() - lastProbe < QUOTA_PROBE_THROTTLE_MS) {
+      return existing
+    }
+
+    const effectiveSignal = options?.signal === undefined
+      ? this.landingClient.signal
+      : AbortSignal.any([this.landingClient.signal, options.signal])
+
+    for (const binding of this.bindings.values()) {
+      if (binding.backend.id === backendId && binding.supportsQuotaStatus) {
+        const liveQuota = await binding.refreshClientQuota(effectiveSignal)
+        if (!effectiveSignal.aborted) {
+          this.lastQuotaProbeAt.set(backendId, Date.now())
+        }
+        if (liveQuota !== undefined) {
+          return this.quotaStatuses.get(backendId) === liveQuota
+            ? liveQuota
+            : this.recordQuotaStatus(backendId, liveQuota)
+        }
+        break
+      }
+    }
+
     if (existing?.source === 'protocol' && options?.force !== true) {
       return existing
     }
@@ -416,40 +437,45 @@ export class AcpBridgeService implements AdapterBridge {
     if (dialect.probeQuota === undefined) {
       return existing
     }
-    const lastProbe = this.lastQuotaProbeAt.get(backendId) ?? 0
-    if (options?.force !== true && Date.now() - lastProbe < QUOTA_PROBE_THROTTLE_MS) {
-      return existing
-    }
-    const inFlight = this.quotaProbeInFlight.get(backendId)
-    if (inFlight !== undefined) return inFlight
 
-    const task = (async (): Promise<AcpQuotaSnapshot | undefined> => {
-      this.lastQuotaProbeAt.set(backendId, Date.now())
-      try {
-        const probed = await dialect.probeQuota!({
-          backendId: backend.id,
-          command: backend.command,
-          ...(readiness?.resolvedPath === undefined ? {} : { resolvedPath: readiness.resolvedPath }),
-          ...(this.agentVersions.get(backendId) === undefined ? {} : { version: this.agentVersions.get(backendId) }),
-          env: backend.env,
-          cwd: options?.cwd ?? process.cwd(),
-          spawner: this.delegatingSpawner,
-          signal: effectiveSignal,
-          logger: this.logger,
-        })
-        if (probed !== undefined && !this.disposed) {
-          return this.recordQuotaStatus(backendId, probed)
+    let task = this.quotaProbeInFlight.get(backendId)
+    if (task === undefined) {
+      const sharedSignal = this.landingClient.signal
+      const knownVersion = this.agentVersions.get(backendId)
+        ?? [...this.bindings.values()].find(b => b.backend.id === backendId && b.agentInfo?.version !== undefined)?.agentInfo?.version
+      task = (async (): Promise<AcpQuotaSnapshot | undefined> => {
+        try {
+          const probed = await dialect.probeQuota!({
+            backendId: backend.id,
+            command: backend.command,
+            ...(readiness?.resolvedPath === undefined ? {} : { resolvedPath: readiness.resolvedPath }),
+            ...(knownVersion === undefined ? {} : { version: knownVersion }),
+            env: backend.env,
+            cwd: options?.cwd ?? process.cwd(),
+            spawner: this.delegatingSpawner,
+            signal: sharedSignal,
+            logger: this.logger,
+          })
+          if (!sharedSignal.aborted && !this.disposed) {
+            this.lastQuotaProbeAt.set(backendId, Date.now())
+            if (probed !== undefined) {
+              return this.recordQuotaStatus(backendId, probed)
+            }
+          }
+          return this.quotaStatuses.get(backendId)
+        } catch (error) {
+          if (!sharedSignal.aborted && !this.disposed) {
+            this.lastQuotaProbeAt.set(backendId, Date.now())
+          }
+          this.logger.debug?.(`acp-bridge: quota probe failed for ${backendId}: ${message(error)}`)
+          return this.quotaStatuses.get(backendId)
+        } finally {
+          this.quotaProbeInFlight.delete(backendId)
         }
-        return this.quotaStatuses.get(backendId)
-      } catch (error) {
-        this.logger.debug?.(`acp-bridge: quota probe failed for ${backendId}: ${message(error)}`)
-        return this.quotaStatuses.get(backendId)
-      } finally {
-        this.quotaProbeInFlight.delete(backendId)
-      }
-    })()
-    this.quotaProbeInFlight.set(backendId, task)
-    return task
+      })()
+      this.quotaProbeInFlight.set(backendId, task)
+    }
+    return awaitWithAbort(task, options?.signal, () => this.quotaStatuses.get(backendId))
   }
 
   /** Format `/acp-usage` for the active ACP session or selected backends. */
@@ -716,6 +742,18 @@ export class AcpBridgeService implements AdapterBridge {
       if (this.started && (prevBackendsKey !== nextBackendsKey || shellPathChanged)) {
         for (const id of [...this.readiness.keys()]) {
           if (!this.backendById.has(id)) this.readiness.delete(id)
+        }
+        for (const id of [...this.agentVersions.keys()]) {
+          if (!this.backendById.has(id)) this.agentVersions.delete(id)
+        }
+        for (const id of [...this.quotaStatuses.keys()]) {
+          if (!this.backendById.has(id)) this.quotaStatuses.delete(id)
+        }
+        for (const id of [...this.lastQuotaProbeAt.keys()]) {
+          if (!this.backendById.has(id)) this.lastQuotaProbeAt.delete(id)
+        }
+        for (const id of [...this.authStatuses.keys()]) {
+          if (!this.backendById.has(id)) this.authStatuses.delete(id)
         }
         await this.refreshReadiness()
       }
@@ -1257,6 +1295,11 @@ export class AcpBridgeService implements AdapterBridge {
           this.logger.warn(`acp-bridge: backend ${backend.id} reports unauthenticated; ${backend.authHint ?? 'sign in with the backend CLI'}`)
         }
       },
+      onAgentInfo: info => {
+        if (info.version.trim() !== '') {
+          this.agentVersions.set(backend.id, info.version)
+        }
+      },
       onQuotaStatus: status => {
         this.recordQuotaStatus(backend.id, status)
       },
@@ -1573,6 +1616,35 @@ function unavailableSpawner(): AcpProcessSpawner {
       throw new BridgeError('ACP_DISPOSED', 'The host subprocess service is unavailable; ACP CLIs cannot be started')
     },
   }
+}
+
+function awaitWithAbort<T>(
+  promise: Promise<T>,
+  signal: AbortSignal | undefined,
+  onAbortValue: () => T,
+): Promise<T> {
+  if (signal === undefined) return promise
+  if (signal.aborted) return Promise.resolve(onAbortValue())
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      cleanup()
+      resolve(onAbortValue())
+    }
+    const cleanup = () => {
+      signal.removeEventListener('abort', onAbort)
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+    promise.then(
+      value => {
+        cleanup()
+        resolve(value)
+      },
+      error => {
+        cleanup()
+        reject(error)
+      },
+    )
+  })
 }
 
 function isAdmittedPromptSource(kind: string): boolean {

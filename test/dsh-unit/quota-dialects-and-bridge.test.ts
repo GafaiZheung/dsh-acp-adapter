@@ -1,4 +1,4 @@
-import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, mkdir, rm, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
@@ -11,12 +11,13 @@ import {
   supportsAntigravityUsageCli,
 } from '../../src/backends/builtins/antigravity-quota'
 import { extractClaudeUsageMeta } from '../../src/backends/builtins/claude-code'
-import { probeCodexLocalQuota } from '../../src/backends/builtins/codex-quota'
+import { parseCodexRateLimits, probeCodexLocalQuota } from '../../src/backends/builtins/codex-quota'
 import { extractOpencodeUsageMeta } from '../../src/backends/builtins/opencode'
 import { AcpBridgeService } from '../../src/bridge'
 import { registerAcpCommands } from '../../src/commands'
 import { AcpComposerService } from '../../src/composer'
 import { resolveConfig } from '../../src/config'
+import { formatMeterLabel } from '../../src/shared/quota-model'
 import { createFakeAgent } from './fixtures'
 
 describe('backend dialect quota extraction, local probes, and Host /acp-usage integration', () => {
@@ -294,5 +295,254 @@ describe('backend dialect quota extraction, local probes, and Host /acp-usage in
     } finally {
       await rm(dir, { recursive: true, force: true })
     }
+  })
+
+  it('handles Codex mtime ordering across >4 daily files, large trailing tool outputs, and has_credits=false', async () => {
+    expect(parseCodexRateLimits({
+      plan_type: 'plus',
+      primary: { used_percent: 30, window_minutes: 300 },
+      credits: { has_credits: false, unlimited: false, balance: '0' },
+    })?.pools[0]?.meters).toEqual([
+      { meterId: 'primary', usedPercent: 30, window: 'PT5H' },
+    ])
+
+    const dir = await mkdtemp(join(tmpdir(), 'codex-quota-edge-'))
+    try {
+      const dayDir = join(dir, 'sessions', '2026', '12', '13')
+      await mkdir(dayDir, { recursive: true })
+      const olderTime = new Date('2026-12-13T10:00:00Z')
+      const newerTime = new Date('2026-12-13T15:00:00Z')
+
+      // Four newer-named files with older mtime.
+      for (const idx of [2, 3, 4, 5]) {
+        const file = join(dayDir, `rollout-2026-12-13T1${String(idx)}-00-00.jsonl`)
+        await writeFile(file, `${JSON.stringify({
+          type: 'event_msg',
+          payload: { type: 'token_count', rate_limits: { primary: { used_percent: 11, window_minutes: 300 } } },
+        })}\n`, 'utf8')
+        await utimes(file, olderTime, olderTime)
+      }
+
+      // An earlier-named long-running session updated most recently, with >64 KiB of trailing tool output.
+      const activeFile = join(dayDir, 'rollout-2026-12-13T09-00-00.jsonl')
+      const tokenEvent = `${JSON.stringify({
+        type: 'event_msg',
+        payload: { type: 'token_count', rate_limits: { primary: { used_percent: 77, window_minutes: 300 } } },
+      })}\n`
+      const largeTrailingToolOutput = `${JSON.stringify({ type: 'tool_output', content: 'z'.repeat(90_000) })}\n`
+      await writeFile(activeFile, tokenEvent + largeTrailingToolOutput, 'utf8')
+      await utimes(activeFile, newerTime, newerTime)
+
+      const dummySpawner: AcpProcessSpawner = {
+        resolveExecutable: async cmd => cmd,
+        spawn: () => { throw new Error('codex probe must not spawn a process') },
+      }
+      const snapshot = await probeCodexLocalQuota({
+        backendId: 'codex',
+        command: 'codex-acp',
+        env: { CODEX_HOME: dir },
+        cwd: dir,
+        spawner: dummySpawner,
+        signal: new AbortController().signal,
+      })
+      expect(snapshot?.pools[0]?.meters[0]?.usedPercent).toBe(77)
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('drains delayed Antigravity stdout after handle.done, absorbs stdin EPIPE, and parses camelCase fields', async () => {
+    const camelPayload = JSON.stringify({
+      groups: [{
+        name: 'Gemini Models',
+        buckets: [{ id: 'gemini-5h', window: '5 hours', remainingFraction: 0.25, resetTime: '2026-12-14T18:00:00Z' }],
+      }],
+    })
+    expect(parseAntigravityUsageJson(camelPayload, 42)?.pools[0]?.meters[0]).toMatchObject({
+      meterId: 'gemini-5h',
+      usedPercent: 75,
+      resetsAt: '2026-12-14T18:00:00.000Z',
+    })
+
+    const fakeSpawner: AcpProcessSpawner = {
+      resolveExecutable: async () => '/usr/local/bin/agy',
+      spawn: (): AcpProcessHandle => {
+        const stdin = new PassThrough()
+        const stdout = new PassThrough()
+        // Simulate stdin EPIPE and delayed macrotask stdout delivery after process exit.
+        queueMicrotask(() => {
+          stdin.emit('error', Object.assign(new Error('write EPIPE'), { code: 'EPIPE' }))
+        })
+        setTimeout(() => {
+          stdout.write(camelPayload)
+          stdout.end()
+        }, 25)
+        return {
+          stdin,
+          stdout,
+          done: Promise.resolve({ exitCode: 0, signal: null }),
+          readStderrTail: () => '',
+          terminate: () => {},
+          waitForExit: async () => true,
+        }
+      },
+    }
+
+    const probed = await probeAntigravityQuota({
+      backendId: 'antigravity',
+      command: 'agy',
+      version: '1.5.24',
+      env: {},
+      cwd: '/tmp',
+      spawner: fakeSpawner,
+      signal: new AbortController().signal,
+    })
+    expect(probed?.pools[0]?.meters[0]?.usedPercent).toBe(75)
+  })
+
+  it('distinguishes Claude model-scoped 7d meters and validates OpenCode _meta pools cleanly', () => {
+    const claudeMulti = extractClaudeUsageMeta({
+      '_claude/rateLimit': {
+        seven_day: { utilization: 0.3, status: 'allowed' },
+        seven_day_sonnet: { utilization: 0.85, status: 'allowed_warning' },
+        seven_day_opus: { utilization: 0.92, status: 'allowed_warning' },
+      },
+    }, 100)
+    expect(claudeMulti?.pools[0]?.meters.map(m => formatMeterLabel(m))).toEqual([
+      '7d',
+      'Sonnet 7d',
+      'Opus 7d',
+    ])
+
+    const opencodeValidated = extractOpencodeUsageMeta({
+      opencode: {
+        pools: [
+          { poolId: '   ', meters: [{ meterId: 'bad', usedPercent: 50 }] },
+          {
+            poolId: 'go',
+            label: 'OpenCode Go',
+            meters: [
+              { meterId: '   ', usedPercent: 50 },
+              { meterId: 'monthly', used: 12, limit: 50, unit: 'USD', usedPercent: 1500, status: 'warning' },
+            ],
+          },
+        ],
+      },
+    }, 200)
+    expect(opencodeValidated?.pools).toEqual([{
+      poolId: 'go',
+      label: 'OpenCode Go',
+      meters: [{
+        meterId: 'monthly',
+        used: 12,
+        limit: 50,
+        unit: 'USD',
+        usedPercent: 1000,
+        status: 'warning',
+      }],
+    }])
+  })
+
+  it('isolates caller aborts on shared quota probes and syncs/invalidates agentVersions for Antigravity', async () => {
+    const spawnSpy = vi.fn()
+    let resolveProbeWrite!: () => void
+    let releaseFirstSpawn!: () => void
+    const firstSpawnStarted = new Promise<void>(resolve => { resolveProbeWrite = resolve })
+    const allowFirstSpawnExit = new Promise<void>(resolve => { releaseFirstSpawn = resolve })
+    let resolvedBin = '/opt/agy-v1/agy'
+    let spawnCount = 0
+
+    const fakeAgent = createFakeAgent({ sessionId: 'sess_agy', agentPreset: 'acp-antigravity', provider: 'acp', model: 'antigravity', cwd: '/tmp' })
+
+    const fakeCtx = {
+      logger: { debug: () => {}, warn: () => {}, error: () => {} },
+      effect: (fn: () => () => void) => fn(),
+      inject: (_deps: unknown, cb: (c: unknown) => void) => cb(fakeCtx),
+      get: (name: string) => {
+        if (name === 'agents') {
+          return {
+            list: () => [fakeAgent.agent],
+            get: (id: unknown) => (String(id) === 'sess_agy' ? fakeAgent.agent : undefined),
+          }
+        }
+        if (name === 'subprocess') {
+          return {
+            resolveExecutable: async () => resolvedBin,
+            spawn: (spec: { argv: readonly string[] }) => {
+              spawnSpy(spec.argv)
+              spawnCount += 1
+              const stdin = new PassThrough()
+              const stdout = new PassThrough()
+              const done = (async () => {
+                resolveProbeWrite()
+                await allowFirstSpawnExit
+                stdout.write(JSON.stringify({
+                  groups: [{ name: 'Gemini', buckets: [{ id: 'gemini-5h', window: '5 hours', remaining_fraction: 0.6 }] }],
+                }))
+                stdout.end()
+                return { exitCode: 0, signal: null }
+              })()
+              return {
+                stdin,
+                stdout,
+                collected: {},
+                done,
+                terminate: () => {},
+                waitForExit: async () => true,
+              }
+            },
+          }
+        }
+        return undefined
+      },
+    } as unknown as Context
+
+    const resolved = resolveConfig({
+      includeBuiltins: false,
+      registerPresets: false,
+      backends: {
+        antigravity: {
+          command: 'agy',
+          label: 'Antigravity',
+          dialect: 'antigravity',
+        },
+      },
+    })
+    const bridge = new AcpBridgeService(fakeCtx, resolved)
+    await bridge.start()
+
+    // Caller A starts a shared probe and aborts; caller B still receives the completed probe result.
+    const callerA = new AbortController()
+    const callerB = new AbortController()
+    const pA = bridge.refreshQuota('antigravity', { force: true, signal: callerA.signal })
+    const pB = bridge.refreshQuota('antigravity', { force: true, signal: callerB.signal })
+    await firstSpawnStarted
+    callerA.abort()
+    const resA = await pA
+    expect(resA).toBeUndefined()
+    releaseFirstSpawn()
+    const resB = await pB
+    expect(spawnCount).toBe(1)
+    expect(resB?.pools[0]?.meters[0]?.usedPercent).toBe(40)
+
+    // When a binding observes agentInfo < 1.5.22 (via normal session handshake), Antigravity skips spawning.
+    const binding = await bridge.ensureAttached(fakeAgent.agent.session.id, resolved.backends[0]!)
+    expect(binding).toBeDefined()
+    ;(binding as unknown as { lastAgentInfo: { name: string; version: string } }).lastAgentInfo = { name: 'agy', version: '1.5.17' }
+    const skipped = await bridge.refreshQuota('antigravity', { force: true })
+    expect(spawnCount).toBe(1)
+    expect(skipped?.note).toContain('v1.5.22+')
+
+    // Changing working directory clears stale sessionCost along with acpSessionId.
+    ;(binding as unknown as { sessionCostValue: { amount: number; currency: string } }).sessionCostValue = { amount: 0.42, currency: 'USD' }
+    expect(binding?.sessionCost).toEqual({ amount: 0.42, currency: 'USD' })
+    await binding?.syncWorkingDirectory('/var/tmp')
+    expect(binding?.sessionCost).toBeUndefined()
+
+    // Upgrading binary path/fingerprint clears stale cached quota and version state on refreshReadiness().
+    resolvedBin = '/opt/agy-v2/agy'
+    await bridge.refreshReadiness()
+    expect(bridge.quotaFor('antigravity')).toBeUndefined()
+    await bridge.dispose()
   })
 })

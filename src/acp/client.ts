@@ -276,7 +276,10 @@ export class StdioAcpClient implements AcpClient {
       onUsageMeta: (_sessionId, meta) => {
         const extracted = this.resolvedDialect.extractQuotaFromUsageMeta?.(meta)
         if (extracted !== undefined) {
-          this.acceptQuotaSnapshot(mergeQuotaSnapshots(this.quotaStatusValue, extracted), 'meta')
+          const merged = mergeQuotaSnapshots(this.quotaStatusValue, extracted)
+          if (merged !== this.quotaStatusValue) {
+            this.acceptQuotaSnapshot(merged, 'meta')
+          }
         }
       },
       onMode: mode => this.optionManager.setModeFromUpdate(mode),
@@ -1202,7 +1205,13 @@ export class StdioAcpClient implements AcpClient {
     } catch (error) {
       const acpError = isAcpError(error) ? error : new AcpError('ACP_PROTOCOL_ERROR', `${this.label}: malformed prompt response: ${errorMessage(error)}`)
       ctx.tracker.settleAll('failed', acpError.message)
-      ctx.queue.push({ type: 'error', code: acpError.code, message: acpError.message })
+      ctx.queue.push({
+        type: 'error',
+        code: acpError.code,
+        message: acpError.message,
+        ...(acpError.hint === undefined ? {} : { hint: acpError.hint }),
+        retryable: acpError.recoverable,
+      })
       this.finishPrompt(ctx)
     }
   }
@@ -1241,7 +1250,13 @@ export class StdioAcpClient implements AcpClient {
     } catch (error) {
       const acpError = isAcpError(error) ? error : new AcpError('ACP_PROTOCOL_ERROR', `${this.label}: malformed prompt response: ${errorMessage(error)}`)
       ctx.tracker.settleAll('failed', acpError.message)
-      ctx.queue.push({ type: 'error', code: acpError.code, message: acpError.message })
+      ctx.queue.push({
+        type: 'error',
+        code: acpError.code,
+        message: acpError.message,
+        ...(acpError.hint === undefined ? {} : { hint: acpError.hint }),
+        retryable: acpError.recoverable,
+      })
       this.finishPrompt(ctx)
     }
   }
@@ -1340,7 +1355,13 @@ export class StdioAcpClient implements AcpClient {
     const acpError = ctx.timeoutError ?? this.mapRpcError(error, 'prompt')
     try {
       ctx.tracker.settleAll(isAbortError(error) ? 'cancelled' : 'failed', acpError.message)
-      ctx.queue.push({ type: 'error', code: acpError.code, message: acpError.message })
+      ctx.queue.push({
+        type: 'error',
+        code: acpError.code,
+        message: acpError.message,
+        ...(acpError.hint === undefined ? {} : { hint: acpError.hint }),
+        retryable: acpError.recoverable,
+      })
     } finally {
       this.finishPrompt(ctx)
     }
@@ -1628,11 +1649,14 @@ export class StdioAcpClient implements AcpClient {
         message: error.message,
         ...(stderrTail === '' ? {} : { stderrTail }),
       })
+      const effectiveHint = base.code === 'ACP_QUOTA_EXCEEDED' && base.hint !== undefined
+        ? base.hint
+        : classified?.hint
       const failure = classified === undefined
         ? base
         : new AcpError(
             base.code,
-            classified.hint !== undefined && !base.message.includes(classified.hint)
+            classified.hint !== undefined && base.code !== 'ACP_QUOTA_EXCEEDED' && !base.message.includes(classified.hint)
               ? `${base.message} — ${classified.hint}`
               : base.message,
             {
@@ -1640,7 +1664,7 @@ export class StdioAcpClient implements AcpClient {
               ...(base.jsonRpcCode === undefined ? {} : { jsonRpcCode: base.jsonRpcCode }),
               ...(base.stderrTail === undefined ? {} : { stderrTail: base.stderrTail }),
               ...(base.data === undefined ? {} : { data: base.data }),
-              ...(classified.hint === undefined ? {} : { hint: classified.hint }),
+              ...(effectiveHint === undefined ? {} : { hint: effectiveHint }),
               cause: error,
             },
           )

@@ -164,7 +164,9 @@ export function createStatusDock(
       summaryText = tr('acpDockCancelling', 'Cancelling {label} turn…').replace('{label}', snap.route.label)
     } else if (showQuotaAlert && quotaAlert.headline !== undefined) {
       const headline = quotaAlert.headline
-      const meterDisplay = headline.poolLabel !== undefined && !headline.meterLabel.toLowerCase().includes(headline.poolLabel.toLowerCase())
+      const multiPool = (session?.quota?.pools.length ?? 0) > 1
+      const meterDisplay = multiPool && headline.poolLabel !== undefined
+        && !headline.meterLabel.toLowerCase().includes(headline.poolLabel.toLowerCase())
         ? `${headline.poolLabel} · ${headline.meterLabel}`
         : headline.meterLabel
       if (quotaAlert.level === 'exhausted') {
@@ -179,11 +181,16 @@ export function createStatusDock(
         actions.push(renderActionButton('refresh-quota', 'refresh_quota', tr('acpActionRefreshQuota', 'Refresh usage'), () => { void store.runAction('refresh_quota') }, 'outline'))
       } else {
         tone = 'warn'
-        summaryText = trp('acpDockQuotaWarning', '{label} plan usage at {percent}% ({meter})', {
-          label: snap.route.label,
-          percent: headline.usedPercent ?? 85,
-          meter: meterDisplay,
-        })
+        summaryText = headline.usedPercent !== undefined
+          ? trp('acpDockQuotaWarning', '{label} plan usage at {percent}% ({meter})', {
+            label: snap.route.label,
+            percent: headline.usedPercent,
+            meter: meterDisplay,
+          })
+          : trp('acpDockQuotaWarningNoPercent', '{label} plan usage nearing limit ({meter})', {
+            label: snap.route.label,
+            meter: meterDisplay,
+          })
         if (headline.resetsIn !== undefined) {
           detailText = trp('acpQuotaResetsIn', 'resets in {time}', { time: headline.resetsIn })
         }

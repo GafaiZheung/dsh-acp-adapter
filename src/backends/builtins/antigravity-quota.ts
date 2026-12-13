@@ -61,18 +61,22 @@ function parseBucketMeter(raw: unknown, fallbackIndex: number): AcpQuotaMeter | 
     : undefined
 
   let usedPercent: number | undefined
-  if (typeof rec['usedPercent'] === 'number' && Number.isFinite(rec['usedPercent'])) {
-    usedPercent = Math.max(0, Math.min(100, rec['usedPercent']))
-  } else if (typeof rec['used_fraction'] === 'number' && Number.isFinite(rec['used_fraction'])) {
-    usedPercent = Math.max(0, Math.min(100, rec['used_fraction'] * 100))
-  } else if (typeof rec['remaining_fraction'] === 'number' && Number.isFinite(rec['remaining_fraction'])) {
-    const rem = Math.max(0, Math.min(1, rec['remaining_fraction']))
+  const rawUsedPercent = rec['usedPercent'] ?? rec['used_percent']
+  const rawUsedFraction = rec['used_fraction'] ?? rec['usedFraction']
+  const rawRemainingFraction = rec['remaining_fraction'] ?? rec['remainingFraction']
+  const rawRemainingPercent = rec['remaining_percent'] ?? rec['remainingPercent']
+  if (typeof rawUsedPercent === 'number' && Number.isFinite(rawUsedPercent)) {
+    usedPercent = Math.max(0, Math.min(100, rawUsedPercent))
+  } else if (typeof rawUsedFraction === 'number' && Number.isFinite(rawUsedFraction)) {
+    usedPercent = Math.max(0, Math.min(100, rawUsedFraction * 100))
+  } else if (typeof rawRemainingFraction === 'number' && Number.isFinite(rawRemainingFraction)) {
+    const rem = Math.max(0, Math.min(1, rawRemainingFraction))
     usedPercent = (1 - rem) * 100
-  } else if (typeof rec['remaining_percent'] === 'number' && Number.isFinite(rec['remaining_percent'])) {
-    usedPercent = Math.max(0, Math.min(100, 100 - rec['remaining_percent']))
+  } else if (typeof rawRemainingPercent === 'number' && Number.isFinite(rawRemainingPercent)) {
+    usedPercent = Math.max(0, Math.min(100, 100 - rawRemainingPercent))
   }
 
-  const resetsAt = normalizeResetTimestamp(rec['reset_time'] ?? rec['resets_at'] ?? rec['resetsAt'])
+  const resetsAt = normalizeResetTimestamp(rec['reset_time'] ?? rec['resetTime'] ?? rec['resets_at'] ?? rec['resetsAt'])
   if (usedPercent === undefined && resetsAt === undefined) return undefined
   return {
     meterId,
@@ -191,6 +195,12 @@ export async function probeAntigravityQuota(context: QuotaProbeContext): Promise
       },
       signal,
     })
+    handle.stdin.on('error', () => {
+      /* ignore EPIPE when the child exits before stdin closes */
+    })
+    handle.stdout.on('error', (error: Error) => {
+      context.logger?.debug(`antigravity quota stdout error: ${error.message}`)
+    })
     try {
       handle.stdin.end()
     } catch {
@@ -198,6 +208,21 @@ export async function probeAntigravityQuota(context: QuotaProbeContext): Promise
     }
     const chunks: Buffer[] = []
     let totalBytes = 0
+    const stdoutEnded = new Promise<void>((resolve) => {
+      const finish = () => {
+        handle.stdout.removeListener('end', finish)
+        handle.stdout.removeListener('close', finish)
+        handle.stdout.removeListener('error', finish)
+        resolve()
+      }
+      if (handle.stdout.readableEnded || handle.stdout.destroyed) {
+        resolve()
+        return
+      }
+      handle.stdout.once('end', finish)
+      handle.stdout.once('close', finish)
+      handle.stdout.once('error', finish)
+    })
     handle.stdout.on('data', (chunk: Buffer | string) => {
       if (totalBytes >= MAX_USAGE_STDOUT_BYTES) return
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, 'utf8')
@@ -207,14 +232,30 @@ export async function probeAntigravityQuota(context: QuotaProbeContext): Promise
     })
     const onAbort = () => { handle.terminate() }
     signal.addEventListener('abort', onAbort, { once: true })
+    if (signal.aborted) onAbort()
     let exitCode: number | null = null
     try {
       const outcome = await handle.done
       exitCode = outcome.exitCode
+      if (!signal.aborted) {
+        let drainTimer: ReturnType<typeof setTimeout> | undefined
+        await Promise.race([
+          stdoutEnded,
+          new Promise<void>((resolve) => {
+            drainTimer = setTimeout(resolve, 500)
+            drainTimer.unref?.()
+          }),
+        ]).finally(() => {
+          if (drainTimer !== undefined) clearTimeout(drainTimer)
+        })
+      }
     } finally {
       signal.removeEventListener('abort', onAbort)
       handle.terminate()
-      await handle.waitForExit().catch(() => false)
+      const exitWait = new AbortController()
+      const exitTimer = setTimeout(() => exitWait.abort(), 2_000)
+      exitTimer.unref?.()
+      await handle.waitForExit(exitWait.signal).catch(() => false).finally(() => clearTimeout(exitTimer))
     }
 
     const stdout = Buffer.concat(chunks).toString('utf8')

@@ -396,6 +396,38 @@ describe('AcpStatusDock, AcpHeaderPill, and simultaneous model+effort selection'
     const dock100 = Dock({ sessionId: 's1', store }) as FakeElement
     expect(dock100.props['data-acp-dock-tone']).toBe('error')
     expect(JSON.stringify(dock100)).toContain('Refresh usage')
+    expect(JSON.stringify(dock100)).toContain('(5h)')
+    expect(JSON.stringify(dock100)).not.toContain('Codex · 5h')
+
+    // Warning status without a reported percentage uses percent-less warning copy instead of fabricating 85%.
+    stateful.reset()
+    snapshot = {
+      ...snapshot,
+      route: { backend: 'claude-code', label: 'Claude Code' },
+      sessionState: {
+        ...(snapshot['sessionState'] as Record<string, unknown>),
+        quota: {
+          updatedAt: Date.now(),
+          pools: [{
+            poolId: 'claude',
+            label: 'Claude',
+            meters: [
+              { meterId: 'seven_day_sonnet', window: 'P7D', status: 'warning', resetsAt: futureReset },
+              { meterId: 'seven_day_opus', window: 'P7D', usedPercent: 40, resetsAt: futureReset },
+            ],
+          }],
+        },
+      },
+    }
+    const dockNoPct = Dock({ sessionId: 's1', store }) as FakeElement
+    expect(dockNoPct.props['data-acp-dock-tone']).toBe('warn')
+    expect(JSON.stringify(dockNoPct)).toContain('nearing limit (Sonnet 7d)')
+    expect(JSON.stringify(dockNoPct)).not.toContain('85%')
+
+    const pillClaude = Pill({ sessionId: 's1', store }) as FakeElement
+    const claudeItems = pillClaude.props['items'] as Array<Record<string, unknown>>
+    expect(claudeItems.some(i => typeof i['text'] === 'string' && i['text'].includes('Sonnet 7d'))).toBe(true)
+    expect(claudeItems.some(i => typeof i['text'] === 'string' && i['text'].includes('Opus 7d: 40%'))).toBe(true)
   })
 
   it('keeps en/zh locale dictionaries in full key parity', () => {

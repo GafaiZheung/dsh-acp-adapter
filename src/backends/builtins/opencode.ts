@@ -23,25 +23,38 @@ export function extractOpencodeUsageMeta(
     const pools: AcpQuotaPool[] = []
     for (const rawPool of candidate['pools']) {
       const poolRec = asRecord(rawPool)
-      if (poolRec === undefined || typeof poolRec['poolId'] !== 'string' || !Array.isArray(poolRec['meters'])) continue
+      const poolId = typeof poolRec?.['poolId'] === 'string' ? poolRec['poolId'].trim() : ''
+      if (poolRec === undefined || poolId === '' || !Array.isArray(poolRec['meters'])) continue
       const meters: AcpQuotaMeter[] = []
       for (const rawMeter of poolRec['meters']) {
         const m = asRecord(rawMeter)
-        if (m === undefined || typeof m['meterId'] !== 'string') continue
-        const pct = typeof m['usedPercent'] === 'number' && Number.isFinite(m['usedPercent']) ? m['usedPercent'] : undefined
+        const meterId = typeof m?.['meterId'] === 'string' ? m['meterId'].trim() : ''
+        if (m === undefined || meterId === '') continue
+        const rawPct = m['usedPercent'] ?? m['used_percent']
+        const pct = typeof rawPct === 'number' && Number.isFinite(rawPct)
+          ? Math.max(0, Math.min(1000, rawPct))
+          : undefined
+        const used = typeof m['used'] === 'number' && Number.isFinite(m['used']) ? m['used'] : undefined
+        const limit = typeof m['limit'] === 'number' && Number.isFinite(m['limit']) ? m['limit'] : undefined
+        const remaining = typeof m['remaining'] === 'number' && Number.isFinite(m['remaining']) ? m['remaining'] : undefined
         const resetsAt = normalizeResetTimestamp(m['resetsAt'] ?? m['resets_at'])
         meters.push({
-          meterId: m['meterId'],
-          ...(typeof m['label'] === 'string' ? { label: m['label'] } : {}),
+          meterId,
+          ...(typeof m['label'] === 'string' && m['label'].trim() !== '' ? { label: m['label'].trim() } : {}),
           ...(pct === undefined ? {} : { usedPercent: pct }),
-          ...(typeof m['window'] === 'string' ? { window: m['window'] } : {}),
+          ...(used === undefined ? {} : { used }),
+          ...(limit === undefined ? {} : { limit }),
+          ...(remaining === undefined ? {} : { remaining }),
+          ...(typeof m['unit'] === 'string' && m['unit'].trim() !== '' ? { unit: m['unit'].trim() } : {}),
+          ...(typeof m['window'] === 'string' && m['window'].trim() !== '' ? { window: m['window'].trim() } : {}),
           ...(resetsAt === undefined ? {} : { resetsAt }),
+          ...(typeof m['status'] === 'string' && m['status'].trim() !== '' ? { status: m['status'].trim() } : {}),
         })
       }
       if (meters.length > 0) {
         pools.push({
-          poolId: poolRec['poolId'],
-          ...(typeof poolRec['label'] === 'string' ? { label: poolRec['label'] } : {}),
+          poolId,
+          ...(typeof poolRec['label'] === 'string' && poolRec['label'].trim() !== '' ? { label: poolRec['label'].trim() } : {}),
           meters,
         })
       }
@@ -60,7 +73,9 @@ export function extractOpencodeUsageMeta(
     const entry = asRecord(candidate[key])
     if (entry === undefined) continue
     const rawPct = entry['usedPercent'] ?? entry['used_percent']
-    const usedPercent = typeof rawPct === 'number' && Number.isFinite(rawPct) ? rawPct : undefined
+    const usedPercent = typeof rawPct === 'number' && Number.isFinite(rawPct)
+      ? Math.max(0, Math.min(1000, rawPct))
+      : undefined
     const resetsAt = normalizeResetTimestamp(entry['resetsAt'] ?? entry['resets_at'])
     if (usedPercent !== undefined || resetsAt !== undefined) {
       meters.push({

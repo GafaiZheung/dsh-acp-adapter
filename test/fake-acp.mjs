@@ -701,6 +701,29 @@ const scenarios = {
     h.text('quota-and-cost-ok')
     h.finish('end_turn')
   },
+
+  async 'quota-meta-ignored-when-protocol'(h) {
+    sendUpdate({
+      sessionUpdate: 'usage_update',
+      used: 19_000,
+      size: 200_000,
+      _meta: {
+        rate_limits: {
+          primary: { used_percent: 99, window_minutes: 300 },
+        },
+      },
+    })
+    h.text('meta-sent')
+    h.finish('end_turn')
+  },
+
+  async 'quota-exceeded'(h) {
+    h.fail(-32003, 'rate limit exceeded', {
+      poolId: 'claude',
+      meterId: 'five_hour',
+      resetsAt: '2026-12-14T18:00:00Z',
+    })
+  },
 }
 
 async function runPrompt(promptId, textValue, prompt) {
@@ -733,6 +756,13 @@ async function runPrompt(promptId, textValue, prompt) {
     state.activePrompt = null
   }
 
+  const fail = (code, message, data) => {
+    if (finished) return
+    finished = true
+    respondError(promptId, code, message, data)
+    state.activePrompt = null
+  }
+
   const helper = {
     prompt,
     text,
@@ -741,6 +771,7 @@ async function runPrompt(promptId, textValue, prompt) {
     toolUpdate,
     marker,
     finish,
+    fail,
     isCancelled,
     waitCancelled,
     delay,

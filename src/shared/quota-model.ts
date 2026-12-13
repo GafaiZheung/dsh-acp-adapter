@@ -91,19 +91,127 @@ export function isQuotaMeterExpired(meter: AcpQuotaMeter, nowMs = Date.now()): b
   return Number.isFinite(resetMs) && resetMs <= nowMs
 }
 
-/** Effective consumed percentage (0..100+) for a meter, accounting for expired reset windows. */
-export function effectiveMeterPercent(meter: AcpQuotaMeter, nowMs = Date.now()): number | undefined {
+/** Raw (unrounded) consumed percentage for a meter, accounting for expired reset windows. */
+function rawMeterPercent(meter: AcpQuotaMeter, nowMs: number): number | undefined {
   if (isQuotaMeterExpired(meter, nowMs)) return 0
   if (typeof meter.usedPercent === 'number' && Number.isFinite(meter.usedPercent)) {
-    return Math.max(0, Math.round(meter.usedPercent))
+    return Math.max(0, meter.usedPercent)
   }
   if (typeof meter.used === 'number' && typeof meter.limit === 'number' && Number.isFinite(meter.used) && meter.limit > 0) {
-    return Math.max(0, Math.round((meter.used / meter.limit) * 100))
+    return Math.max(0, (meter.used / meter.limit) * 100)
   }
   if (typeof meter.remaining === 'number' && typeof meter.limit === 'number' && Number.isFinite(meter.remaining) && meter.limit > 0) {
-    return Math.max(0, Math.round(((meter.limit - meter.remaining) / meter.limit) * 100))
+    return Math.max(0, ((meter.limit - meter.remaining) / meter.limit) * 100)
   }
   return undefined
+}
+
+/** Effective consumed percentage (0..100+) for a meter, accounting for expired reset windows. */
+export function effectiveMeterPercent(meter: AcpQuotaMeter, nowMs = Date.now()): number | undefined {
+  const raw = rawMeterPercent(meter, nowMs)
+  if (raw === undefined) return undefined
+  // Avoid rounding 99.5%–99.9% up to 100% before the allowance is genuinely exhausted.
+  return raw < 100 ? Math.min(99, Math.round(raw)) : Math.round(raw)
+}
+
+/** Effective remaining percentage (0..100) for a meter, accounting for expired reset windows. */
+export function effectiveRemainingPercent(meter: AcpQuotaMeter, nowMs = Date.now()): number | undefined {
+  const used = effectiveMeterPercent(meter, nowMs)
+  if (used === undefined) return undefined
+  return Math.max(0, Math.min(100, 100 - used))
+}
+
+export type QuotaWindowDescriptor =
+  | { readonly kind: 'custom'; readonly label: string }
+  | { readonly kind: 'weekly' }
+  | { readonly kind: 'daily' }
+  | { readonly kind: 'monthly' }
+  | { readonly kind: 'hours'; readonly count: number }
+  | { readonly kind: 'days'; readonly count: number }
+  | { readonly kind: 'minutes'; readonly count: number }
+  | { readonly kind: 'credits' }
+  | { readonly kind: 'extra' }
+  | { readonly kind: 'model_weekly'; readonly model: string }
+  | { readonly kind: 'primary' }
+  | { readonly kind: 'secondary' }
+
+/** Structured window classification for localized UI headings (e.g. `Weekly limit`, `5h limit`). */
+export function describeQuotaWindow(meter: Pick<AcpQuotaMeter, 'meterId' | 'label' | 'window'>): QuotaWindowDescriptor {
+  if (meter.label !== undefined && meter.label.trim() !== '') {
+    return { kind: 'custom', label: meter.label.trim() }
+  }
+  const idLower = meter.meterId.trim().toLowerCase()
+  if (idLower === 'seven_day_opus') return { kind: 'model_weekly', model: 'Opus' }
+  if (idLower === 'seven_day_sonnet') return { kind: 'model_weekly', model: 'Sonnet' }
+  if (idLower === 'credits' || idLower === 'balance') return { kind: 'credits' }
+  if (idLower === 'overage') return { kind: 'extra' }
+
+  const rawWin = meter.window?.trim()
+  if (rawWin !== undefined && rawWin !== '') {
+    const winLower = rawWin.toLowerCase()
+    if (winLower === 'p7d' || winLower === 'p1w' || winLower === '7 days' || winLower === '7d' || winLower === 'weekly' || winLower === 'seven_day') {
+      return { kind: 'weekly' }
+    }
+    if (winLower === 'pt24h' || winLower === 'p1d' || winLower === '24h' || winLower === 'daily') {
+      return { kind: 'daily' }
+    }
+    if (winLower === 'p30d' || winLower === 'p1m' || winLower === '30d' || winLower === 'monthly') {
+      return { kind: 'monthly' }
+    }
+    if (winLower === 'pt5h' || winLower === '5 hours' || winLower === '5h' || winLower === 'five_hour') {
+      return { kind: 'hours', count: 5 }
+    }
+    const isoHours = /^PT(\d+)H$/iu.exec(rawWin)
+    if (isoHours !== null) return { kind: 'hours', count: Number(isoHours[1]) }
+    const isoDays = /^P(\d+)D$/iu.exec(rawWin)
+    if (isoDays !== null) {
+      const days = Number(isoDays[1])
+      if (days === 7) return { kind: 'weekly' }
+      if (days === 1) return { kind: 'daily' }
+      return { kind: 'days', count: days }
+    }
+    const isoMins = /^PT(\d+)M$/iu.exec(rawWin)
+    if (isoMins !== null) {
+      const mins = Number(isoMins[1])
+      if (mins === 10080) return { kind: 'weekly' }
+      if (mins === 1440) return { kind: 'daily' }
+      if (mins % 60 === 0) return { kind: 'hours', count: mins / 60 }
+      return { kind: 'minutes', count: mins }
+    }
+    const plainHours = /^(\d+)\s*(?:h|hr|hrs|hour|hours)$/iu.exec(rawWin)
+    if (plainHours !== null) return { kind: 'hours', count: Number(plainHours[1]) }
+    const plainDays = /^(\d+)\s*(?:d|day|days)$/iu.exec(rawWin)
+    if (plainDays !== null) {
+      const days = Number(plainDays[1])
+      return days === 7 ? { kind: 'weekly' } : { kind: 'days', count: days }
+    }
+    return { kind: 'custom', label: rawWin }
+  }
+
+  if (idLower === 'five_hour' || idLower.endsWith('-5h') || idLower.endsWith('_5h')) return { kind: 'hours', count: 5 }
+  if (idLower === 'seven_day' || idLower === 'weekly' || idLower.endsWith('-weekly') || idLower.endsWith('_weekly') || idLower.endsWith('-7d')) {
+    return { kind: 'weekly' }
+  }
+  if (idLower === 'daily') return { kind: 'daily' }
+  if (idLower === 'monthly') return { kind: 'monthly' }
+  if (idLower === 'primary') return { kind: 'primary' }
+  if (idLower === 'secondary') return { kind: 'secondary' }
+  return { kind: 'custom', label: meter.meterId }
+}
+
+/** Format a numeric amount with optional currency/unit (e.g. `$184.50`, `500 req`). */
+export function formatQuotaAmount(value: number, unit?: string): string {
+  const cleanUnit = unit?.trim() ?? ''
+  if (cleanUnit.toUpperCase() === 'USD') return `$${value.toFixed(2)}`
+  return cleanUnit !== '' ? `${String(value)} ${cleanUnit}` : String(value)
+}
+
+const SPECIFIC_METER_ID_LABELS: Readonly<Record<string, string>> = {
+  seven_day_opus: 'Opus 7d',
+  seven_day_sonnet: 'Sonnet 7d',
+  overage: 'Extra usage',
+  balance: 'Credits',
+  credits: 'Credits',
 }
 
 const KNOWN_WINDOW_LABELS: Readonly<Record<string, string>> = {
@@ -134,6 +242,9 @@ export function formatMeterLabel(meter: Pick<AcpQuotaMeter, 'meterId' | 'label' 
   if (meter.label !== undefined && meter.label.trim() !== '') {
     return meter.label.trim()
   }
+  const idLower = meter.meterId.trim().toLowerCase()
+  const specificId = SPECIFIC_METER_ID_LABELS[idLower]
+  if (specificId !== undefined) return specificId
   if (meter.window !== undefined && meter.window.trim() !== '') {
     const rawWin = meter.window.trim()
     const knownWin = KNOWN_WINDOW_LABELS[rawWin.toLowerCase()]
@@ -151,14 +262,12 @@ export function formatMeterLabel(meter: Pick<AcpQuotaMeter, 'meterId' | 'label' 
     }
     return rawWin
   }
-  const idLower = meter.meterId.trim().toLowerCase()
   const knownId = KNOWN_WINDOW_LABELS[idLower]
   if (knownId !== undefined) return knownId
   if (idLower.endsWith('-5h') || idLower.endsWith('_5h')) return '5h'
   if (idLower.endsWith('-weekly') || idLower.endsWith('_weekly') || idLower.endsWith('-7d')) return '7d'
   if (idLower === 'primary') return 'Primary'
   if (idLower === 'secondary') return 'Secondary'
-  if (idLower === 'balance' || idLower === 'credits') return 'Credits'
   return meter.meterId
 }
 
@@ -193,6 +302,7 @@ export function formatSessionCost(cost: AcpSessionCost | undefined | null): stri
 }
 
 function formatMeterValue(meter: AcpQuotaMeter, nowMs: number): string | undefined {
+  const expired = isQuotaMeterExpired(meter, nowMs)
   const pct = effectiveMeterPercent(meter, nowMs)
   if (pct !== undefined && (meter.usedPercent !== undefined || meter.unit === undefined)) {
     return `${String(pct)}%`
@@ -200,10 +310,10 @@ function formatMeterValue(meter: AcpQuotaMeter, nowMs: number): string | undefin
   const unit = meter.unit?.trim() ?? ''
   const fmtUnit = (n: number) => (unit.toUpperCase() === 'USD' ? `$${n.toFixed(2)}` : unit ? `${String(n)} ${unit}` : String(n))
   if (typeof meter.used === 'number' && typeof meter.limit === 'number') {
-    return `${fmtUnit(meter.used)} / ${fmtUnit(meter.limit)}`
+    return `${fmtUnit(expired ? 0 : meter.used)} / ${fmtUnit(meter.limit)}`
   }
   if (typeof meter.remaining === 'number' && typeof meter.limit === 'number') {
-    return `${fmtUnit(meter.remaining)} / ${fmtUnit(meter.limit)}`
+    return `${fmtUnit(expired ? meter.limit : meter.remaining)} / ${fmtUnit(meter.limit)} left`
   }
   if (typeof meter.remaining === 'number') {
     return `${fmtUnit(meter.remaining)} left`
@@ -326,16 +436,20 @@ export function summarizeQuotaAlert(
 /**
  * Merge an incoming quota snapshot with an existing cached one:
  * - Full snapshots (`protocol` or `probe`) replace previous state directly.
- * - Incremental `_meta` updates (such as per-window rate-limit headers) merge
- *   meters by `(poolId, meterId)` into existing `_meta` pools so 5h and 7d
- *   windows coexist cleanly.
+ * - Incremental `_meta` updates never clobber or downgrade an authoritative
+ *   `protocol` snapshot.
+ * - Against prior `_meta` or `probe` snapshots, incremental `_meta` updates
+ *   merge meters by `(poolId, meterId)` so 5h, 7d, and credits meters coexist.
  */
 export function mergeQuotaSnapshots(
   previous: AcpQuotaSnapshot | undefined,
   incoming: AcpQuotaSnapshot,
 ): AcpQuotaSnapshot {
-  if (previous === undefined || incoming.source !== 'meta' || previous.source !== 'meta') {
+  if (previous === undefined || incoming.source !== 'meta') {
     return incoming
+  }
+  if (previous.source === 'protocol') {
+    return previous
   }
   const poolMap = new Map<string, AcpQuotaPool>()
   for (const pool of previous.pools) {
@@ -358,6 +472,7 @@ export function mergeQuotaSnapshots(
   }
   return {
     ...incoming,
+    ...(previous.source === 'probe' ? { source: 'probe' as const } : {}),
     pools: [...poolMap.values()],
   }
 }
