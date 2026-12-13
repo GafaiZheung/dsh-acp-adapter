@@ -4,6 +4,7 @@ import type { BackendSetup } from '../../backend-guidance'
 import { antigravityCompanionRule } from '../../shared/question-model'
 import type { BackendDescriptor, BackendDialect } from '../types'
 import { createAntigravityLinkNormalizer } from './antigravity-links'
+import { probeAntigravityQuota } from './antigravity-quota'
 
 const ANTIGRAVITY_SETUP: BackendSetup = {
   install: ['curl -fsSL https://antigravity.google/cli/install.sh | bash'],
@@ -168,6 +169,9 @@ export const antigravityDialect: BackendDialect = {
   },
   createAssistantTextNormalizer(context) {
     return createAntigravityLinkNormalizer(context)
+  },
+  probeQuota(context) {
+    return probeAntigravityQuota(context)
   },
 }
 

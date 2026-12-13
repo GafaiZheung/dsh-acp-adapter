@@ -677,6 +677,30 @@ const scenarios = {
     h.text('indexing in background')
     h.finish('end_turn', undefined, [{ type: 'tool_call', toolCallId: tcid }])
   },
+
+  async 'quota-and-cost'(h) {
+    sendUpdate({
+      sessionUpdate: 'usage_update',
+      used: 18_500,
+      size: 200_000,
+      cost: { amount: 0.32, currency: 'USD' },
+    })
+    h.send({
+      jsonrpc: '2.0',
+      method: 'quota/status_update',
+      params: {
+        pools: [{
+          poolId: 'codex',
+          label: 'Codex',
+          meters: [
+            { meterId: 'primary', usedPercent: 67, window: 'PT5H', resetsAt: '2026-12-14T18:00:00Z' },
+          ],
+        }],
+      },
+    })
+    h.text('quota-and-cost-ok')
+    h.finish('end_turn')
+  },
 }
 
 async function runPrompt(promptId, textValue, prompt) {
@@ -956,6 +980,19 @@ async function handleRequest(id, method, params) {
     }
     case 'auth/status': {
       respond(id, { state: process.env.FAKE_ACP_AUTH_STATE ?? 'authenticated', accounts: [{ label: 'Fake account', active: true }] })
+      return
+    }
+    case 'quota/status': {
+      respond(id, {
+        pools: [{
+          poolId: 'codex',
+          label: 'Codex',
+          meters: [
+            { meterId: 'primary', usedPercent: 25, window: 'PT5H', resetsAt: '2026-12-14T18:00:00Z' },
+            { meterId: 'secondary', usedPercent: 10, window: 'P7D', resetsAt: '2026-12-20T00:00:00Z' },
+          ],
+        }],
+      })
       return
     }
     case 'session/prompt': {

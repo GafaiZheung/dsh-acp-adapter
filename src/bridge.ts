@@ -17,9 +17,10 @@ import type { ApprovalOutcome } from '@deepseek-ai/dsh-user-approval/types'
 import type {} from '@deepseek-ai/dsh-workspace'
 import { createDshProcessSpawner } from './acp/dsh-spawner'
 import { createAcpClient } from './acp/client'
-import type { AcpLogger, AcpProcessSpawner, AcpProtocolVersion } from './acp/types'
+import type { AcpLogger, AcpProcessSpawner, AcpProtocolVersion, AcpQuotaSnapshot } from './acp/types'
 import { normalizeIconKey } from './acp/presets'
 import { ExecutableResolver } from './backends/executable-resolver'
+import { resolveBackendDialect } from './backends/registry'
 import type { PlatformProbeCandidates } from './backends/types'
 import { SessionDiagnostics, buildDiagnosticReport } from './bridge/diagnostics'
 import type { AcpStepInput, AdapterBridge } from './adapter'
@@ -27,6 +28,7 @@ import { AcpLlmAdapter } from './adapter'
 import {
   backendMissingWarning,
   formatStatusSnapshot,
+  formatUsageReport,
   probeBackend,
   statusView,
 } from './backend-guidance'
@@ -57,6 +59,7 @@ import { registerAcpCommands } from './commands'
 import { normalizePresetLocale } from './shared/preset-descriptions'
 import type { PresetLocale } from './shared/preset-descriptions'
 import { parseAgentsWorktreePath } from './shared/file-links'
+import { mergeQuotaSnapshots } from './shared/quota-model'
 import {
   directoryExists,
   inspectLinkedWorktree,
@@ -65,6 +68,8 @@ import {
   parseForgeWorktreeRecord,
 } from './worktree'
 import type { SessionWorktreeRecord } from './worktree'
+
+const QUOTA_PROBE_THROTTLE_MS = 60_000
 
 /** Optional DSH `settings` service face (used to inspect active locale preference). */
 interface SettingsServiceFace {
@@ -133,6 +138,9 @@ export class AcpBridgeService implements AdapterBridge {
   private readonly landingClient = new AbortController()
   private readonly readiness = new Map<string, BackendReadiness>()
   private readonly authStatuses = new Map<string, BackendAuthStatus>()
+  private readonly quotaStatuses = new Map<string, AcpQuotaSnapshot>()
+  private readonly quotaProbeInFlight = new Map<string, Promise<AcpQuotaSnapshot | undefined>>()
+  private readonly lastQuotaProbeAt = new Map<string, number>()
   private readonly agentVersions = new Map<string, string>()
   private readonly negotiatedV1Fingerprints = new Map<string, string>()
   private readonly appliedTitles = new Map<string, { title: string; eventSeq: number }>()
@@ -341,6 +349,7 @@ export class AcpBridgeService implements AdapterBridge {
         this.readiness.get(backend.id),
         this.authStatuses.get(backend.id),
         this.agentVersions.get(backend.id),
+        this.quotaStatuses.get(backend.id),
       )),
     }
   }
@@ -348,6 +357,161 @@ export class AcpBridgeService implements AdapterBridge {
   /** Human-readable `/acp-status` output. */
   formatStatus(): string {
     return formatStatusSnapshot(this.statusSnapshot())
+  }
+
+  /** Cached account quota snapshot for one backend, when known. */
+  quotaFor(backendId: string): AcpQuotaSnapshot | undefined {
+    return this.quotaStatuses.get(backendId)
+  }
+
+  /** Merge and broadcast an account quota snapshot for `backendId`. */
+  recordQuotaStatus(backendId: string, snapshot: AcpQuotaSnapshot): AcpQuotaSnapshot {
+    const merged = mergeQuotaSnapshots(this.quotaStatuses.get(backendId), snapshot)
+    this.quotaStatuses.set(backendId, merged)
+    for (const binding of this.bindings.values()) {
+      if (binding.backend.id === backendId) {
+        binding.notifyQuotaUpdated()
+      }
+    }
+    return merged
+  }
+
+  /**
+   * Refresh plan quota for one backend via live ACP `quota/status` when
+   * advertised, falling back to the dialect's bounded `probeQuota` hook.
+   */
+  async refreshQuota(
+    backendId: string,
+    options?: { readonly force?: boolean; readonly cwd?: string; readonly signal?: AbortSignal },
+  ): Promise<AcpQuotaSnapshot | undefined> {
+    if (this.disposed) return undefined
+    const backend = this.backendById.get(backendId)
+    if (backend === undefined) return undefined
+    const effectiveSignal = options?.signal === undefined
+      ? this.landingClient.signal
+      : AbortSignal.any([this.landingClient.signal, options.signal])
+    if (effectiveSignal.aborted) return this.quotaStatuses.get(backendId)
+
+    for (const binding of this.bindings.values()) {
+      if (binding.backend.id === backendId && binding.hasLiveClient) {
+        const liveQuota = await binding.refreshClientQuota(effectiveSignal)
+        if (liveQuota !== undefined) {
+          return this.recordQuotaStatus(backendId, liveQuota)
+        }
+      }
+    }
+
+    const existing = this.quotaStatuses.get(backendId)
+    if (existing?.source === 'protocol' && options?.force !== true) {
+      return existing
+    }
+    const readiness = this.readiness.get(backendId)
+    if (readiness?.status === 'missing') {
+      return existing
+    }
+    const dialect = resolveBackendDialect({
+      backendId: backend.id,
+      explicitDialect: backend.dialect,
+    })
+    if (dialect.probeQuota === undefined) {
+      return existing
+    }
+    const lastProbe = this.lastQuotaProbeAt.get(backendId) ?? 0
+    if (options?.force !== true && Date.now() - lastProbe < QUOTA_PROBE_THROTTLE_MS) {
+      return existing
+    }
+    const inFlight = this.quotaProbeInFlight.get(backendId)
+    if (inFlight !== undefined) return inFlight
+
+    const task = (async (): Promise<AcpQuotaSnapshot | undefined> => {
+      this.lastQuotaProbeAt.set(backendId, Date.now())
+      try {
+        const probed = await dialect.probeQuota!({
+          backendId: backend.id,
+          command: backend.command,
+          ...(readiness?.resolvedPath === undefined ? {} : { resolvedPath: readiness.resolvedPath }),
+          ...(this.agentVersions.get(backendId) === undefined ? {} : { version: this.agentVersions.get(backendId) }),
+          env: backend.env,
+          cwd: options?.cwd ?? process.cwd(),
+          spawner: this.delegatingSpawner,
+          signal: effectiveSignal,
+          logger: this.logger,
+        })
+        if (probed !== undefined && !this.disposed) {
+          return this.recordQuotaStatus(backendId, probed)
+        }
+        return this.quotaStatuses.get(backendId)
+      } catch (error) {
+        this.logger.debug?.(`acp-bridge: quota probe failed for ${backendId}: ${message(error)}`)
+        return this.quotaStatuses.get(backendId)
+      } finally {
+        this.quotaProbeInFlight.delete(backendId)
+      }
+    })()
+    this.quotaProbeInFlight.set(backendId, task)
+    return task
+  }
+
+  /** Format `/acp-usage` for the active ACP session or selected backends. */
+  async formatUsage(options?: {
+    readonly agent?: Agent
+    readonly rawInput?: string
+    readonly signal?: AbortSignal
+  }): Promise<string> {
+    const arg = (options?.rawInput ?? '').trim()
+    if (arg === 'help') {
+      return [
+        '`/acp-usage` — show plan quota, rolling windows, and session cost for the current ACP session (or all backends)',
+        '`/acp-usage refresh` — force-refresh quota metrics',
+        '`/acp-usage all` — show quota across every enabled backend',
+        '`/acp-usage <backend>` — check and show quota for one backend',
+      ].join('\n')
+    }
+    const force = arg === 'refresh'
+    const current = options?.agent?.model.current()
+    const activeBackendId = current?.provider === 'acp' ? current.model : undefined
+    const activeBackend = activeBackendId === undefined ? undefined : this.backendForModel(activeBackendId)
+
+    if ((arg === '' || arg === 'refresh') && activeBackend !== undefined && options?.agent !== undefined) {
+      const binding = this.bindingFor(options.agent.session.id)
+      const needsRefresh = force || this.quotaStatuses.get(activeBackend.id) === undefined
+      if (needsRefresh) {
+        await this.refreshQuota(activeBackend.id, {
+          force: true,
+          ...(binding === undefined ? {} : { cwd: binding.cwd }),
+          ...(options.signal === undefined ? {} : { signal: options.signal }),
+        })
+      }
+      const snap = binding?.sessionSnapshot()
+      const quota = snap?.quota ?? this.quotaStatuses.get(activeBackend.id)
+      return formatUsageReport({
+        backends: [],
+        activeSession: {
+          backendId: activeBackend.id,
+          backendLabel: activeBackend.label,
+          ...(snap?.contextUsage === undefined ? {} : { contextUsage: snap.contextUsage }),
+          ...(snap?.sessionCost === undefined ? {} : { sessionCost: snap.sessionCost }),
+          ...(quota === undefined ? {} : { quota }),
+        },
+      })
+    }
+
+    const filterId = arg === '' || arg === 'all' || arg === 'refresh' ? undefined : this.backendForModel(arg)?.id ?? arg
+    const selected = filterId === undefined
+      ? this.backends
+      : this.backends.filter(b => b.id === filterId)
+    if (filterId !== undefined && selected.length === 0) {
+      throw new Error(`Unknown ACP backend "${arg}". Known backends: ${this.backends.map(b => b.id).join(', ') || '(none)'}`)
+    }
+    await Promise.all(selected.map(b => this.refreshQuota(b.id, {
+      force: force || filterId !== undefined || this.quotaStatuses.get(b.id) === undefined,
+      ...(options?.signal === undefined ? {} : { signal: options.signal }),
+    })))
+    const snapshot = this.statusSnapshot()
+    const views = filterId === undefined
+      ? snapshot.backends
+      : snapshot.backends.filter(b => b.id === filterId)
+    return formatUsageReport({ backends: views })
   }
 
   /**
@@ -408,6 +572,19 @@ export class AcpBridgeService implements AdapterBridge {
         }
         if (auth !== undefined) {
           this.authStatuses.set(backend.id, { ...auth, checkedAt: Date.now(), source: 'probe' })
+        }
+        let quota = handshake.quotaStatus ?? client.quotaStatus
+        if (handshake.capabilities.quota === true && quota === undefined && lifetime.aborted === false) {
+          const deadline = Date.now() + 500
+          while (client.quotaStatus === undefined && Date.now() < deadline && !lifetime.aborted) {
+            await new Promise(resolve => setTimeout(resolve, 50))
+          }
+          quota = client.quotaStatus
+        }
+        if (quota !== undefined) {
+          this.recordQuotaStatus(backend.id, quota)
+        } else if (lifetime.aborted === false) {
+          await this.refreshQuota(backend.id, { force: true, signal: lifetime })
         }
       } catch (error) {
         this.readiness.set(backend.id, {
@@ -1079,6 +1256,13 @@ export class AcpBridgeService implements AdapterBridge {
         if (status.state === 'unauthenticated') {
           this.logger.warn(`acp-bridge: backend ${backend.id} reports unauthenticated; ${backend.authHint ?? 'sign in with the backend CLI'}`)
         }
+      },
+      onQuotaStatus: status => {
+        this.recordQuotaStatus(backend.id, status)
+      },
+      getQuotaStatus: () => this.quotaStatuses.get(backend.id),
+      onTurnSettled: () => {
+        void this.refreshQuota(backend.id, { force: false, cwd: binding.cwd })
       },
       resolveCurrentCwd: signal => this.resolveCurrentCwdForBinding(agent, signal),
       missingWorktree: currentCwd => this.missingWorktreeFor(agent, currentCwd),

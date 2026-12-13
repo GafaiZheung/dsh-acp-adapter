@@ -9,6 +9,7 @@
  * - the ACP session is paused (Resume affordance),
  * - an actionable lifecycle notice is active (cancel recycle, cwd reset, permission downgrade; routine idle_recycle stays quiet),
  * - a turn is actively cancelling,
+ * - plan quota crosses a high-usage threshold (>= 85% warning or exhausted),
  * - or the backend published an active multi-step plan.
  *
  * Styled to match DSH's native `TodoPanel` / composer dock card geometry and
@@ -17,6 +18,7 @@
  */
 import type { ComposerActionKind, ComposerSessionState, ComposerSettings } from '../../composer-contract'
 import { formatProblemTag } from '../../shared/error-catalog'
+import { summarizeQuotaAlert } from '../../shared/quota-model'
 import type { DshStateDotState, DshUiPrimitives } from '../host-compat/ui-primitives'
 import type { SlotProps } from '../index'
 
@@ -47,11 +49,20 @@ export interface StatusDockProps extends SlotProps {
 const noSubscribe = () => () => {}
 const emptySnapshot = (): ReturnType<DockStoreLike['getSnapshot']> => ({ model: { status: 'idle', error: null } })
 
+function interpolateParams(template: string, params: Record<string, string | number>): string {
+  return template.replace(/\{(\w+)\}/gu, (_m, key: string) => String(params[key] ?? `{${key}}`))
+}
+
 function planDotState(status: string | undefined): DshStateDotState {
   if (status === 'completed') return 'done'
   if (status === 'in_progress') return 'ongoing'
   if (status === 'failed') return 'error'
   return 'idle'
+}
+
+interface DockUiState {
+  readonly planCollapsed: boolean
+  readonly dismissedQuotaKey?: string
 }
 
 export function createStatusDock(
@@ -60,16 +71,22 @@ export function createStatusDock(
   primitives?: DshUiPrimitives,
 ) {
   const h = React.createElement
-  const canTogglePlan = typeof React.useState === 'function'
+  const hasUseState = typeof React.useState === 'function'
 
   return function AcpStatusDock(props: StatusDockProps): unknown {
     const store = props.store
     const snap = React.useSyncExternalStore(store?.subscribe ?? noSubscribe, store?.getSnapshot ?? emptySnapshot)
-    const collapsedState = canTogglePlan ? React.useState!(true) : undefined
+    const uiState = hasUseState
+      ? React.useState!<DockUiState>({ planCollapsed: true })
+      : undefined
     if (snap.route === undefined || store === undefined) return null
 
     const t = props.t ?? props.tLocale ?? defaultTranslate
     const tr = (key: string, fallback: string) => t?.(key) ?? fallback
+    const trp = (key: string, fallback: string, params: Record<string, string | number>) => {
+      const raw = t?.(key, params)
+      return raw === undefined || raw === key ? interpolateParams(fallback, params) : interpolateParams(raw, params)
+    }
     const problem = snap.settings?.problem
     const paused = snap.settings?.paused === true || snap.sessionState?.paused === true
     const session = snap.sessionState
@@ -81,7 +98,13 @@ export function createStatusDock(
     const cancelling = session?.turnPhase === 'cancelling'
     const hasError = problem !== undefined || snap.model.status === 'error'
 
-    if (!hasError && !paused && notice === undefined && !cancelling && !showPlan) {
+    const quotaAlert = summarizeQuotaAlert(session?.quota)
+    const quotaKey = (quotaAlert.level === 'warning' || quotaAlert.level === 'exhausted') && quotaAlert.headline !== undefined
+      ? `${quotaAlert.level}:${quotaAlert.headline.poolId}:${quotaAlert.headline.meterId}:${quotaAlert.headline.resetsAt ?? ''}`
+      : undefined
+    const showQuotaAlert = quotaKey !== undefined && uiState?.[0].dismissedQuotaKey !== quotaKey
+
+    if (!hasError && !paused && notice === undefined && !cancelling && !showQuotaAlert && !showPlan) {
       return null
     }
 
@@ -139,6 +162,38 @@ export function createStatusDock(
       actions.push(renderActionButton('dismiss', 'dismiss', tr('acpActionDismiss', 'Dismiss'), () => { void store.runAction('dismiss_notice') }, 'ghost'))
     } else if (cancelling) {
       summaryText = tr('acpDockCancelling', 'Cancelling {label} turn…').replace('{label}', snap.route.label)
+    } else if (showQuotaAlert && quotaAlert.headline !== undefined) {
+      const headline = quotaAlert.headline
+      const meterDisplay = headline.poolLabel !== undefined && !headline.meterLabel.toLowerCase().includes(headline.poolLabel.toLowerCase())
+        ? `${headline.poolLabel} · ${headline.meterLabel}`
+        : headline.meterLabel
+      if (quotaAlert.level === 'exhausted') {
+        tone = 'error'
+        summaryText = trp('acpDockQuotaExhausted', '{label} quota limit reached ({meter})', {
+          label: snap.route.label,
+          meter: meterDisplay,
+        })
+        detailText = headline.resetsIn !== undefined
+          ? trp('acpDockQuotaResetDetail', 'Resets in {time} · Use /acp-model to switch models if needed', { time: headline.resetsIn })
+          : tr('acpDockQuotaSwitchDetail', 'Use /acp-model to switch models or wait for the quota window to reset')
+        actions.push(renderActionButton('refresh-quota', 'refresh_quota', tr('acpActionRefreshQuota', 'Refresh usage'), () => { void store.runAction('refresh_quota') }, 'outline'))
+      } else {
+        tone = 'warn'
+        summaryText = trp('acpDockQuotaWarning', '{label} plan usage at {percent}% ({meter})', {
+          label: snap.route.label,
+          percent: headline.usedPercent ?? 85,
+          meter: meterDisplay,
+        })
+        if (headline.resetsIn !== undefined) {
+          detailText = trp('acpQuotaResetsIn', 'resets in {time}', { time: headline.resetsIn })
+        }
+      }
+      if (uiState !== undefined && quotaKey !== undefined) {
+        const [, setUi] = uiState
+        actions.push(renderActionButton('dismiss-quota', 'dismiss_quota', tr('acpActionDismiss', 'Dismiss'), () => {
+          setUi(prev => ({ ...prev, dismissedQuotaKey: quotaKey }))
+        }, 'ghost'))
+      }
     }
 
     let planLine: string | undefined
@@ -151,9 +206,9 @@ export function createStatusDock(
       else detailText = detailText === undefined ? planLine : `${detailText} · ${planLine}`
     }
 
-    const planOnly = showPlan && !hasError && !paused && notice === undefined && !cancelling
-    if (planOnly && collapsedState !== undefined) {
-      const [collapsed, setCollapsed] = collapsedState
+    const planOnly = showPlan && !hasError && !paused && notice === undefined && !cancelling && !showQuotaAlert
+    if (planOnly && uiState !== undefined) {
+      const [{ planCollapsed: collapsed }, setUi] = uiState
       const ChecklistIcon = primitives?.IconChecklistOutlineRegular
       const ChevronUp = primitives?.IconChevronUpOutlineRegular
       const ChevronDown = primitives?.IconChevronDownOutlineRegular
@@ -169,7 +224,7 @@ export function createStatusDock(
             type: 'button',
             className: 'acp-dock-plan-header',
             'aria-expanded': !collapsed,
-            onClick: () => { setCollapsed(prev => !prev) },
+            onClick: () => { setUi(prev => ({ ...prev, planCollapsed: !prev.planCollapsed })) },
           },
             ChecklistIcon !== undefined ? h('span', { className: 'acp-dock-lead', 'aria-hidden': true }, h(ChecklistIcon, { size: 15 })) : null,
             h('span', { className: 'acp-dock-plan-title' }, tr('acpDockPlan', 'Plan')),

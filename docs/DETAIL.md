@@ -59,7 +59,7 @@ The default [`cordis.patch.yml`](../cordis.patch.yml) sets `includeBuiltins: tru
 
 - **Model, effort, and permissions:** Composer controls and `/acp-model`, `/acp-effort`, and `/acp-permissions` display backend-confirmed values and persist choices per session and per backend so they replay across idle recycle, `--fresh` restarts, and new sessions on the same backend.
 - **Kind-aware native tool views:** Mirrored `acp_tool` calls route by ACP `kind` to DSH native terminal, diff, read, search, web, question, and fallback views behind an `ErrorBoundary`.
-- **Status dock & header pill:** `AcpStatusDock` surfaces missing CLIs, auth prompts, paused sessions, active tools, and ACP `plan` progress; `AcpHeaderPill` provides restart, fresh-context reset, pause/resume, option refresh, and one-click redacted diagnostic copy.
+- **Status dock, header pill, & plan quota:** `AcpStatusDock` stays quiet during healthy turns and surfaces missing CLIs, auth prompts, paused sessions, high-usage quota warnings (`>= 85%`) or exhaustion reset countdowns, and ACP `plan` progress; `AcpHeaderPill` displays backend plan quota windows, cumulative session cost (`usage_update.cost`), high-usage warning badges (`>= 80%`), restart/fresh-context controls, pause/resume, option & usage refresh, and one-click redacted diagnostic copy. Global backend quota pools also appear in **Settings → General → ACP backends** after **Check** and via `/acp-usage` or `/acp-status`.
 - **Structured questions:** ACP form elicitations render as native DSH question forms and fold vendor companion fields (Codex `user_note`, Antigravity `_other`, OpenCode `_custom`) into the original question's custom-text input.
 - **Attachments:** Images and files are validated against negotiated `promptCapabilities` (`image`, `embeddedContext`) within the 7 MiB outbound budget before sending; `/acp-interrupt` validates attachments before cancelling the active turn.
 - **Session titles:** Backend `session_info_update.title` updates pin via `ctx.sessionTitle.rename()` (with `session/list` fallback after turn 1 when a backend does not push titles). Manual user renames are never overwritten and sync back via `session/set_title` when advertised.
@@ -80,6 +80,7 @@ The default [`cordis.patch.yml`](../cordis.patch.yml) sets `includeBuiltins: tru
 | Unsure which backend is missing or signed out | Run `/acp-status` or open **Settings → General → ACP backends**. |
 | `ACP_BINARY_NOT_FOUND` | Install the CLI per [Backend Setup](backend-setup.md), or set `command` to `which <command>`'s absolute path. |
 | `ACP_AUTH_REQUIRED` | Run the login command shown in the error, or set the API key in `backends.<id>.env`. |
+| `ACP_QUOTA_EXCEEDED` | Backend plan window or API rate limit is exhausted; check `/acp-usage` for the reset countdown or switch models with `/acp-model`. |
 | Claude Code fails auth in macOS Desktop | Set `CLAUDE_CODE_OAUTH_TOKEN` or `ANTHROPIC_API_KEY` in `backends.claude-code.env`. |
 | `ACP_PROTOCOL_ERROR` | Avoid `npx` wrappers that write download logs to stdout; install a fixed binary. |
 | `ACP_RESUME_UNAVAILABLE` | Backend rejected resume/load; the next turn starts a new ACP context while DSH history stays intact. |

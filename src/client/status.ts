@@ -8,6 +8,7 @@
  */
 import { summarizeStatus } from '../backend-guidance'
 import type { BackendStatusSnapshot } from '../backend-guidance'
+import { formatQuotaMeterLine, summarizeQuotaAlert } from '../shared/quota-model'
 import { statusNamespace, statusRemoteWith } from '../status-contract'
 import type { ClientContextLike, TranslateSeat } from './index'
 
@@ -183,6 +184,29 @@ function StatusRow(React: ReactFace, store: StatusStore, locale: string) {
           : backend.readiness.status === 'ready' && backend.auth === undefined
             ? (tBound?.('acpStatusRunCheck') ?? 'Run Check to read sign-in state')
             : undefined
+      const quota = backend.quota
+      const quotaAlert = summarizeQuotaAlert(quota)
+      const multiPool = (quota?.pools.length ?? 0) > 1
+      const quotaParts = quota === undefined
+        ? []
+        : quota.pools.flatMap(pool => pool.meters.map(meter => formatQuotaMeterLine(pool, meter, {
+          multiPool,
+          formatReset: (time) => {
+            const tpl = tBound?.('acpQuotaResetsIn', { time })
+            return tpl === undefined || tpl === 'acpQuotaResetsIn' ? `resets in ${time}` : tpl.replace('{time}', time)
+          },
+        })))
+      const quotaLine = quotaParts.length > 0
+        ? `${tBound?.('acpStatusQuotaPrefix') ?? 'Usage'}: ${quotaParts.join(' · ')}`
+        : quota?.note !== undefined && quota.note.trim() !== ''
+          ? `${tBound?.('acpStatusQuotaPrefix') ?? 'Usage'}: ${quota.note.trim()}`
+          : undefined
+      const quotaColor = quotaAlert.level === 'exhausted'
+        ? '#b91c1c'
+        : quotaAlert.level === 'warning'
+          ? '#c2410c'
+          : 'var(--dsw-alias-label-secondary)'
+
       return React.createElement(
         'div',
         { key: backend.id, style: { display: 'grid', gap: '2px', padding: '4px 0' } },
@@ -202,6 +226,10 @@ function StatusRow(React: ReactFace, store: StatusStore, locale: string) {
         React.createElement('div', {
           style: { color: 'var(--dsw-alias-label-secondary)', fontSize: '12px', lineHeight: '18px', overflowWrap: 'anywhere' },
         }, backend.readiness.resolvedPath === undefined ? backend.command : `${backend.command} → ${backend.readiness.resolvedPath}`),
+        quotaLine === undefined ? null : React.createElement('div', {
+          'data-acp-status-quota': backend.id,
+          style: { color: quotaColor, fontSize: '12px', lineHeight: '18px', overflowWrap: 'anywhere' },
+        }, quotaLine),
         line === undefined ? null : React.createElement('div', {
           style: { color: 'var(--dsw-alias-label-secondary)', fontSize: '12px', lineHeight: '18px', overflowWrap: 'anywhere' },
         }, line),

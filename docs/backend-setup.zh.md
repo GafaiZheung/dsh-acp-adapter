@@ -268,6 +268,7 @@ opencode models
 | `ACP_WORKTREE_MISSING` | 会话记录的 DSH worktree 目录已被删除或归档清理 | 通过 DSH Forge 的缺失工作树卡片恢复工作树，或选择在主项目中继续。 |
 | `ACP_START_TIMEOUT` | `initialize` 握手超时 | 升级 CLI、查看日志 stderr 尾部，或调大 `startupTimeoutMs`。 |
 | `ACP_AUTH_REQUIRED` | 后端要求认证 | 按 `authHint` 登录，或在 `backends.<id>.env` 中显式填写 API key。 |
+| `ACP_QUOTA_EXCEEDED` | 套餐额度或速率限制耗尽（`-32003`） | 运行 `/acp-usage` 查看窗口重置时间，等待恢复或通过 `/acp-model` 切换模型。 |
 | `ACP_INCOMPATIBLE_PROTOCOL` | 后端未协商 ACP v1 | 更换支持 ACP v1 的适配器或版本；本插件锁定 `protocolVersion: 1`。 |
 | `ACP_PROTOCOL_ERROR` | 非法 NDJSON 或 JSON-RPC 帧 | 常见于用 `npx` 包装导致下载输出污染 stdout；请改用固定二进制。 |
 | `ACP_RESUME_UNAVAILABLE` | 后端拒绝 `session/resume` 与 `session/load` | 下一轮将新建 ACP 上下文，DSH 会话历史不受影响。 |

@@ -13,6 +13,8 @@
 
 import type { ExecutableSource } from './backends/executable-resolver'
 import { formatPresetDescription } from './shared/preset-descriptions'
+import type { AcpQuotaSnapshot, AcpSessionCost } from './shared/quota-model'
+import { formatQuotaMeterLine, formatSessionCost } from './shared/quota-model'
 
 /** Install, sign-in, verification, and documentation facts for one backend. */
 export interface BackendSetup {
@@ -89,6 +91,7 @@ export interface BackendStatusView {
   readonly authHint?: string
   readonly auth?: BackendAuthStatus
   readonly version?: string
+  readonly quota?: AcpQuotaSnapshot
 }
 
 export interface BackendStatusSnapshot {
@@ -197,6 +200,7 @@ export function statusView(
   readiness: BackendReadiness | undefined,
   auth?: BackendAuthStatus,
   version?: string,
+  quota?: AcpQuotaSnapshot,
 ): BackendStatusView {
   const setup = backend.setup
   return {
@@ -213,6 +217,7 @@ export function statusView(
     ...backend.authHint === undefined ? {} : { authHint: backend.authHint },
     ...auth === undefined ? {} : { auth },
     ...version === undefined ? {} : { version },
+    ...quota === undefined ? {} : { quota },
   }
 }
 
@@ -251,6 +256,80 @@ function authLine(auth: BackendAuthStatus | undefined): string | undefined {
   return `auth: ${auth.state}${suffix}`
 }
 
+function quotaLines(quota: AcpQuotaSnapshot | undefined, nowMs = Date.now()): string[] {
+  if (quota === undefined) return []
+  const multiPool = quota.pools.length > 1
+  const items: string[] = []
+  for (const pool of quota.pools) {
+    for (const meter of pool.meters) {
+      items.push(formatQuotaMeterLine(pool, meter, { multiPool, nowMs }))
+    }
+  }
+  if (items.length > 0) return [`  quota: ${items.join(' · ')}`]
+  if (quota.note !== undefined && quota.note.trim() !== '') return [`  quota: ${quota.note.trim()}`]
+  return []
+}
+
+/** Multi-line `/acp-usage` report for one or all backends plus active session metrics. */
+export function formatUsageReport(input: {
+  readonly backends: readonly BackendStatusView[]
+  readonly activeSession?: {
+    readonly backendId: string
+    readonly backendLabel: string
+    readonly contextUsage?: { readonly used: number; readonly size: number }
+    readonly sessionCost?: AcpSessionCost
+    readonly quota?: AcpQuotaSnapshot
+  }
+  readonly nowMs?: number
+}): string {
+  const nowMs = input.nowMs ?? Date.now()
+  const lines: string[] = []
+  if (input.activeSession !== undefined) {
+    const active = input.activeSession
+    lines.push(`${active.backendLabel} (${active.backendId}) — session & plan usage`)
+    if (active.contextUsage !== undefined) {
+      const pct = Math.round((active.contextUsage.used / active.contextUsage.size) * 100)
+      lines.push(`  context: ${active.contextUsage.used.toLocaleString('en-US')} / ${active.contextUsage.size.toLocaleString('en-US')} tokens (${String(pct)}%)`)
+    }
+    const costStr = formatSessionCost(active.sessionCost)
+    if (costStr !== undefined) {
+      lines.push(`  session cost: ${costStr}`)
+    }
+    const quota = active.quota
+    if (quota !== undefined && quota.pools.length > 0) {
+      const multiPool = quota.pools.length > 1
+      for (const pool of quota.pools) {
+        for (const meter of pool.meters) {
+          lines.push(`  quota: ${formatQuotaMeterLine(pool, meter, { multiPool, nowMs })}`)
+        }
+      }
+    } else if (quota?.note !== undefined && quota.note.trim() !== '') {
+      lines.push(`  quota: ${quota.note.trim()}`)
+    } else {
+      lines.push('  quota: not reported by this backend yet (API-key billing or idle before first turn)')
+    }
+    return lines.join('\n')
+  }
+
+  if (input.backends.length === 0) {
+    return 'No ACP backends are enabled.'
+  }
+  lines.push('ACP plan quota & usage')
+  for (const backend of input.backends) {
+    lines.push('')
+    lines.push(`• ${backend.label} (${backend.id})`)
+    const qLines = quotaLines(backend.quota, nowMs)
+    if (qLines.length > 0) {
+      lines.push(...qLines)
+    } else if (backend.readiness.status === 'missing') {
+      lines.push('  quota: CLI not installed')
+    } else {
+      lines.push('  quota: no plan quota data available')
+    }
+  }
+  return lines.join('\n')
+}
+
 /** Multi-line `/acp-status` output. */
 export function formatStatusSnapshot(snapshot: BackendStatusSnapshot): string {
   if (snapshot.backends.length === 0) return 'No ACP backends are enabled. Configure one in the acp-bridge plugin settings.'
@@ -287,6 +366,7 @@ export function formatStatusSnapshot(snapshot: BackendStatusSnapshot): string {
     if (backend.env.length > 0) lines.push(`  env: ${backend.env.join(', ')}`)
     const auth = authLine(backend.auth)
     if (auth !== undefined) lines.push(`  ${auth}`)
+    lines.push(...quotaLines(backend.quota))
     if (backend.verify.length > 0) lines.push(`  verify: ${backend.verify.map(code).join(' · ')}`)
     if (backend.docs !== undefined) lines.push(`  docs: ${backend.docs}`)
     if (backend.note !== undefined) lines.push(`  note: ${backend.note}`)

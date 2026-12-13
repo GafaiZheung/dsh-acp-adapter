@@ -296,6 +296,108 @@ describe('AcpStatusDock, AcpHeaderPill, and simultaneous model+effort selection'
     ])
   })
 
+  it('surfaces plan quota meters, session cost, high-usage badges, and dock warnings cleanly', () => {
+    const stateful = createStatefulReact()
+    const runAction = vi.fn(async () => ({ ok: true }))
+    const load = vi.fn(async () => ({ ok: true }))
+    const copyDiagnostics = vi.fn(async () => '')
+    const futureReset = new Date(Date.now() + 2 * 3600_000).toISOString()
+
+    let snapshot: Record<string, unknown> = {
+      route: { backend: 'codex', label: 'Codex CLI' },
+      settings: {},
+      model: { status: 'ready', error: null },
+      sessionState: {
+        connectionPhase: 'session_ready',
+        turnPhase: 'idle',
+        activeTools: 0,
+        paused: false,
+        sessionCost: { amount: 0.18, currency: 'USD' },
+        quota: {
+          updatedAt: Date.now(),
+          pools: [{
+            poolId: 'codex',
+            label: 'Codex',
+            meters: [
+              { meterId: 'primary', usedPercent: 42, window: 'PT5H', resetsAt: futureReset },
+              { meterId: 'secondary', usedPercent: 15, window: 'P7D', resetsAt: futureReset },
+            ],
+          }],
+        },
+      },
+    }
+    const store = {
+      subscribe: () => () => {},
+      getSnapshot: () => snapshot as never,
+      load,
+      runAction,
+      copyDiagnostics,
+    }
+
+    const Dock = createStatusDock(stateful.react, undefined, fakePrimitives)
+    const Pill = createHeaderPill(stateful.react, undefined, fakePrimitives)
+
+    // Healthy 42% quota stays completely invisible in AcpStatusDock, while appearing in AcpHeaderPill menu.
+    expect(Dock({ sessionId: 's1', store })).toBeNull()
+    const pill42 = Pill({ sessionId: 's1', store }) as FakeElement
+    const items42 = pill42.props['items'] as Array<Record<string, unknown>>
+    expect(items42.some(i => typeof i['text'] === 'string' && i['text'].includes('5h: 42%'))).toBe(true)
+    expect(items42.some(i => typeof i['text'] === 'string' && i['text'].includes('Session cost: $0.18'))).toBe(true)
+    ;(pill42.props['onSelect'] as (id: string) => void)('refresh_quota')
+    expect(runAction).toHaveBeenCalledWith('refresh_quota')
+
+    // 88% triggers both the HeaderPill warning badge/StateDot and the Dock warning card with Dismiss.
+    stateful.reset()
+    snapshot = {
+      ...snapshot,
+      sessionState: {
+        ...(snapshot['sessionState'] as Record<string, unknown>),
+        quota: {
+          updatedAt: Date.now(),
+          pools: [{
+            poolId: 'codex',
+            label: 'Codex',
+            meters: [{ meterId: 'primary', usedPercent: 88, window: 'PT5H', resetsAt: futureReset }],
+          }],
+        },
+      },
+    }
+    const pill88 = Pill({ sessionId: 's1', store }) as FakeElement
+    const trigger88 = ((pill88.props['anchor'] as FakeElement).children[0] as FakeElement)
+    expect((trigger88.children[0] as FakeElement).props['state']).toBe('warning')
+    expect(JSON.stringify(trigger88)).toContain('88%')
+
+    stateful.reset()
+    const dock88 = Dock({ sessionId: 's1', store }) as FakeElement
+    expect(dock88.props['data-acp-dock-tone']).toBe('warn')
+    expect(JSON.stringify(dock88)).toContain('88%')
+
+    // Clicking Dismiss hides the warning for that quota window.
+    const actionsDiv = dock88.children[2] as FakeElement
+    const dismissBtn = actionsDiv.children[0] as FakeElement
+    ;(dismissBtn.props['onClick'] as () => void)()
+    expect(Dock({ sessionId: 's1', store })).toBeNull()
+
+    // Escalating to 100% exhausted re-opens the dock in error tone with Refresh usage.
+    snapshot = {
+      ...snapshot,
+      sessionState: {
+        ...(snapshot['sessionState'] as Record<string, unknown>),
+        quota: {
+          updatedAt: Date.now(),
+          pools: [{
+            poolId: 'codex',
+            label: 'Codex',
+            meters: [{ meterId: 'primary', usedPercent: 100, window: 'PT5H', resetsAt: futureReset }],
+          }],
+        },
+      },
+    }
+    const dock100 = Dock({ sessionId: 's1', store }) as FakeElement
+    expect(dock100.props['data-acp-dock-tone']).toBe('error')
+    expect(JSON.stringify(dock100)).toContain('Refresh usage')
+  })
+
   it('keeps en/zh locale dictionaries in full key parity', () => {
     expect(Object.keys(en).sort()).toEqual(Object.keys(zh).sort())
   })

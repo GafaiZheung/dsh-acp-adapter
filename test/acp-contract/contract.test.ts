@@ -759,4 +759,34 @@ describe('Experimental ACP v2 protocol negotiation and background jobs', () => {
     const events = await consumePrompt(client, acpSessionId, { text: '/scenario question' })
     expect(promptText(events)).toContain('answer=accept:review')
   })
+
+  it('queries quota/status on initialize when advertised and tracks quota/status_update + usage_update.cost', async () => {
+    const quotaUpdates: Array<{ pools: readonly { poolId: string; meters: readonly { usedPercent?: number }[] }[] }> = []
+    const costUpdates: Array<{ amount: number; currency: string }> = []
+    const { client, initialize, acpSessionId, spawner } = await open(
+      { FAKE_ACP_CAPS: JSON.stringify({ quota: {} }) },
+      {
+        onQuotaStatus: status => { quotaUpdates.push(status) },
+        onSessionCost: cost => { costUpdates.push(cost) },
+      },
+    )
+    expect(initialize.capabilities.quota).toBe(true)
+    expect(initialize.quotaStatus?.pools[0]?.meters[0]?.usedPercent).toBe(25)
+    expect(client.quotaStatus?.pools[0]?.meters[0]?.usedPercent).toBe(25)
+
+    const events = await consumePrompt(client, acpSessionId, { text: '/scenario quota-and-cost' })
+    expect(promptText(events)).toContain('quota-and-cost-ok')
+    expect(client.contextUsage).toEqual({ used: 18_500, size: 200_000 })
+    expect(client.sessionCost).toEqual({ amount: 0.32, currency: 'USD' })
+    expect(costUpdates).toEqual([{ amount: 0.32, currency: 'USD' }])
+    expect(client.quotaStatus?.pools[0]?.meters[0]?.usedPercent).toBe(67)
+    expect(quotaUpdates.at(-1)?.pools[0]?.meters[0]?.usedPercent).toBe(67)
+
+    assertOutboundParamsValid(spawner.messages, [
+      'initialize',
+      'quota/status',
+      'session/new',
+      'session/prompt',
+    ])
+  })
 })

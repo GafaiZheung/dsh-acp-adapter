@@ -18,7 +18,7 @@ ACP Bridge（`dsh-acp-adapter`）将遵循 [Agent Client Protocol（ACP）](http
 - **原生对话体验**：完整支持标准消息、思考过程、停止、排队、`/acp-interrupt`、原生审批弹窗与按后端区分的侧边栏图标。
 - **原生模型、思考强度与权限控制**：在 Composer 中展示后端确认的模型、思考强度和权限模式（重启或新建同后端会话时自动保留与重放），并支持 `/acp-model`、`/acp-effort`、`/acp-permissions`。
 - **Kind 感知原生工具视图**：按 ACP `kind` 将镜像工具调用路由到 DSH 原生终端、Diff、代码阅读、搜索、网页、问答与降级视图，并配备 `ErrorBoundary`。
-- **实时状态与诊断交互**：`AcpStatusDock` 自动提示未安装、未登录、暂停、工具运行与 ACP `plan` 进度；`AcpHeaderPill` 提供重启 CLI、重置上下文、暂停/恢复与一键复制脱敏诊断。
+- **实时状态、套餐用量与诊断交互**：`AcpStatusDock` 自动提示未安装、未登录、暂停、高水位配额预警与 ACP `plan` 进度；`AcpHeaderPill` 展示套餐滑动窗口用量、本会话累计费用，并提供重启 CLI、重置上下文、暂停/恢复与一键复制脱敏诊断。
 - **附件、结构化提问与 Worktree**：按握手 `promptCapabilities` 发送图片/文件，将 ACP 表单提问映射为原生 DSH 表单，同步后端会话标题，支持 linked Git worktree 与空闲静默回收。
 
 ## 支持的后端
@@ -76,7 +76,8 @@ pnpm run setup -- install --profile desktop
 
 | 命令 | 用途 |
 |---|---|
-| `/acp-status [refresh\|check [backend]]` | 查看各后端安装与登录状态（`refresh` 重新解析可执行文件；`check` 执行 `initialize` 并读取声明的登录状态）。 |
+| `/acp-status [refresh\|check [backend]]` | 查看各后端安装、登录状态与已缓存套餐用量（`refresh` 重新解析可执行文件；`check` 执行 `initialize` 并读取登录与配额状态）。 |
+| `/acp-usage [refresh\|all\|<backend>]` | 查看当前会话或各后端的套餐窗口百分比、重置倒计时、上下文占用与会话累计费用（`refresh` 强制刷新配额）。 |
 | `/acp-model [id]` | 打开或切换后端模型并持久化。 |
 | `/acp-effort [level]` | 查看或切换后端思考强度（`thought_level`）并持久化。 |
 | `/acp-permissions [mode]` | 查看或切换后端权限模式并持久化。 |

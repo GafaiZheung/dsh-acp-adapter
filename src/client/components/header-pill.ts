@@ -8,6 +8,11 @@
  * host primitives. Completely hidden on non-ACP sessions.
  */
 import type { ComposerActionKind, ComposerSessionState, ComposerSettings } from '../../composer-contract'
+import {
+  formatQuotaMeterLine,
+  formatSessionCost,
+  summarizeQuotaAlert,
+} from '../../shared/quota-model'
 import type { DshMenuEntry, DshStateDotState, DshUiPrimitives } from '../host-compat/ui-primitives'
 import type { SlotProps } from '../index'
 import type { DockReactLike } from './status-dock'
@@ -32,12 +37,18 @@ export interface HeaderPillProps extends SlotProps {
 
 const noSubscribe = () => () => {}
 const emptySnapshot = (): ReturnType<HeaderStoreLike['getSnapshot']> => ({})
+const MAX_HEADER_QUOTA_ROWS = 6
 
-function dotStateFor(phase: string): DshStateDotState {
-  if (phase === 'session_ready') return 'done'
+function interpolateParams(template: string, params: Record<string, string | number>): string {
+  return template.replace(/\{(\w+)\}/gu, (_m, key: string) => String(params[key] ?? `{${key}}`))
+}
+
+function dotStateFor(phase: string, quotaLevel: 'none' | 'ok' | 'warning' | 'exhausted', pillWarning: boolean): DshStateDotState {
   if (phase === 'connecting' || phase === 'handshaked') return 'ongoing'
   if (phase === 'paused') return 'warning'
-  if (phase === 'error') return 'error'
+  if (phase === 'error' || quotaLevel === 'exhausted') return 'error'
+  if (pillWarning) return 'warning'
+  if (phase === 'session_ready') return 'done'
   return 'idle'
 }
 
@@ -69,11 +80,20 @@ export function createHeaderPill(
 
     const t = props.t ?? props.tLocale ?? defaultTranslate
     const tr = (key: string, fallback: string) => t?.(key) ?? fallback
+    const trp = (key: string, fallback: string, params: Record<string, string | number>) => {
+      const raw = t?.(key, params)
+      return raw === undefined || raw === key ? interpolateParams(fallback, params) : interpolateParams(raw, params)
+    }
+
     const session = snap.sessionState
     const paused = snap.settings?.paused === true || session?.paused === true
     const hasError = snap.settings?.problem !== undefined || snap.model?.status === 'error'
     const phase = paused ? 'paused' : hasError ? 'error' : session?.connectionPhase ?? 'detached'
-    const dotState = dotStateFor(phase)
+
+    const quota = session?.quota ?? undefined
+    const quotaAlert = summarizeQuotaAlert(quota)
+    const costText = formatSessionCost(session?.sessionCost)
+    const dotState = dotStateFor(phase, quotaAlert.level, quotaAlert.pillWarning)
 
     const phaseLabel = phase === 'session_ready' ? tr('acpPhaseReady', 'Ready')
       : phase === 'connecting' || phase === 'handshaked' ? tr('acpPhaseConnecting', 'Connecting')
@@ -86,7 +106,40 @@ export function createHeaderPill(
       session?.processId === undefined ? undefined : `PID ${String(session.processId)}`,
       session?.acpSessionId === undefined ? undefined : session.acpSessionId.slice(0, 8),
     ].filter(Boolean).join(' · ')
-    const tooltipLabel = `${snap.route.label} · ${phaseLabel}`
+
+    const multiPool = (quota?.pools.length ?? 0) > 1
+    const quotaLines: string[] = []
+    if (quota !== undefined) {
+      for (const pool of quota.pools) {
+        for (const meter of pool.meters) {
+          if (quotaLines.length >= MAX_HEADER_QUOTA_ROWS) break
+          quotaLines.push(formatQuotaMeterLine(pool, meter, {
+            multiPool,
+            formatReset: time => trp('acpQuotaResetsIn', 'resets in {time}', { time }),
+          }))
+        }
+      }
+    }
+    const quotaNote = quotaLines.length === 0 && quota?.note !== undefined && quota.note.trim() !== ''
+      ? quota.note.trim()
+      : undefined
+    const costLine = costText === undefined
+      ? undefined
+      : trp('acpSessionCostLabel', 'Session cost: {cost}', { cost: costText })
+
+    const headlineTooltip = quotaAlert.headline !== undefined
+      ? (quotaAlert.headline.usedPercent !== undefined
+        ? `${quotaAlert.headline.meterLabel}: ${String(quotaAlert.headline.usedPercent)}%`
+        : quotaAlert.headline.meterLabel)
+      : costText
+    const tooltipLabel = [snap.route.label, phaseLabel, headlineTooltip].filter(Boolean).join(' · ')
+
+    const pillQuotaBadge = quotaAlert.pillWarning && quotaAlert.headline?.usedPercent !== undefined
+      ? h('span', {
+        className: 'acp-header-quota-badge',
+        'data-acp-quota-level': quotaAlert.level,
+      }, `${String(quotaAlert.headline.usedPercent)}%`)
+      : null
 
     const runMenuAction = (id: string): void => {
       switch (id) {
@@ -94,6 +147,7 @@ export function createHeaderPill(
         case 'pause':
         case 'restart':
         case 'restart_fresh':
+        case 'refresh_quota':
           void store.runAction(id)
           break
         case 'refresh':
@@ -114,8 +168,19 @@ export function createHeaderPill(
       const ChevronDown = primitives.IconChevronDownOutlineRegular
       const iconOf = (Icon: unknown) => (Icon === undefined ? undefined : h(Icon, { size: 14 }))
 
+      const usageMetaEntries: DshMenuEntry[] = [
+        ...quotaLines.map((line, index): DshMenuEntry => ({
+          type: 'label',
+          id: `quota-${String(index)}`,
+          text: line,
+        })),
+        ...(quotaNote === undefined ? [] : [{ type: 'label' as const, id: 'quota-note', text: quotaNote }]),
+        ...(costLine === undefined ? [] : [{ type: 'label' as const, id: 'session-cost', text: costLine }]),
+      ]
+
       const items: DshMenuEntry[] = [
         { type: 'label', id: 'status', text: statusMeta },
+        ...usageMetaEntries,
         { type: 'separator', id: 'sep-status' },
         paused
           ? { id: 'resume', label: tr('acpActionResume', 'Resume'), icon: iconOf(primitives.IconPlayOutlineRegular) }
@@ -123,6 +188,7 @@ export function createHeaderPill(
         { id: 'restart', label: tr('acpActionRestart', 'Restart CLI'), icon: iconOf(primitives.IconRefreshOutlineRegular) },
         { id: 'restart_fresh', label: tr('acpActionRestartFresh', 'New ACP context'), icon: iconOf(primitives.IconNewChatOutlineRegular) },
         { id: 'refresh', label: tr('acpActionRefresh', 'Refresh options'), icon: iconOf(primitives.IconRefreshOutlineRegular) },
+        { id: 'refresh_quota', label: tr('acpActionRefreshQuota', 'Refresh usage'), icon: iconOf(primitives.IconRefreshOutlineRegular) },
         { type: 'separator', id: 'sep-diag' },
         { id: 'diagnostics', label: tr('acpCopyDiagnostics', 'Copy diagnostics'), icon: iconOf(primitives.IconCopyOutlineRegular) },
       ]
@@ -144,6 +210,7 @@ export function createHeaderPill(
       },
         dot,
         h('span', { className: 'acp-header-label' }, snap.route.label),
+        pillQuotaBadge,
         ChevronDown !== undefined ? h(ChevronDown, { size: 12, className: 'acp-header-chevron', 'aria-hidden': true }) : null,
       )
 
@@ -183,15 +250,20 @@ export function createHeaderPill(
       h('summary', { className: 'acp-header-pill-summary', title: tooltipLabel },
         h('span', { className: 'acp-header-dot', style: { background: fallbackDotColor(dotState) }, 'aria-hidden': true }),
         h('span', { className: 'acp-header-label' }, snap.route.label),
+        pillQuotaBadge,
       ),
       h('div', { className: 'acp-header-menu', role: 'menu' },
         h('div', { className: 'acp-header-menu-meta' }, statusMeta),
+        ...quotaLines.map((line, index) => h('div', { key: `quota-${String(index)}`, className: 'acp-header-menu-meta' }, line)),
+        quotaNote === undefined ? null : h('div', { key: 'quota-note', className: 'acp-header-menu-meta' }, quotaNote),
+        costLine === undefined ? null : h('div', { key: 'session-cost', className: 'acp-header-menu-meta' }, costLine),
         paused
           ? h('button', { key: 'resume', type: 'button', role: 'menuitem', className: 'acp-header-menu-item', onClick: closeOnClick(() => runMenuAction('resume')) }, tr('acpActionResume', 'Resume'))
           : h('button', { key: 'pause', type: 'button', role: 'menuitem', className: 'acp-header-menu-item', onClick: closeOnClick(() => runMenuAction('pause')) }, tr('acpActionPause', 'Pause')),
         h('button', { key: 'restart', type: 'button', role: 'menuitem', className: 'acp-header-menu-item', onClick: closeOnClick(() => runMenuAction('restart')) }, tr('acpActionRestart', 'Restart CLI')),
         h('button', { key: 'fresh', type: 'button', role: 'menuitem', className: 'acp-header-menu-item', onClick: closeOnClick(() => runMenuAction('restart_fresh')) }, tr('acpActionRestartFresh', 'New ACP context')),
         h('button', { key: 'refresh', type: 'button', role: 'menuitem', className: 'acp-header-menu-item', onClick: closeOnClick(() => runMenuAction('refresh')) }, tr('acpActionRefresh', 'Refresh options')),
+        h('button', { key: 'refresh_quota', type: 'button', role: 'menuitem', className: 'acp-header-menu-item', onClick: closeOnClick(() => runMenuAction('refresh_quota')) }, tr('acpActionRefreshQuota', 'Refresh usage')),
         h('button', { key: 'diag', type: 'button', role: 'menuitem', className: 'acp-header-menu-item', onClick: closeOnClick(() => runMenuAction('diagnostics')) }, tr('acpCopyDiagnostics', 'Copy diagnostics')),
       ),
     )

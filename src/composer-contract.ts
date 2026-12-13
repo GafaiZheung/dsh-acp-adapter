@@ -1,5 +1,6 @@
 import type { InvocationDescriptor, TypertCodec, TypertRemoteContribution } from '@deepseek-ai/dsh-typert-protocol'
 import type { StructuredProblem } from './shared/error-catalog'
+import type { AcpQuotaSnapshot, AcpSessionCost } from './shared/quota-model'
 
 export const composerNamespace = 'acpComposer'
 const composerPackage = 'dsh-acp-adapter'
@@ -12,6 +13,7 @@ export type ComposerActionKind =
   | 'resume'
   | 'dismiss_notice'
   | 'refresh_catalog'
+  | 'refresh_quota'
 
 export interface ComposerOption {
   currentValue: string
@@ -51,6 +53,8 @@ export interface ComposerSessionState {
   activeToolTitles?: readonly string[]
   plan?: readonly { content: string; status?: string; priority?: string }[]
   contextUsage?: { used: number; size: number } | null
+  sessionCost?: AcpSessionCost | null
+  quota?: AcpQuotaSnapshot | null
 }
 export interface ComposerActionResult {
   ok: boolean

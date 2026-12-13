@@ -27,6 +27,14 @@ const snapshot: BackendStatusSnapshot = {
     env: ['OPENAI_API_KEY'],
     verify: ['codex login status'],
     docs: 'https://github.com/agentclientprotocol/codex-acp',
+    quota: {
+      updatedAt: 1,
+      pools: [{
+        poolId: 'codex',
+        label: 'Codex',
+        meters: [{ meterId: 'primary', usedPercent: 55, window: 'PT5H' }],
+      }],
+    },
   }],
 }
 
@@ -75,5 +83,6 @@ describe('ACP backend status settings group', () => {
     expect(text).toContain('acpStatusDescription')
     expect(text).toContain('Codex CLI')
     expect(text).toContain('npm install -g @agentclientprotocol/codex-acp')
+    expect(text).toContain('5h: 55%')
   })
 })

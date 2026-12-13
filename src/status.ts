@@ -35,6 +35,34 @@ const auth = z.object({
   source: z.enum(['initialize', 'probe', 'update']),
 })
 
+const quotaMeter = z.object({
+  meterId: z.string(),
+  label: z.string().optional(),
+  usedPercent: z.number().optional(),
+  used: z.number().optional(),
+  limit: z.number().optional(),
+  remaining: z.number().optional(),
+  unit: z.string().optional(),
+  window: z.string().optional(),
+  resetsAt: z.string().optional(),
+  status: z.string().optional(),
+})
+
+const quotaPool = z.object({
+  poolId: z.string(),
+  label: z.string().optional(),
+  description: z.string().optional(),
+  state: z.string().optional(),
+  meters: z.array(quotaMeter),
+})
+
+const quota = z.object({
+  pools: z.array(quotaPool),
+  updatedAt: z.number(),
+  source: z.enum(['protocol', 'meta', 'probe']).optional(),
+  note: z.string().optional(),
+})
+
 const status = z.object({
   checkedAt: z.number().int().nonnegative(),
   sidebarIconPlacement: z.enum(['leading', 'trailing']).optional(),
@@ -52,6 +80,7 @@ const status = z.object({
     authHint: z.string().optional(),
     auth: auth.optional(),
     version: z.string().optional(),
+    quota: quota.optional(),
   })),
 })
 

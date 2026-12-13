@@ -51,6 +51,8 @@ const ICON_THEME_STYLES = `
   .acp-header-trigger { gap: 6px; padding: 0 8px; color: var(--dsw-alias-label-secondary); font-weight: 500; }
   .acp-header-trigger:hover, .acp-header-trigger[aria-expanded="true"] { color: var(--dsw-alias-label-primary); background: var(--dsw-alias-interactive-bg-hover); }
   .acp-header-label { max-width: 120px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .acp-header-quota-badge { flex: none; font-size: 11px; line-height: 16px; padding: 0 5px; border-radius: 999px; font-variant-numeric: tabular-nums; background: color-mix(in srgb, var(--dsw-alias-state-warn-primary, #f59e0b) 16%, transparent); color: var(--dsw-alias-state-warn-primary, #d97706); }
+  .acp-header-quota-badge[data-acp-quota-level="exhausted"] { background: color-mix(in srgb, var(--dsw-alias-state-error-primary, #ef4444) 16%, transparent); color: var(--dsw-alias-state-error-primary, #dc2626); }
   .acp-header-chevron { flex: none; color: var(--dsw-alias-label-tertiary); }
   .acp-header-menu-list { min-width: 210px; }
   .acp-header-menu-list[data-anchor-side] { --dsh-menu-window-top: 12px; }

@@ -201,6 +201,7 @@ export const initializeResultSchema = z.looseObject({
       logout: z.unknown().optional(),
       status: z.unknown().optional(),
     }).optional(),
+    quota: z.unknown().optional(),
     promptCapabilities: z.looseObject({}).optional(),
     mcpCapabilities: z.looseObject({}).optional(),
   }).optional(),
@@ -223,6 +224,7 @@ export const initializeResultSchema = z.looseObject({
       logout: z.unknown().optional(),
       status: z.unknown().optional(),
     }).nullish(),
+    quota: z.unknown().optional(),
     providers: z.unknown().optional(),
   }).nullish(),
   authMethods: z.array(authMethodSchema).optional(),
@@ -237,6 +239,36 @@ export const authStatusResponseSchema = z.looseObject({
     description: z.string().nullish(),
     active: z.boolean().nullish(),
   })).optional(),
+})
+
+export const quotaMeterSchema = z.looseObject({
+  meterId: z.string().min(1),
+  label: z.string().nullish(),
+  usedPercent: z.number().finite().min(0).max(1000).nullish(),
+  used: z.number().finite().nullish(),
+  limit: z.number().finite().nullish(),
+  remaining: z.number().finite().nullish(),
+  unit: z.string().nullish(),
+  window: z.string().nullish(),
+  resetsAt: z.string().nullish(),
+  status: z.string().nullish(),
+})
+
+export const quotaPoolSchema = z.looseObject({
+  poolId: z.string().min(1),
+  label: z.string().nullish(),
+  description: z.string().nullish(),
+  state: z.string().nullish(),
+  meters: z.array(quotaMeterSchema).default([]),
+})
+
+export const quotaStatusResponseSchema = z.looseObject({
+  pools: z.array(quotaPoolSchema),
+})
+
+export const usageCostSchema = z.looseObject({
+  amount: z.number().finite().nonnegative(),
+  currency: z.string().min(1),
 })
 
 export const sessionListResultSchema = z.looseObject({

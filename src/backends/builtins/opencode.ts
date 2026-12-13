@@ -1,7 +1,83 @@
 import { defaultAuthHint } from '../../backend-guidance'
 import type { BackendSetup } from '../../backend-guidance'
+import type { AcpQuotaMeter, AcpQuotaPool, AcpQuotaSnapshot } from '../../shared/quota-model'
+import { normalizeResetTimestamp } from '../../shared/quota-model'
 import { opencodeCompanionRule } from '../../shared/question-model'
 import type { BackendDescriptor, BackendDialect } from '../types'
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : undefined
+}
+
+/** Extract optional OpenCode `_meta` quota metrics when advertised by OpenCode extensions/Go/Zen. */
+export function extractOpencodeUsageMeta(
+  meta: Readonly<Record<string, unknown>>,
+  updatedAt = Date.now(),
+): AcpQuotaSnapshot | undefined {
+  const candidate = asRecord(meta['opencode'] ?? meta['_opencode/usage'] ?? meta['_opencode/quota'] ?? meta['quota'])
+  if (candidate === undefined) return undefined
+
+  if (Array.isArray(candidate['pools'])) {
+    const pools: AcpQuotaPool[] = []
+    for (const rawPool of candidate['pools']) {
+      const poolRec = asRecord(rawPool)
+      if (poolRec === undefined || typeof poolRec['poolId'] !== 'string' || !Array.isArray(poolRec['meters'])) continue
+      const meters: AcpQuotaMeter[] = []
+      for (const rawMeter of poolRec['meters']) {
+        const m = asRecord(rawMeter)
+        if (m === undefined || typeof m['meterId'] !== 'string') continue
+        const pct = typeof m['usedPercent'] === 'number' && Number.isFinite(m['usedPercent']) ? m['usedPercent'] : undefined
+        const resetsAt = normalizeResetTimestamp(m['resetsAt'] ?? m['resets_at'])
+        meters.push({
+          meterId: m['meterId'],
+          ...(typeof m['label'] === 'string' ? { label: m['label'] } : {}),
+          ...(pct === undefined ? {} : { usedPercent: pct }),
+          ...(typeof m['window'] === 'string' ? { window: m['window'] } : {}),
+          ...(resetsAt === undefined ? {} : { resetsAt }),
+        })
+      }
+      if (meters.length > 0) {
+        pools.push({
+          poolId: poolRec['poolId'],
+          ...(typeof poolRec['label'] === 'string' ? { label: poolRec['label'] } : {}),
+          meters,
+        })
+      }
+    }
+    if (pools.length > 0) return { pools, updatedAt, source: 'meta' }
+  }
+
+  const meters: AcpQuotaMeter[] = []
+  for (const [key, win] of [
+    ['five_hour', 'PT5H'],
+    ['fiveHour', 'PT5H'],
+    ['weekly', 'P7D'],
+    ['seven_day', 'P7D'],
+    ['monthly', 'P30D'],
+  ] as const) {
+    const entry = asRecord(candidate[key])
+    if (entry === undefined) continue
+    const rawPct = entry['usedPercent'] ?? entry['used_percent']
+    const usedPercent = typeof rawPct === 'number' && Number.isFinite(rawPct) ? rawPct : undefined
+    const resetsAt = normalizeResetTimestamp(entry['resetsAt'] ?? entry['resets_at'])
+    if (usedPercent !== undefined || resetsAt !== undefined) {
+      meters.push({
+        meterId: key,
+        window: win,
+        ...(usedPercent === undefined ? {} : { usedPercent }),
+        ...(resetsAt === undefined ? {} : { resetsAt }),
+      })
+    }
+  }
+  if (meters.length === 0) return undefined
+  return {
+    pools: [{ poolId: 'opencode', label: 'OpenCode', meters }],
+    updatedAt,
+    source: 'meta',
+  }
+}
 
 const OPENCODE_SETUP: BackendSetup = {
   install: ['curl -fsSL https://opencode.ai/v2/install | bash', 'npm install -g @opencode/cli'],
@@ -22,6 +98,9 @@ export const opencodeDialect: BackendDialect = {
     recycleAfterCancel: false,
   },
   companionFieldRule: opencodeCompanionRule,
+  extractQuotaFromUsageMeta(meta) {
+    return extractOpencodeUsageMeta(meta)
+  },
 }
 
 export const opencodeDescriptor: BackendDescriptor = {

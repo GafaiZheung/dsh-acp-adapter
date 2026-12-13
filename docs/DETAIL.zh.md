@@ -59,7 +59,7 @@
 
 - **模型、思考强度与权限模式**：Composer 控件及 `/acp-model`、`/acp-effort`、`/acp-permissions` 展示后端确认的当前值，并按会话与后端持久化，在空闲回收、`--fresh` 重启与新建同后端会话时自动重放。
 - **Kind 感知原生工具视图**：镜像的 `acp_tool` 按 ACP `kind` 路由至 DSH 原生终端、Diff、代码阅读、搜索、网页、问答与通用降级视图，并由 `ErrorBoundary` 兜底。
-- **状态条与头部胶囊**：`AcpStatusDock` 提示缺失 CLI、登录引导、暂停状态、运行中工具和 ACP `plan` 进度；`AcpHeaderPill` 提供重启 CLI、重置上下文、暂停/恢复、刷新选项与一键复制脱敏诊断。
+- **状态条、头部胶囊与套餐用量**：`AcpStatusDock` 在正常回合保持静默，仅在缺失 CLI、登录引导、暂停状态、套餐高水位预警（`>= 85%`）或配额耗尽重置倒计时以及 ACP `plan` 进度时展示；`AcpHeaderPill` 在菜单内展示各后端套餐滑动窗口用量、本会话累计费用（`usage_update.cost`），在 `>= 80%` 时外露百分比预警徽标，并提供重启 CLI、重置上下文、暂停/恢复、刷新选项与刷新套餐用量及一键复制脱敏诊断。**Settings → General → ACP 后端**（点击**检测**后）及 `/acp-usage`、`/acp-status` 亦可查看全局配额状态。
 - **结构化提问**：ACP 表单提问渲染为 DSH 原生问答表单，并将厂商补充字段（Codex `user_note`、Antigravity `_other`、OpenCode `_custom`）折叠为原题的自定义文本入口。
 - **附件**：图片和文件在发送前按握手 `promptCapabilities`（`image`、`embeddedContext`）与 7 MiB 出站预算校验；`/acp-interrupt` 会在取消当前回合前先完成附件预检。
 - **会话标题**：后端 `session_info_update.title` 通过 `ctx.sessionTitle.rename()` 写入（不推送标题的后端在首轮后执行 `session/list` 回退）；用户手动改名后不再被覆盖，且后端声明 `sessionCapabilities.title` 时回写 `session/set_title`。
@@ -80,6 +80,7 @@
 | 不确定哪个后端未安装或未登录 | 运行 `/acp-status`，或打开 **Settings → General → ACP 后端**。 |
 | `ACP_BINARY_NOT_FOUND` | 按 [后端安装与授权指南](backend-setup.zh.md) 安装 CLI，或用 `which <command>` 的绝对路径覆盖 `command`。 |
 | `ACP_AUTH_REQUIRED` | 按报错中的登录命令执行，或在 `backends.<id>.env` 显式配置 API key。 |
+| `ACP_QUOTA_EXCEEDED` | 后端套餐窗口或 API 速率限制已耗尽；运行 `/acp-usage` 查看重置倒计时，或使用 `/acp-model` 切换模型。 |
 | Claude Code 在 macOS Desktop 登录失败 | 在 `backends.claude-code.env` 中显式设置 `CLAUDE_CODE_OAUTH_TOKEN` 或 `ANTHROPIC_API_KEY`。 |
 | `ACP_PROTOCOL_ERROR` | 避免用 `npx` 包装导致下载日志混入 stdout，改用固定二进制。 |
 | `ACP_RESUME_UNAVAILABLE` | 后端拒绝恢复；下一轮会新建 ACP 上下文，DSH 历史仍在。 |

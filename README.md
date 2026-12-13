@@ -18,7 +18,7 @@ ACP Bridge (`dsh-acp-adapter`) connects external [Agent Client Protocol (ACP)](h
 - **Native conversation experience:** Standard user/assistant messages, reasoning, stop, queuing, `/acp-interrupt`, native approval dialogs, and per-backend sidebar icons.
 - **Backend models, effort, and permissions:** Displays backend-confirmed models, thinking effort, and permission modes in the Composer (with persistent replay across restarts and new sessions) plus `/acp-model`, `/acp-effort`, and `/acp-permissions`.
 - **Kind-aware native tool views:** Routes mirrored ACP tool calls by `kind` to DSH native terminal, diff, read, search, web, question, and fallback views behind an `ErrorBoundary`.
-- **Live status and diagnostics:** `AcpStatusDock` surfaces missing CLIs, auth prompts, paused sessions, active tools, and ACP `plan` progress; `AcpHeaderPill` provides restart, fresh-context reset, pause/resume, and redacted diagnostic copy.
+- **Live status, plan usage, and diagnostics:** `AcpStatusDock` surfaces missing CLIs, auth prompts, paused sessions, high-usage quota warnings, and ACP `plan` progress; `AcpHeaderPill` displays plan quota windows, cumulative session cost, restart/reset controls, pause/resume, and redacted diagnostic copy.
 - **Attachments, structured questions, and worktrees:** Sends images/files according to negotiated `promptCapabilities`, maps ACP form elicitations to native DSH forms, synchronizes backend session titles, and supports linked Git worktrees and quiet idle recycling.
 
 ## Supported backends
@@ -76,7 +76,8 @@ Open **Settings → General → ACP backends** (or run `/acp-status` in any sess
 
 | Command | Purpose |
 |---|---|
-| `/acp-status [refresh\|check [backend]]` | Inspect backend executable and sign-in readiness (`refresh` re-resolves binaries; `check` runs `initialize` and reads advertised auth status). |
+| `/acp-status [refresh\|check [backend]]` | Inspect backend executable, sign-in readiness, and cached plan quota (`refresh` re-resolves binaries; `check` runs `initialize` and probes auth/quota). |
+| `/acp-usage [refresh\|all\|<backend>]` | Show plan quota windows, reset countdowns, context occupancy, and cumulative session cost (`refresh` force-polls quota). |
 | `/acp-model [id]` | Open or switch the backend model and persist the choice. |
 | `/acp-effort [level]` | Inspect or switch backend reasoning effort (`thought_level`) and persist it. |
 | `/acp-permissions [mode]` | Inspect or switch the backend permission mode and persist it. |

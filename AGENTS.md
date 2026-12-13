@@ -12,8 +12,8 @@ src/
   bindings.ts             Per-session ACP process binding, cancellation, option persistence
   adapter.ts              Custom `LlmAdapter` (`provider: 'acp'`)
   tools.ts                Mirrored `acp_tool` definition and result/call presentation
-  commands.ts             Slash commands (`/acp-status`, `/acp-model`, `/acp-effort`, `/acp-permissions`, `/acp-pause`, `/acp-resume`, `/acp-restart`, `/acp-doctor`, `/acp-cmd`, `/acp-interrupt`)
-  composer.ts             Host Typert `acpComposer` remote and catalog/context-usage bridge
+  commands.ts             Slash commands (`/acp-status`, `/acp-usage`, `/acp-model`, `/acp-effort`, `/acp-permissions`, `/acp-pause`, `/acp-resume`, `/acp-restart`, `/acp-doctor`, `/acp-cmd`, `/acp-interrupt`)
+  composer.ts             Host Typert `acpComposer` remote and catalog/context-usage/quota bridge
   status.ts               Host Typert `acpStatus` remote for Settings and `/acp-status`
   remotes.ts              Single Typert host contribution registering both remotes
   presets.ts              ACP identity preset registration (`acp-<id>`)
@@ -28,7 +28,7 @@ src/
   acp/                    Zero-SDK ACP v1/v2 NDJSON JSON-RPC 2.0 client, normalizer, tool/background trackers, permission gate
   backends/               `BackendDescriptor` & `BackendDialect` SPI, registry, `ExecutableResolver`, built-ins
   bridge/                 Dual session/turn FSM (`session-fsm.ts`) and redacted diagnostics ring (`diagnostics.ts`)
-  shared/                 Pure Host/Client shared contracts (`error-catalog.ts`, `file-links.ts`, `question-model.ts`, `tool-presentation.ts`)
+  shared/                 Pure Host/Client shared contracts (`error-catalog.ts`, `file-links.ts`, `question-model.ts`, `quota-model.ts`, `tool-presentation.ts`)
   client/                 Browser IIFE bundle: sidebar icons, composer controls, status dock, header pill, `tool.call.toolview` router, `host-compat/`
 locale/
   en.json, zh.json        Client i18n dictionaries and `meta.detail` pointers (must stay key- and placeholder-identical)

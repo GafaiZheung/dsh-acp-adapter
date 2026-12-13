@@ -14,7 +14,7 @@
  * `{ used, size }` is context-window occupancy, not this call's token delta.
  * Usage is emitted only from `PromptResponse.usage` (see client.ts).
  */
-import type { AcpAvailableCommand, AcpContextUsage, AcpEvent, AcpLogger } from './types'
+import type { AcpAvailableCommand, AcpContextUsage, AcpEvent, AcpLogger, AcpSessionCost } from './types'
 import {
   parseWith,
   sessionUpdateEnvelopeSchema,
@@ -22,6 +22,7 @@ import {
   terminalOutputChunkSchema,
   terminalUpdateSchema,
   toolCallContentChunkSchema,
+  usageCostSchema,
 } from './wire-schema'
 import type {
   SessionUpdate,
@@ -41,6 +42,10 @@ export interface NormalizerOptions {
   readonly onConfigOptions?: (options: readonly unknown[]) => void
   readonly onMode?: (mode: string) => void
   readonly onContextUsage?: (sessionId: string, usage: AcpContextUsage) => void
+  /** Cumulative session cost from `usage_update.cost`. */
+  readonly onSessionCost?: (sessionId: string, cost: AcpSessionCost) => void
+  /** Optional extensibility `_meta` object attached to `usage_update`. */
+  readonly onUsageMeta?: (sessionId: string, meta: Readonly<Record<string, unknown>>) => void
   /** Backend-generated title from `session_info_update` (also during load replay). */
   readonly onSessionInfo?: (sessionId: string, title: string) => void
   /** Backend-advertised slash commands from `available_commands_update`. */
@@ -134,10 +139,22 @@ export class AcpNormalizer {
       }
     }
     if (envelope.update.sessionUpdate === 'usage_update') {
-      const { used, size } = envelope.update
+      const { used, size, cost, _meta } = envelope.update
       if (typeof used === 'number' && Number.isSafeInteger(used) && used >= 0
         && typeof size === 'number' && Number.isSafeInteger(size) && size > 0) {
         this.options.onContextUsage?.(envelope.sessionId, { used, size })
+      }
+      if (cost !== undefined && cost !== null) {
+        const parsedCost = usageCostSchema.safeParse(cost)
+        if (parsedCost.success) {
+          this.options.onSessionCost?.(envelope.sessionId, {
+            amount: parsedCost.data.amount,
+            currency: parsedCost.data.currency,
+          })
+        }
+      }
+      if (typeof _meta === 'object' && _meta !== null && !Array.isArray(_meta)) {
+        this.options.onUsageMeta?.(envelope.sessionId, _meta as Record<string, unknown>)
       }
     } else if (this.suppressing) {
       this.logger?.debug(`${this.label}: suppressed replayed update ${envelope.update.sessionUpdate}`)
