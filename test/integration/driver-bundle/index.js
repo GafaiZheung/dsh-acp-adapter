@@ -1,5 +1,5 @@
 /**
- * Isolated-composition integration driver for `@local/dsh-acp-bridge`.
+ * Isolated-composition integration driver for `dsh-acp-bridge`.
  *
  * The ordinary headless runner composes no agent-preset roster, so this
  * test-only plugin does what a browser session would do: it creates a session

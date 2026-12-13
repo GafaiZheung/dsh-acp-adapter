@@ -1,5 +1,5 @@
 {
-  "name": "@local/dsh-acp-bridge",
+  "name": "dsh-acp-bridge",
   "version": "0.2.0",
   "description": "Use external ACP agent CLIs (Codex, Claude Code, Antigravity, OpenCode) as normal DSH sessions.",
   "license": "MIT",
@@ -46,6 +46,9 @@
     "node": ">=22.0.0",
     "dsh": ">=0.3.0-rc.1"
   },
+  "publishConfig": {
+    "access": "public"
+  },
   "dsh": {
     "manifestVersion": 1,
     "bundle": {
@@ -67,6 +70,8 @@
     "verify:bundle": "node scripts/setup.mjs verify-bundle",
     "prepare": "node scripts/setup.mjs prepare",
     "prepack": "pnpm run typecheck && pnpm run build && pnpm run verify:bundle",
+    "release:index": "node scripts/setup.mjs market-index",
+    "release:check": "node scripts/setup.mjs release-check",
     "setup": "node scripts/setup.mjs",
     "doctor": "node scripts/setup.mjs doctor",
     "test:unit": "vitest run test/acp-unit test/dsh-unit",
@@ -81,12 +86,12 @@
     "zod": "4.6.6"
   },
   "peerDependencies": {
-    "@deepseek-ai/cordis": "~4.2.0",
+    "@deepseek-ai/cordis": "^4.2.0",
     "@deepseek-ai/dsh-llm": ">=0.3.0-rc.1",
     "@deepseek-ai/dsh-storage-domain": ">=0.3.0-rc.1",
     "@deepseek-ai/dsh-tools": ">=0.3.0-rc.1",
     "@deepseek-ai/dsh-typert-protocol": ">=0.3.0-rc.1",
-    "@deepseek-ai/schemastery": "~3.20.0"
+    "@deepseek-ai/schemastery": "^3.20.0"
   },
   "devDependencies": {
     "@agentclientprotocol/sdk": "1.4.0",

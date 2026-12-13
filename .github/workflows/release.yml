@@ -1,0 +1,142 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Run all release checks and npm publish --dry-run without publishing'
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+  id-token: write
+
+jobs:
+  release:
+    name: Publish npm package, DSH market index & GitHub Release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          registry-url: 'https://registry.npmjs.org'
+          cache: 'pnpm'
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Resolve release metadata
+        id: meta
+        run: |
+          PKG_VERSION="$(node -p "require('./package.json').version")"
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            RELEASE_TAG="${GITHUB_REF_NAME}"
+          else
+            RELEASE_TAG="v${PKG_VERSION}"
+          fi
+          if [[ "${PKG_VERSION}" == *-* ]]; then
+            IS_PRERELEASE="true"
+            NPM_TAG="next"
+            CHECK_EXTRA="--allow-prerelease"
+          else
+            IS_PRERELEASE="false"
+            NPM_TAG="latest"
+            CHECK_EXTRA=""
+          fi
+          echo "version=${PKG_VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "tag=${RELEASE_TAG}" >> "${GITHUB_OUTPUT}"
+          echo "prerelease=${IS_PRERELEASE}" >> "${GITHUB_OUTPUT}"
+          echo "npm_tag=${NPM_TAG}" >> "${GITHUB_OUTPUT}"
+          echo "check_extra=${CHECK_EXTRA}" >> "${GITHUB_OUTPUT}"
+
+      - name: Build, test, and run release preflight
+        run: |
+          pnpm run typecheck
+          pnpm run build
+          pnpm run verify:bundle
+          pnpm test
+          node scripts/setup.mjs release-check --tag "${{ steps.meta.outputs.tag }}" ${{ steps.meta.outputs.check_extra }}
+
+      - name: Pack release tarball
+        run: node scripts/setup.mjs pack --out .dist
+
+      - name: Publish to npm
+        env:
+          NPM_TOKEN_SECRET: ${{ secrets.NPM_TOKEN }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+        run: |
+          TARBALL=".dist/dsh-acp-bridge-${{ steps.meta.outputs.version }}.tgz"
+          if [[ "${DRY_RUN}" == "true" ]]; then
+            npm publish "${TARBALL}" --dry-run --access public --tag "${{ steps.meta.outputs.npm_tag }}"
+            exit 0
+          fi
+          if [[ -n "${NPM_TOKEN_SECRET}" ]]; then
+            export NODE_AUTH_TOKEN="${NPM_TOKEN_SECRET}"
+            npm publish "${TARBALL}" --provenance --access public --tag "${{ steps.meta.outputs.npm_tag }}"
+          else
+            # Trusted Publishing (OIDC) requires npm >= 11.5.1 and no placeholder _authToken in .npmrc.
+            npm install -g npm@^11
+            if [[ -n "${NPM_CONFIG_USERCONFIG:-}" && -f "${NPM_CONFIG_USERCONFIG}" ]]; then
+              grep -v '_authToken' "${NPM_CONFIG_USERCONFIG}" > "${NPM_CONFIG_USERCONFIG}.tmp" || true
+              mv "${NPM_CONFIG_USERCONFIG}.tmp" "${NPM_CONFIG_USERCONFIG}"
+            fi
+            npm publish "${TARBALL}" --provenance --access public --tag "${{ steps.meta.outputs.npm_tag }}"
+          fi
+
+      - name: Build merged DSH plugin market index
+        run: |
+          MERGE_ARGS=()
+          if git fetch origin market-index:refs/remotes/origin/market-index >/dev/null 2>&1; then
+            git show origin/market-index:index.json > .dist/prev-index.json
+            MERGE_ARGS=(--merge .dist/prev-index.json)
+          fi
+          node scripts/setup.mjs market-index \
+            --out .dist/index.json \
+            "${MERGE_ARGS[@]}" \
+            --timestamp "$(date +%s)"
+
+      - name: Update market-index branch
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          BLOB="$(git hash-object -w .dist/index.json)"
+          TREE="$(printf '100644 blob %s\tindex.json\n' "${BLOB}" | git mktree)"
+          if git rev-parse --verify refs/remotes/origin/market-index >/dev/null 2>&1; then
+            COMMIT="$(git commit-tree "${TREE}" -p refs/remotes/origin/market-index -m "chore(index): publish ${{ steps.meta.outputs.tag }}")"
+          else
+            COMMIT="$(git commit-tree "${TREE}" -m "chore(index): publish ${{ steps.meta.outputs.tag }}")"
+          fi
+          git push origin "${COMMIT}:refs/heads/market-index"
+
+      - name: Create GitHub Release
+        if: ${{ github.ref_type == 'tag' && !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          PRERELEASE_FLAG=()
+          if [[ "${{ steps.meta.outputs.prerelease }}" == "true" ]]; then
+            PRERELEASE_FLAG=(--prerelease)
+          fi
+          gh release create "${{ steps.meta.outputs.tag }}" \
+            .dist/dsh-acp-bridge-${{ steps.meta.outputs.version }}.tgz \
+            .dist/index.json \
+            --verify-tag \
+            --generate-notes \
+            "${PRERELEASE_FLAG[@]}"

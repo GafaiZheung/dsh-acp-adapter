@@ -1,5 +1,5 @@
 /**
- * Host entry for `@local/dsh-acp-bridge`.
+ * Host entry for `dsh-acp-bridge`.
  *
  * The plugin is a normal Cordis plugin: it registers a custom `LlmAdapter`
  * (provider `acp`), the `acp_tool` reflection tool, the `acp` session

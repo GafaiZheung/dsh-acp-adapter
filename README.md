@@ -8,7 +8,7 @@
 
 <p align="center">English | <a href="README.zh.md">中文</a></p>
 
-ACP Bridge (`@local/dsh-acp-bridge`) connects external [Agent Client Protocol (ACP)](https://agentclientprotocol.com/) v1 agent CLIs to [DeepSeek Harness (DSH)](https://github.com/deepseek-ai/deepseek-harness). Connected agents appear in the normal DSH sidebar, timeline, and approval flow while keeping each CLI's own models, tools, permission modes, and sign-in state.
+ACP Bridge (`dsh-acp-bridge`) connects external [Agent Client Protocol (ACP)](https://agentclientprotocol.com/) v1 agent CLIs to [DeepSeek Harness (DSH)](https://github.com/deepseek-ai/deepseek-harness). Connected agents appear in the normal DSH sidebar, timeline, and approval flow while keeping each CLI's own models, tools, permission modes, and sign-in state.
 
 > **Security notice:** Supports ACP **v1** only. External CLIs run with DSH Host user privileges and are **not covered by the DSH sandbox**. Host credentials and `DSH_*` variables are scrubbed before spawning; approvals fail closed.
 
@@ -38,13 +38,19 @@ Full installation, authentication, Desktop `PATH`, custom backend, and error-cod
 
 Requires Node.js `>= 22.0.0` and DSH `>= 0.3.0-rc.1`.
 
-**From GitHub (direct git install):**
+**From npm (recommended — enables native DSH update detection):**
+
+Open **Plugins → Add plugin** in DSH and enter `dsh-acp-bridge`, or install from the CLI:
 
 ```sh
-dsh plugin --profile <profile> add github:GafaiZheung/dsh-acp-adapter
+dsh plugin --profile <profile> add dsh-acp-bridge
 ```
 
-When using pnpm ≥ 10, `dsh` prompts you to authorize this package's `prepare` build script in the profile's `pnpm-workspace.yaml` (`allowBuilds`) before re-running `add`. To install without build-script authorization, pack an offline `.tgz` tarball instead (see [docs/development.md](docs/development.md#local-installation-and-distribution)).
+Registry installs include prebuilt bundles (`index.js`, `client.js`), require no build-script authorization, and allow DSH to detect and install updates from **Plugins → ACP Bridge** or via **Refresh** on the **Plugins** list.
+
+**From DSH Discover (optional Custom Plugin Index):**
+
+If you enable **Custom Plugin Index** under **Plugins → Experimental plugins**, add `https://raw.githubusercontent.com/GafaiZheung/dsh-acp-adapter/market-index/index.json` (or `https://github.com/GafaiZheung/dsh-acp-adapter`) in the **Discover** tab to browse and install `dsh-acp-bridge`.
 
 **From a local checkout:**
 
@@ -56,7 +62,7 @@ pnpm run doctor
 pnpm run setup -- install --profile desktop
 ```
 
-Restart DSH after installing or updating. When linked via `link:`, run `pnpm run build` after editing `src/`.
+Restart DSH when prompted. When linked via `link:`, run `pnpm run build` after editing `src/`.
 
 ### 2. Install and sign in to a backend CLI
 

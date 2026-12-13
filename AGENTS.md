@@ -1,6 +1,6 @@
 # AGENTS.md
 
-`dsh-acp-adapter` (`@local/dsh-acp-bridge`) is a DeepSeek Harness (DSH) Cordis plugin bundle that runs external Agent Client Protocol (ACP) v1 CLIs as ordinary DSH sessions. Read [docs/architecture.md](docs/architecture.md) before modifying `src/`; follow [docs/AGENTS.md](docs/AGENTS.md) for all documentation changes.
+`dsh-acp-adapter` (`dsh-acp-bridge`) is a DeepSeek Harness (DSH) Cordis plugin bundle that runs external Agent Client Protocol (ACP) v1 CLIs as ordinary DSH sessions. Read [docs/architecture.md](docs/architecture.md) before modifying `src/`; follow [docs/AGENTS.md](docs/AGENTS.md) for all documentation changes.
 
 ## Repository layout
 
@@ -33,7 +33,9 @@ src/
 locale/
   en.json, zh.json        Client i18n dictionaries and `meta.detail` pointers (must stay key- and placeholder-identical)
 scripts/
-  setup.mjs               Zero-dependency `prepare`, `verify-bundle`, `doctor`, `pack`, and `install` CLI
+  setup.mjs               Zero-dependency `prepare`, `verify-bundle`, `market-index`, `release-check`, `doctor`, `pack`, and `install` CLI
+index.json                DSH Plugin Market Index Format 1 catalog for `dsh-acp-bridge`
+.github/workflows/        CI (`ci.yml`) and npm + market-index + GitHub Release automation (`release.yml`)
 test/
   acp-unit/               Layer 1: `src/acp/` unit tests
   acp-contract/           Layer 2: real-pipe `StdioAcpClient` vs `test/fake-acp.mjs` + SDK schema validation
@@ -51,6 +53,8 @@ pnpm install              # Node.js >= 22; runs `prepare` to build index.js and 
 pnpm run typecheck        # tsc --noEmit (strict + noUncheckedIndexedAccess)
 pnpm run build            # esbuild host ESM (index.js) + client IIFE (client.js)
 pnpm run verify:bundle    # enforces zero-SDK host, external React client, < 200 KB client budget
+pnpm run release:index    # regenerate and validate root DSH Plugin Market Index (index.json)
+pnpm run release:check    # full pre-release manifest, locale, bundle, and market-index validation
 pnpm test                 # all Vitest suites (acp-unit, acp-contract, dsh-unit, client-unit)
 pnpm run test:layer3      # isolated DSH_HOME composition check (requires local `dsh` binary)
 pnpm run doctor           # inspect Node, DSH, build artifacts, and installed backend CLIs

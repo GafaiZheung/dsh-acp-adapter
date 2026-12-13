@@ -1,0 +1,80 @@
+{
+  "format": 1,
+  "title": {
+    "en": "ACP Bridge Plugin Index",
+    "zh": "ACP 桥接插件索引"
+  },
+  "description": {
+    "en": "Official DSH plugin index for dsh-acp-bridge.",
+    "zh": "dsh-acp-bridge 官方 DSH 插件索引。"
+  },
+  "metadata": {
+    "categories": {
+      "agents": {
+        "title": {
+          "en": "External Agents",
+          "zh": "外部智能体"
+        }
+      }
+    },
+    "labels": {
+      "acp": {
+        "title": {
+          "en": "ACP",
+          "zh": "ACP"
+        }
+      }
+    },
+    "sortKeys": {}
+  },
+  "plugins": [
+    {
+      "name": "dsh-acp-bridge",
+      "title": {
+        "en": "ACP Bridge",
+        "zh": "ACP 桥接"
+      },
+      "description": {
+        "en": "Connect Codex CLI, Claude Code, Antigravity, OpenCode, and other ACP agents to DSH. Install and sign in to the backend CLI, then pick its preset in New Session; run /acp-status to check installation and sign-in state.",
+        "zh": "把 Codex CLI、Claude Code、Antigravity、OpenCode 等外部 ACP agent 接入 DSH。安装并登录后端 CLI 后，在 New Session 里选择对应 preset；运行 /acp-status 可查看安装与登录状态。"
+      },
+      "icon": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAxMjggMTI4IiB3aWR0aD0iMTI4IiBoZWlnaHQ9IjEyOCIgcm9sZT0iaW1nIiBhcmlhLWxhYmVsbGVkYnk9ImFjcC1icmlkZ2UtaWNvbi10aXRsZSI+CiAgPHRpdGxlIGlkPSJhY3AtYnJpZGdlLWljb24tdGl0bGUiPkFDUCBCcmlkZ2U8L3RpdGxlPgogIDxkZWZzPgogICAgPGxpbmVhckdyYWRpZW50IGlkPSJhY3AtYmciIHgxPSIxOCIgeTE9IjEwIiB4Mj0iMTEyIiB5Mj0iMTIwIiBncmFkaWVudFVuaXRzPSJ1c2VyU3BhY2VPblVzZSI+CiAgICAgIDxzdG9wIG9mZnNldD0iMCIgc3RvcC1jb2xvcj0iIzE3MjU1NCIvPgogICAgICA8c3RvcCBvZmZzZXQ9IjAuNTQiIHN0b3AtY29sb3I9IiMxZDRlZDgiLz4KICAgICAgPHN0b3Agb2Zmc2V0PSIxIiBzdG9wLWNvbG9yPSIjMDg5MWIyIi8+CiAgICA8L2xpbmVhckdyYWRpZW50PgogICAgPGxpbmVhckdyYWRpZW50IGlkPSJhY3AtYnJpZGdlIiB4MT0iNDgiIHkxPSI2NCIgeDI9IjgwIiB5Mj0iNjQiIGdyYWRpZW50VW5pdHM9InVzZXJTcGFjZU9uVXNlIj4KICAgICAgPHN0b3Agb2Zmc2V0PSIwIiBzdG9wLWNvbG9yPSIjYTVmM2ZjIi8+CiAgICAgIDxzdG9wIG9mZnNldD0iMC41IiBzdG9wLWNvbG9yPSIjZmZmZmZmIi8+CiAgICAgIDxzdG9wIG9mZnNldD0iMSIgc3RvcC1jb2xvcj0iIzY3ZThmOSIvPgogICAgPC9saW5lYXJHcmFkaWVudD4KICAgIDxyYWRpYWxHcmFkaWVudCBpZD0iYWNwLWdsb3ciIGN4PSIwLjMyIiBjeT0iMC4xOCIgcj0iMC44MiI+CiAgICAgIDxzdG9wIG9mZnNldD0iMCIgc3RvcC1jb2xvcj0iI2ZmZmZmZiIgc3RvcC1vcGFjaXR5PSIwLjI4Ii8+CiAgICAgIDxzdG9wIG9mZnNldD0iMC41MiIgc3RvcC1jb2xvcj0iI2ZmZmZmZiIgc3RvcC1vcGFjaXR5PSIwLjA2Ii8+CiAgICAgIDxzdG9wIG9mZnNldD0iMSIgc3RvcC1jb2xvcj0iI2ZmZmZmZiIgc3RvcC1vcGFjaXR5PSIwIi8+CiAgICA8L3JhZGlhbEdyYWRpZW50PgogIDwvZGVmcz4KCiAgPHJlY3QgeD0iNiIgeT0iNiIgd2lkdGg9IjExNiIgaGVpZ2h0PSIxMTYiIHJ4PSIyOCIgZmlsbD0idXJsKCNhY3AtYmcpIi8+CiAgPHJlY3QgeD0iNi43NSIgeT0iNi43NSIgd2lkdGg9IjExNC41IiBoZWlnaHQ9IjExNC41IiByeD0iMjcuMjUiIGZpbGw9InVybCgjYWNwLWdsb3cpIiBzdHJva2U9IiNmZmZmZmYiIHN0cm9rZS1vcGFjaXR5PSIwLjE2IiBzdHJva2Utd2lkdGg9IjEuNSIvPgoKICA8IS0tIFR3byBhZ2VudCBicmFja2V0cyBqb2luZWQgYnkgYSBicmlkZ2UuIEV4cGxpY2l0IGNvbG9ycyBrZWVwIHRoZSB0aWxlCiAgICAgICByZWFkYWJsZSB3aGVuIERTSCByZW5kZXJzIHRoZSBTVkcgdGhyb3VnaCBhbiA8aW1nPiBkYXRhIFVSTC4gLS0+CiAgPHBhdGggZD0iTTQ2IDM5IEwzMCA2NCBMNDYgODkiIGZpbGw9Im5vbmUiIHN0cm9rZT0iI2ZmZmZmZiIgc3Ryb2tlLXdpZHRoPSI3LjUiIHN0cm9rZS1saW5lY2FwPSJyb3VuZCIgc3Ryb2tlLWxpbmVqb2luPSJyb3VuZCIvPgogIDxwYXRoIGQ9Ik04MiAzOSBMOTggNjQgTDgyIDg5IiBmaWxsPSJub25lIiBzdHJva2U9IiNmZmZmZmYiIHN0cm9rZS13aWR0aD0iNy41IiBzdHJva2UtbGluZWNhcD0icm91bmQiIHN0cm9rZS1saW5lam9pbj0icm91bmQiLz4KICA8cGF0aCBkPSJNNTAgNjQgSDU4IiBmaWxsPSJub25lIiBzdHJva2U9InVybCgjYWNwLWJyaWRnZSkiIHN0cm9rZS13aWR0aD0iNS41IiBzdHJva2UtbGluZWNhcD0icm91bmQiLz4KICA8cGF0aCBkPSJNNzAgNjQgSDc4IiBmaWxsPSJub25lIiBzdHJva2U9InVybCgjYWNwLWJyaWRnZSkiIHN0cm9rZS13aWR0aD0iNS41IiBzdHJva2UtbGluZWNhcD0icm91bmQiLz4KICA8Y2lyY2xlIGN4PSI2NCIgY3k9IjY0IiByPSI2LjIiIGZpbGw9IiNmZmZmZmYiLz4KICA8Y2lyY2xlIGN4PSI2NCIgY3k9IjY0IiByPSIyLjYiIGZpbGw9IiMwYzRhNmUiLz4KPC9zdmc+Cg==",
+      "author": "GafaiZheung",
+      "homepage": "https://github.com/GafaiZheung/dsh-acp-adapter#readme",
+      "repository": {
+        "url": "https://github.com/GafaiZheung/dsh-acp-adapter"
+      },
+      "metadata": {
+        "category": "agents",
+        "keywords": [
+          "dsh",
+          "dsh-plugin",
+          "deepseek-harness",
+          "cordis",
+          "acp",
+          "agent-client-protocol",
+          "codex",
+          "claude-code",
+          "antigravity",
+          "opencode"
+        ],
+        "labels": [
+          "acp"
+        ],
+        "sortKeys": {}
+      },
+      "versions": [
+        {
+          "version": "0.2.0",
+          "publishTimestamp": 1797175192,
+          "source": {
+            "type": "npm"
+          },
+          "engines": {
+            "dsh": ">=0.3.0-rc.1"
+          }
+        }
+      ]
+    }
+  ]
+}

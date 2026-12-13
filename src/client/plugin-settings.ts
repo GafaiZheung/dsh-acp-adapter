@@ -1,5 +1,5 @@
 /**
- * DSH Plugin Settings page (`plugins.bundle.config`) for `@local/dsh-acp-bridge`.
+ * DSH Plugin Settings page (`plugins.bundle.config`) for `dsh-acp-bridge`.
  *
  * Binds `ctx.configForms.get('acp-bridge')`, stages validated edits with
  * overridden badges and per-field reset, and commits atomically via

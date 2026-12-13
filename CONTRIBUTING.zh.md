@@ -2,7 +2,7 @@
 
 [English](CONTRIBUTING.md) | 中文
 
-感谢你参与 `dsh-acp-adapter`（`@local/dsh-acp-bridge`）的建设！欢迎社区提交缺陷报告、新后端适配、文档改进和 Pull Request。
+感谢你参与 `dsh-acp-adapter`（`dsh-acp-bridge`）的建设！欢迎社区提交缺陷报告、新后端适配、文档改进和 Pull Request。
 
 在修改代码或文档之前，请先阅读 [AGENTS.md](AGENTS.md)、[架构文档](docs/architecture.zh.md) 和 [开发指南](docs/development.zh.md)。
 
