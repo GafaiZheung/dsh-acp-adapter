@@ -21,6 +21,7 @@ import { formatProblemTag } from '../../shared/error-catalog'
 import { summarizeQuotaAlert } from '../../shared/quota-model'
 import type { DshStateDotState, DshUiPrimitives } from '../host-compat/ui-primitives'
 import type { SlotProps } from '../index'
+import { renderQuotaRing } from './quota-panel'
 
 export interface DockReactLike {
   createElement(type: unknown, props?: Record<string, unknown> | null, ...children: unknown[]): unknown
@@ -181,10 +182,10 @@ export function createStatusDock(
         actions.push(renderActionButton('refresh-quota', 'refresh_quota', tr('acpActionRefreshQuota', 'Refresh usage'), () => { void store.runAction('refresh_quota') }, 'outline'))
       } else {
         tone = 'warn'
-        summaryText = headline.usedPercent !== undefined
-          ? trp('acpDockQuotaWarning', '{label} plan usage at {percent}% ({meter})', {
+        summaryText = headline.remainingPercent !== undefined
+          ? trp('acpDockQuotaWarningLeft', '{label} quota low: {percent}% left ({meter})', {
             label: snap.route.label,
-            percent: headline.usedPercent,
+            percent: headline.remainingPercent,
             meter: meterDisplay,
           })
           : trp('acpDockQuotaWarningNoPercent', '{label} plan usage nearing limit ({meter})', {
@@ -192,7 +193,7 @@ export function createStatusDock(
             meter: meterDisplay,
           })
         if (headline.resetsIn !== undefined) {
-          detailText = trp('acpQuotaResetsIn', 'resets in {time}', { time: headline.resetsIn })
+          detailText = trp('acpQuotaResetsInTitle', 'Resets in {time}', { time: headline.resetsIn })
         }
       }
       if (uiState !== undefined && quotaKey !== undefined) {
@@ -252,15 +253,22 @@ export function createStatusDock(
       )
     }
 
-    const leadIcon = tone === 'error' || tone === 'warn'
-      ? (primitives?.IconWarningOutlineRegular !== undefined
-        ? h('span', { className: 'acp-dock-lead', 'aria-hidden': true }, h(primitives.IconWarningOutlineRegular, { size: 15 }))
-        : StateDot !== undefined ? h(StateDot, { state: tone === 'error' ? 'error' : 'warning', size: 10 }) : null)
-      : cancelling && StateDot !== undefined
-        ? h(StateDot, { state: 'ongoing', size: 12 })
-        : primitives?.IconInfoOutlineRegular !== undefined
-          ? h('span', { className: 'acp-dock-lead', 'aria-hidden': true }, h(primitives.IconInfoOutlineRegular, { size: 15 }))
-          : null
+    const isQuotaBanner = !hasError && !paused && notice === undefined && !cancelling && showQuotaAlert && quotaAlert.headline !== undefined
+    const leadIcon = isQuotaBanner
+      ? h('span', { className: 'acp-dock-lead', 'aria-hidden': true }, renderQuotaRing(React, {
+        remainingPercent: quotaAlert.level === 'exhausted' ? 0 : (quotaAlert.headline?.remainingPercent ?? 15),
+        tone: quotaAlert.level === 'exhausted' ? 'exhausted' : 'warning',
+        size: 18,
+      }))
+      : tone === 'error' || tone === 'warn'
+        ? (primitives?.IconWarningOutlineRegular !== undefined
+          ? h('span', { className: 'acp-dock-lead', 'aria-hidden': true }, h(primitives.IconWarningOutlineRegular, { size: 15 }))
+          : StateDot !== undefined ? h(StateDot, { state: tone === 'error' ? 'error' : 'warning', size: 10 }) : null)
+        : cancelling && StateDot !== undefined
+          ? h(StateDot, { state: 'ongoing', size: 12 })
+          : primitives?.IconInfoOutlineRegular !== undefined
+            ? h('span', { className: 'acp-dock-lead', 'aria-hidden': true }, h(primitives.IconInfoOutlineRegular, { size: 15 }))
+            : null
 
     return h('div', {
       className: 'acp-status-dock',

@@ -337,16 +337,42 @@ describe('AcpStatusDock, AcpHeaderPill, and simultaneous model+effort selection'
     const Dock = createStatusDock(stateful.react, undefined, fakePrimitives)
     const Pill = createHeaderPill(stateful.react, undefined, fakePrimitives)
 
-    // Healthy 42% quota stays completely invisible in AcpStatusDock, while appearing in AcpHeaderPill menu.
+    // Healthy 42% used (58% left) stays completely invisible in AcpStatusDock, while rendering the ring-based Usage panel in AcpHeaderPill Menu.
     expect(Dock({ sessionId: 's1', store })).toBeNull()
     const pill42 = Pill({ sessionId: 's1', store }) as FakeElement
-    const items42 = pill42.props['items'] as Array<Record<string, unknown>>
-    expect(items42.some(i => typeof i['text'] === 'string' && i['text'].includes('5h: 42%'))).toBe(true)
-    expect(items42.some(i => typeof i['text'] === 'string' && i['text'].includes('Session cost: $0.18'))).toBe(true)
-    ;(pill42.props['onSelect'] as (id: string) => void)('refresh_quota')
+    expect(pill42.type).toBe('DshMenu')
+    expect(pill42.props['listClassName']).toContain('acp-header-menu-list-rich')
+    const serialized42 = JSON.stringify(pill42)
+    expect(serialized42).toContain('Usage')
+    expect(serialized42).toContain('Codex')
+    expect(serialized42).toContain('5h limit')
+    expect(serialized42).toContain('58% left')
+    expect(serialized42).toContain('Weekly limit')
+    expect(serialized42).toContain('85% left')
+    expect(serialized42).toContain('acp-quota-ring-fill')
+    expect(serialized42).toContain('Session cost')
+    expect(serialized42).toContain('$0.18')
+
+    // Clicking the DSH Button action inside the Menu invokes refresh_quota.
+    const findNode = (node: unknown, predicate: (el: FakeElement) => boolean): FakeElement | undefined => {
+      if (node === null || node === undefined || typeof node !== 'object') return undefined
+      if (Array.isArray(node)) {
+        for (const item of node) {
+          const found = findNode(item, predicate)
+          if (found !== undefined) return found
+        }
+        return undefined
+      }
+      const el = node as FakeElement
+      if (predicate(el)) return el
+      return findNode(el.children, predicate)
+    }
+    const refreshBtn = findNode(pill42.children, el => el.props?.['data-acp-menu-action'] === 'refresh_quota')
+    expect(refreshBtn?.type).toBe('DshButton')
+    ;(refreshBtn?.props['onClick'] as () => void)()
     expect(runAction).toHaveBeenCalledWith('refresh_quota')
 
-    // 88% triggers both the HeaderPill warning badge/StateDot and the Dock warning card with Dismiss.
+    // 88% used (12% left) triggers both the HeaderPill warning badge/ring/StateDot and the Dock warning card with Dismiss.
     stateful.reset()
     snapshot = {
       ...snapshot,
@@ -365,12 +391,14 @@ describe('AcpStatusDock, AcpHeaderPill, and simultaneous model+effort selection'
     const pill88 = Pill({ sessionId: 's1', store }) as FakeElement
     const trigger88 = ((pill88.props['anchor'] as FakeElement).children[0] as FakeElement)
     expect((trigger88.children[0] as FakeElement).props['state']).toBe('warning')
-    expect(JSON.stringify(trigger88)).toContain('88%')
+    expect(JSON.stringify(trigger88)).toContain('12% left')
+    expect(JSON.stringify(trigger88)).toContain('acp-header-quota-ring')
 
     stateful.reset()
     const dock88 = Dock({ sessionId: 's1', store }) as FakeElement
     expect(dock88.props['data-acp-dock-tone']).toBe('warn')
-    expect(JSON.stringify(dock88)).toContain('88%')
+    expect(JSON.stringify(dock88)).toContain('12% left')
+    expect(JSON.stringify(dock88)).toContain('acp-quota-ring-fill')
 
     // Clicking Dismiss hides the warning for that quota window.
     const actionsDiv = dock88.children[2] as FakeElement
@@ -378,7 +406,7 @@ describe('AcpStatusDock, AcpHeaderPill, and simultaneous model+effort selection'
     ;(dismissBtn.props['onClick'] as () => void)()
     expect(Dock({ sessionId: 's1', store })).toBeNull()
 
-    // Escalating to 100% exhausted re-opens the dock in error tone with Refresh usage.
+    // Escalating to 100% exhausted (0% left) re-opens the dock in error tone with Refresh usage.
     snapshot = {
       ...snapshot,
       sessionState: {
@@ -397,9 +425,10 @@ describe('AcpStatusDock, AcpHeaderPill, and simultaneous model+effort selection'
     expect(dock100.props['data-acp-dock-tone']).toBe('error')
     expect(JSON.stringify(dock100)).toContain('Refresh usage')
     expect(JSON.stringify(dock100)).toContain('(5h)')
+    expect(JSON.stringify(dock100)).toContain('"data-acp-quota-left":"0"')
     expect(JSON.stringify(dock100)).not.toContain('Codex · 5h')
 
-    // Warning status without a reported percentage uses percent-less warning copy instead of fabricating 85%.
+    // Warning status without a reported percentage uses percent-less warning copy instead of fabricating a percentage.
     stateful.reset()
     snapshot = {
       ...snapshot,
@@ -425,9 +454,50 @@ describe('AcpStatusDock, AcpHeaderPill, and simultaneous model+effort selection'
     expect(JSON.stringify(dockNoPct)).not.toContain('85%')
 
     const pillClaude = Pill({ sessionId: 's1', store }) as FakeElement
-    const claudeItems = pillClaude.props['items'] as Array<Record<string, unknown>>
-    expect(claudeItems.some(i => typeof i['text'] === 'string' && i['text'].includes('Sonnet 7d'))).toBe(true)
-    expect(claudeItems.some(i => typeof i['text'] === 'string' && i['text'].includes('Opus 7d: 40%'))).toBe(true)
+    const claudeSerialized = JSON.stringify(pillClaude)
+    expect(claudeSerialized).toContain('Sonnet weekly limit')
+    expect(claudeSerialized).toContain('Near limit')
+    expect(claudeSerialized).toContain('Opus weekly limit')
+    expect(claudeSerialized).toContain('60% left')
+
+    // Multi-pool snapshots group pools cleanly with % left and circular progress rings.
+    stateful.reset()
+    snapshot = {
+      ...snapshot,
+      route: { backend: 'antigravity', label: 'Antigravity' },
+      sessionState: {
+        ...(snapshot['sessionState'] as Record<string, unknown>),
+        sessionCost: undefined,
+        quota: {
+          updatedAt: Date.now(),
+          pools: [
+            {
+              poolId: 'gemini',
+              label: 'Gemini Models',
+              meters: [
+                { meterId: 'gemini-weekly', usedPercent: 9, window: 'P7D', resetsAt: futureReset },
+                { meterId: 'gemini-5h', usedPercent: 33, window: 'PT5H', resetsAt: futureReset },
+              ],
+            },
+            {
+              poolId: 'third-party',
+              label: 'Claude and GPT models',
+              meters: [
+                { meterId: '3p-weekly', usedPercent: 0, window: 'P7D' },
+                { meterId: '3p-5h', usedPercent: 0, window: 'PT5H' },
+              ],
+            },
+          ],
+        },
+      },
+    }
+    const multiPoolPill = Pill({ sessionId: 's1', store }) as FakeElement
+    const multiPoolSerialized = JSON.stringify(multiPoolPill)
+    expect(multiPoolSerialized).toContain('Gemini Models')
+    expect(multiPoolSerialized).toContain('Claude and GPT models')
+    expect(multiPoolSerialized).toContain('91% left')
+    expect(multiPoolSerialized).toContain('67% left')
+    expect(multiPoolSerialized).toContain('100% left')
   })
 
   it('keeps en/zh locale dictionaries in full key parity', () => {

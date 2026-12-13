@@ -358,12 +358,18 @@ export interface QuotaAlertSummary {
     readonly meterId: string
     readonly meterLabel: string
     readonly usedPercent?: number
+    readonly remainingPercent?: number
     readonly resetsIn?: string
     readonly resetsAt?: string
   }
 }
 
-function classifyMeterStatus(meter: AcpQuotaMeter, pct: number | undefined, expired: boolean): AcpQuotaMeterStatus {
+function classifyMeterStatus(
+  meter: AcpQuotaMeter,
+  pct: number | undefined,
+  expired: boolean,
+  warnPercent = QUOTA_DOCK_WARN_PERCENT,
+): AcpQuotaMeterStatus {
   if (expired) return 'ok'
   const rawStatus = meter.status?.toLowerCase()
   if (rawStatus === 'exhausted' || rawStatus === 'rejected' || rawStatus === 'rate_limited') return 'exhausted'
@@ -372,8 +378,19 @@ function classifyMeterStatus(meter: AcpQuotaMeter, pct: number | undefined, expi
     return 'exhausted'
   }
   if (rawStatus === 'warning' || rawStatus === 'allowed_warning') return 'warning'
-  if (pct !== undefined && pct >= QUOTA_DOCK_WARN_PERCENT) return 'warning'
+  if (pct !== undefined && pct >= warnPercent) return 'warning'
   return 'ok'
+}
+
+/** Classify a single meter's visual status (`ok`, `warning`, or `exhausted`). */
+export function classifyQuotaMeterStatus(
+  meter: AcpQuotaMeter,
+  nowMs = Date.now(),
+  warnPercent = QUOTA_PILL_WARN_PERCENT,
+): AcpQuotaMeterStatus {
+  const expired = isQuotaMeterExpired(meter, nowMs)
+  const pct = effectiveMeterPercent(meter, nowMs)
+  return classifyMeterStatus(meter, pct, expired, warnPercent)
 }
 
 /** Evaluate overall alert urgency and pick the most representative headline meter. */
@@ -397,7 +414,7 @@ export function summarizeQuotaAlert(
       if (pct !== undefined && (highestPercent === undefined || pct > highestPercent)) {
         highestPercent = pct
       }
-      const status = classifyMeterStatus(meter, pct, expired)
+      const status = classifyMeterStatus(meter, pct, expired, QUOTA_DOCK_WARN_PERCENT)
       if (status === 'exhausted') level = 'exhausted'
       else if (status === 'warning' && level !== 'exhausted') level = 'warning'
 
@@ -408,12 +425,14 @@ export function summarizeQuotaAlert(
       if (score > bestScore) {
         bestScore = score
         const resetsIn = expired ? undefined : formatRelativeReset(meter.resetsAt, nowMs)
+        const remainingPercent = pct === undefined ? undefined : Math.max(0, Math.min(100, 100 - pct))
         headline = {
           poolId: pool.poolId,
           ...(pool.label === undefined ? {} : { poolLabel: pool.label }),
           meterId: meter.meterId,
           meterLabel: formatMeterLabel(meter),
           ...(pct === undefined ? {} : { usedPercent: pct }),
+          ...(remainingPercent === undefined ? {} : { remainingPercent }),
           ...(resetsIn === undefined ? {} : { resetsIn }),
           ...(meter.resetsAt === undefined || expired ? {} : { resetsAt: meter.resetsAt }),
         }

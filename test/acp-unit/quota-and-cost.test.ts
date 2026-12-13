@@ -2,8 +2,12 @@ import { describe, expect, it } from 'vitest'
 import { AcpNormalizer, ToolCallTracker, mapJsonRpcError } from '../../src/acp/index'
 import type { AcpQuotaSnapshot, AcpSessionCost } from '../../src/shared/quota-model'
 import {
+  classifyQuotaMeterStatus,
+  describeQuotaWindow,
   effectiveMeterPercent,
+  effectiveRemainingPercent,
   formatMeterLabel,
+  formatQuotaAmount,
   formatQuotaMeterLine,
   formatRelativeReset,
   formatSessionCost,
@@ -32,6 +36,16 @@ describe('shared quota model and ACP protocol usage/quota extensions', () => {
     expect(formatMeterLabel({ meterId: 'seven_day_sonnet', window: 'P7D' })).toBe('Sonnet 7d')
     expect(formatMeterLabel({ meterId: 'overage', window: 'P1M' })).toBe('Extra usage')
     expect(formatMeterLabel({ meterId: 'gemini-5h', window: '5 hours' })).toBe('5h')
+    expect(describeQuotaWindow({ meterId: 'primary', window: 'PT5H' })).toEqual({ kind: 'hours', count: 5 })
+    expect(describeQuotaWindow({ meterId: 'secondary', window: 'P7D' })).toEqual({ kind: 'weekly' })
+    expect(describeQuotaWindow({ meterId: 'seven_day_opus', window: 'P7D' })).toEqual({ kind: 'model_weekly', model: 'Opus' })
+    expect(describeQuotaWindow({ meterId: 'credits' })).toEqual({ kind: 'credits' })
+    expect(formatQuotaAmount(184.5, 'USD')).toBe('$184.50')
+    expect(effectiveRemainingPercent({ meterId: 'primary', usedPercent: 9 })).toBe(91)
+    expect(effectiveRemainingPercent({ meterId: 'primary', usedPercent: 33 })).toBe(67)
+    expect(classifyQuotaMeterStatus({ meterId: 'primary', usedPercent: 33 })).toBe('ok')
+    expect(classifyQuotaMeterStatus({ meterId: 'primary', usedPercent: 82 })).toBe('warning')
+    expect(classifyQuotaMeterStatus({ meterId: 'primary', usedPercent: 100 })).toBe('exhausted')
 
     const nowMs = Date.parse('2026-12-14T00:00:00Z')
     expect(formatRelativeReset('2026-12-14T02:15:00Z', nowMs)).toBe('2h 15m')
