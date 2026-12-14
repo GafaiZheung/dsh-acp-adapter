@@ -5,8 +5,9 @@
  * Google accounts (unavailable when signed in with a raw `GEMINI_API_KEY`).
  * Older binaries (< 1.5.22) skip process spawning and return an upgrade note.
  */
+import { stat } from 'node:fs/promises'
 import type { AcpQuotaMeter, AcpQuotaPool, AcpQuotaSnapshot } from '../../shared/quota-model'
-import { normalizeResetTimestamp } from '../../shared/quota-model'
+import { normalizeQuotaPercent, normalizeResetTimestamp } from '../../shared/quota-model'
 import type { QuotaProbeContext } from '../types'
 
 const MAX_USAGE_STDOUT_BYTES = 64 * 1024
@@ -66,14 +67,14 @@ function parseBucketMeter(raw: unknown, fallbackIndex: number): AcpQuotaMeter | 
   const rawRemainingFraction = rec['remaining_fraction'] ?? rec['remainingFraction']
   const rawRemainingPercent = rec['remaining_percent'] ?? rec['remainingPercent']
   if (typeof rawUsedPercent === 'number' && Number.isFinite(rawUsedPercent)) {
-    usedPercent = Math.max(0, Math.min(100, rawUsedPercent))
+    usedPercent = normalizeQuotaPercent(rawUsedPercent, 100)
   } else if (typeof rawUsedFraction === 'number' && Number.isFinite(rawUsedFraction)) {
-    usedPercent = Math.max(0, Math.min(100, rawUsedFraction * 100))
+    usedPercent = normalizeQuotaPercent(rawUsedFraction * 100, 100)
   } else if (typeof rawRemainingFraction === 'number' && Number.isFinite(rawRemainingFraction)) {
     const rem = Math.max(0, Math.min(1, rawRemainingFraction))
-    usedPercent = (1 - rem) * 100
+    usedPercent = normalizeQuotaPercent((1 - rem) * 100, 100)
   } else if (typeof rawRemainingPercent === 'number' && Number.isFinite(rawRemainingPercent)) {
-    usedPercent = Math.max(0, Math.min(100, 100 - rawRemainingPercent))
+    usedPercent = normalizeQuotaPercent(100 - rawRemainingPercent, 100)
   }
 
   const resetsAt = normalizeResetTimestamp(rec['reset_time'] ?? rec['resetTime'] ?? rec['resets_at'] ?? rec['resetsAt'])
@@ -81,7 +82,7 @@ function parseBucketMeter(raw: unknown, fallbackIndex: number): AcpQuotaMeter | 
   return {
     meterId,
     ...(label === undefined ? {} : { label }),
-    ...(usedPercent === undefined ? {} : { usedPercent: Math.round(usedPercent) }),
+    ...(usedPercent === undefined ? {} : { usedPercent }),
     ...(window === undefined ? {} : { window }),
     ...(resetsAt === undefined ? {} : { resetsAt }),
   }
@@ -162,6 +163,18 @@ export function parseAntigravityUsageJson(rawOutput: string, updatedAt = Date.no
   }
 }
 
+async function resolveSafeProbeCwd(cwd: string): Promise<string> {
+  if (cwd.trim() !== '') {
+    try {
+      const info = await stat(cwd)
+      if (info.isDirectory()) return cwd
+    } catch {
+      /* deleted worktree or missing session cwd */
+    }
+  }
+  return process.cwd()
+}
+
 /** Execute a bounded `agy usage --json` probe with guaranteed child teardown. */
 export async function probeAntigravityQuota(context: QuotaProbeContext): Promise<AcpQuotaSnapshot | undefined> {
   const support = supportsAntigravityUsageCli(context.version)
@@ -183,9 +196,11 @@ export async function probeAntigravityQuota(context: QuotaProbeContext): Promise
     const executable = context.resolvedPath
       ?? await context.spawner.resolveExecutable(context.command, context.env, signal)
     if (signal.aborted) return undefined
+    const safeCwd = await resolveSafeProbeCwd(context.cwd)
+    if (signal.aborted) return undefined
     const handle = context.spawner.spawn({
       argv: [executable, 'usage', '--json'],
-      cwd: context.cwd,
+      cwd: safeCwd,
       ...(Object.keys(context.env).length === 0 ? {} : { env: context.env }),
       graceMs: 1_500,
       stdio: {

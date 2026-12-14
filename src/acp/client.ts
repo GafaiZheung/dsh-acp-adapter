@@ -270,16 +270,25 @@ export class StdioAcpClient implements AcpClient {
       onSessionCost: (sessionId, cost) => {
         if (this.sessionId === undefined || this.sessionId === sessionId) {
           this.reportedCost = { sessionId, cost }
-          this.onSessionCost?.(cost)
+          try {
+            this.onSessionCost?.(cost)
+          } catch (error) {
+            this.logger?.debug(`${this.label}: session cost callback failed: ${errorMessage(error)}`)
+          }
         }
       },
       onUsageMeta: (_sessionId, meta) => {
-        const extracted = this.resolvedDialect.extractQuotaFromUsageMeta?.(meta)
-        if (extracted !== undefined) {
-          const merged = mergeQuotaSnapshots(this.quotaStatusValue, extracted)
-          if (merged !== this.quotaStatusValue) {
-            this.acceptQuotaSnapshot(merged, 'meta')
+        try {
+          const extracted = this.resolvedDialect.extractQuotaFromUsageMeta?.(meta)
+          if (extracted !== undefined) {
+            const merged = mergeQuotaSnapshots(this.quotaStatusValue, extracted)
+            if (merged !== this.quotaStatusValue) {
+              this.acceptQuotaSnapshot(merged, 'meta')
+            }
           }
+        } catch (error) {
+          // Advisory _meta telemetry must never fail the JSON-RPC peer or active turn.
+          this.logger?.debug(`${this.label}: usage_update._meta quota extraction failed: ${errorMessage(error)}`)
         }
       },
       onMode: mode => this.optionManager.setModeFromUpdate(mode),
@@ -1060,7 +1069,11 @@ export class StdioAcpClient implements AcpClient {
     this.quotaStatusValue = snapshot
     if (this.initializeResult !== undefined) this.initializeResult.quotaStatus = snapshot
     this.logger?.debug(`${this.label}: quota status (${logSource}): ${String(snapshot.pools.length)} pool(s)`)
-    this.onQuotaStatus?.(snapshot)
+    try {
+      this.onQuotaStatus?.(snapshot)
+    } catch (error) {
+      this.logger?.debug(`${this.label}: quota status callback failed: ${errorMessage(error)}`)
+    }
   }
 
   private acceptAuthStatus(value: unknown, source: 'initialize' | 'update'): void {

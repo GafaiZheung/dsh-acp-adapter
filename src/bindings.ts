@@ -118,8 +118,8 @@ export interface BindingOptions {
   readonly onQuotaStatus?: (status: AcpQuotaSnapshot) => void
   /** Read the bridge-cached account quota snapshot for this backend. */
   readonly getQuotaStatus?: () => AcpQuotaSnapshot | undefined
-  /** Invoked when a non-cancelled prompt turn settles so the bridge can refresh quota throttled. */
-  readonly onTurnSettled?: () => void
+  /** Invoked when a prompt turn settles normally or hits quota exhaustion so the bridge can refresh quota. */
+  readonly onTurnSettled?: (info: { readonly forceQuotaRefresh: boolean }) => void
   /** Resolve the Session's current effective working directory (e.g. after worktree checkout). */
   readonly resolveCurrentCwd?: (signal?: AbortSignal) => Promise<string | undefined>
   /** Return recorded worktree metadata when `cwd` resides in a removed DSH worktree. */
@@ -698,7 +698,11 @@ export class AcpSessionBinding {
           }
           case 'error': {
             for (const closed of closeOpen()) yield closed
-            yield { type: 'finish', reason: { kind: 'error', failure: { code: event.code, message: event.message } } }
+            const hint = event.hint?.trim()
+            const failureMessage = hint !== undefined && hint !== '' && !event.message.includes(hint)
+              ? `${event.message} — ${hint}`
+              : event.message
+            yield { type: 'finish', reason: { kind: 'error', failure: { code: event.code, message: failureMessage } } }
             return
           }
           case 'permission':
@@ -1436,7 +1440,7 @@ export class AcpSessionBinding {
             queue.push(event)
             if (event.type === 'done') {
               if (event.stopReason === 'cancelled') this.scheduleCancelRecycle()
-              this.markPromptSettled(event.stopReason === 'end_turn')
+              this.markPromptSettled(event.stopReason === 'end_turn', { stopReason: event.stopReason })
             } else if (event.type === 'error') {
               this.diagnostics?.record({
                 backend: this.backend.id,
@@ -1445,7 +1449,7 @@ export class AcpSessionBinding {
                 code: event.code,
                 message: event.message,
               })
-              this.markPromptSettled()
+              this.markPromptSettled(false, { errorCode: event.code })
             }
             break
         }
@@ -1457,17 +1461,23 @@ export class AcpSessionBinding {
         this.scheduleCancelRecycle()
         return
       }
+      const code = isAcpError(error) ? error.code : 'ACP_ERROR'
       this.diagnostics?.record({
         backend: this.backend.id,
         sessionId: String(this.sessionId),
         kind: 'error',
         ...(isAcpError(error) && error.phase !== undefined ? { phase: error.phase } : { phase: 'prompt' }),
-        code: isAcpError(error) ? error.code : 'ACP_ERROR',
+        code,
         message: errorMessage(error),
       })
-      queue.push({ type: 'error', code: isAcpError(error) ? error.code : 'ACP_ERROR', message: errorMessage(error) })
+      queue.push({
+        type: 'error',
+        code,
+        message: errorMessage(error),
+        ...(isAcpError(error) && error.hint !== undefined ? { hint: error.hint } : {}),
+      })
       queue.close()
-      this.markPromptSettled()
+      this.markPromptSettled(false, { errorCode: code })
       return
     }
     this.markPromptSettled()
@@ -1639,9 +1649,15 @@ export class AcpSessionBinding {
     }
   }
 
-  private markPromptSettled(endedNormally = false): void {
+  private markPromptSettled(
+    endedNormally = false,
+    meta?: { readonly stopReason?: string; readonly errorCode?: string },
+  ): void {
     if (this.promptSettled) return
-    const shouldRefreshQuota = !this.disposed && !this.cancelled
+    const forceQuotaRefresh = meta?.errorCode === 'ACP_QUOTA_EXCEEDED'
+    const shouldRefreshQuota = !this.disposed
+      && !this.cancelled
+      && (endedNormally || meta?.stopReason === 'max_tokens' || forceQuotaRefresh)
     this.promptSettled = true
     this.promptEndedNormally = endedNormally
     this.activeToolTitles.clear()
@@ -1651,7 +1667,7 @@ export class AcpSessionBinding {
     this.notifyStateChange()
     if (shouldRefreshQuota) {
       queueMicrotask(() => {
-        if (!this.disposed) this.onTurnSettled?.()
+        if (!this.disposed) this.onTurnSettled?.({ forceQuotaRefresh })
       })
     }
     if (this.pendingCwdChange !== undefined) {

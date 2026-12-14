@@ -717,6 +717,22 @@ const scenarios = {
     h.finish('end_turn')
   },
 
+  async 'quota-meta-out-of-range-ts'(h) {
+    sendUpdate({
+      sessionUpdate: 'usage_update',
+      used: 12_000,
+      size: 200_000,
+      cost: { amount: 0.05, currency: 'USD' },
+      _meta: {
+        rate_limits: {
+          primary: { used_percent: 40, window_minutes: 300, resets_at: 1e30 },
+        },
+      },
+    })
+    h.text('out-of-range-ok')
+    h.finish('end_turn')
+  },
+
   async 'quota-exceeded'(h) {
     h.fail(-32003, 'rate limit exceeded', {
       poolId: 'claude',

@@ -1,7 +1,7 @@
 import { defaultAuthHint } from '../../backend-guidance'
 import type { BackendSetup } from '../../backend-guidance'
 import type { AcpQuotaMeter, AcpQuotaMeterStatus, AcpQuotaSnapshot } from '../../shared/quota-model'
-import { normalizeResetTimestamp } from '../../shared/quota-model'
+import { normalizeQuotaPercent, normalizeResetTimestamp } from '../../shared/quota-model'
 import type { BackendDescriptor, BackendDialect } from '../types'
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
@@ -29,11 +29,11 @@ function parseClaudeRateLimitEntry(raw: unknown, fallbackId = 'five_hour'): AcpQ
       : fallbackId
   let usedPercent: number | undefined
   if (typeof rec['usedPercent'] === 'number' && Number.isFinite(rec['usedPercent'])) {
-    usedPercent = Math.max(0, Math.min(1000, Math.round(rec['usedPercent'])))
+    usedPercent = normalizeQuotaPercent(rec['usedPercent'], 1000)
   } else if (typeof rec['utilization'] === 'number' && Number.isFinite(rec['utilization'])) {
     const util = rec['utilization']
     // Anthropic unified rate-limit headers report utilization as 0.0–1.0 float.
-    usedPercent = Math.max(0, Math.min(1000, Math.round(util <= 1.5 ? util * 100 : util)))
+    usedPercent = normalizeQuotaPercent(util <= 1.5 ? util * 100 : util, 1000)
   }
   const resetsAt = normalizeResetTimestamp(rec['resetsAt'] ?? rec['resets_at'])
   const status = mapClaudeStatus(rec['status'])
@@ -61,10 +61,10 @@ export function extractClaudeUsageMeta(
 
   const meters: AcpQuotaMeter[] = []
   if (Array.isArray(candidate)) {
-    for (const item of candidate) {
-      const parsed = parseClaudeRateLimitEntry(item)
+    candidate.forEach((item, index) => {
+      const parsed = parseClaudeRateLimitEntry(item, index === 0 ? 'five_hour' : `limit-${String(index)}`)
       if (parsed !== undefined) meters.push(parsed)
-    }
+    })
   } else {
     const rec = asRecord(candidate)
     if (rec !== undefined) {

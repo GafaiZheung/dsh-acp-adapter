@@ -3,6 +3,7 @@ import en from '../../locale/en.json'
 import zh from '../../locale/zh.json'
 import { createStatusDock } from '../../src/client/components/status-dock'
 import { createHeaderPill } from '../../src/client/components/header-pill'
+import { renderQuotaPanel } from '../../src/client/components/quota-panel'
 import type { DshUiPrimitives } from '../../src/client/host-compat/ui-primitives'
 import { withAcpModels } from '../../src/client/host-compat/model-directory-bridge'
 
@@ -353,7 +354,7 @@ describe('AcpStatusDock, AcpHeaderPill, and simultaneous model+effort selection'
     expect(serialized42).toContain('Session cost')
     expect(serialized42).toContain('$0.18')
 
-    // Clicking the DSH Button action inside the Menu invokes refresh_quota.
+    // Clicking the Usage panel header refresh Button invokes refresh_quota without duplicating it in the action list.
     const findNode = (node: unknown, predicate: (el: FakeElement) => boolean): FakeElement | undefined => {
       if (node === null || node === undefined || typeof node !== 'object') return undefined
       if (Array.isArray(node)) {
@@ -367,8 +368,9 @@ describe('AcpStatusDock, AcpHeaderPill, and simultaneous model+effort selection'
       if (predicate(el)) return el
       return findNode(el.children, predicate)
     }
-    const refreshBtn = findNode(pill42.children, el => el.props?.['data-acp-menu-action'] === 'refresh_quota')
+    const refreshBtn = findNode(pill42.children, el => el.props?.['data-acp-quota-action'] === 'refresh')
     expect(refreshBtn?.type).toBe('DshButton')
+    expect(findNode(pill42.children, el => el.props?.['data-acp-menu-action'] === 'refresh_quota')).toBeUndefined()
     ;(refreshBtn?.props['onClick'] as () => void)()
     expect(runAction).toHaveBeenCalledWith('refresh_quota')
 
@@ -498,6 +500,106 @@ describe('AcpStatusDock, AcpHeaderPill, and simultaneous model+effort selection'
     expect(multiPoolSerialized).toContain('91% left')
     expect(multiPoolSerialized).toContain('67% left')
     expect(multiPoolSerialized).toContain('100% left')
+  })
+
+  it('schedules a reset-expiry refresh timer in Dock/Pill and assigns unique keys for duplicate pool/meter IDs', () => {
+    vi.useFakeTimers()
+    try {
+      const now = Date.parse('2026-12-14T12:00:00Z')
+      vi.setSystemTime(now)
+      let cleanup: (() => void) | undefined
+      let stateValue: unknown
+      let initialized = false
+      let tickCount = 0
+      const reactWithEffect = {
+        createElement: fakeReact.createElement,
+        useSyncExternalStore: fakeReact.useSyncExternalStore,
+        useState<T>(initial: T | (() => T)): [T, (next: T | ((prev: T) => T)) => void] {
+          if (!initialized) {
+            stateValue = typeof initial === 'function' ? (initial as () => T)() : initial
+            initialized = true
+          }
+          return [
+            stateValue as T,
+            next => {
+              stateValue = typeof next === 'function' ? (next as (prev: T) => T)(stateValue as T) : next
+              tickCount += 1
+            },
+          ]
+        },
+        useEffect(fn: () => void | (() => void)) {
+          cleanup?.()
+          cleanup = fn() ?? undefined
+        },
+      }
+
+      const Dock = createStatusDock(reactWithEffect, undefined, fakePrimitives)
+      const store = {
+        subscribe: () => () => {},
+        getSnapshot: () => ({
+          route: { backend: 'codex', label: 'Codex CLI' },
+          settings: {},
+          model: { status: 'ready', error: null },
+          sessionState: {
+            connectionPhase: 'session_ready',
+            turnPhase: 'idle',
+            activeTools: 0,
+            paused: false,
+            quota: {
+              updatedAt: now,
+              pools: [{
+                poolId: 'codex',
+                label: 'Codex',
+                meters: [{ meterId: 'primary', usedPercent: 100, window: 'PT5H', resetsAt: new Date(now + 60_000).toISOString() }],
+              }],
+            },
+          },
+        }) as never,
+        load: async () => ({ ok: true }),
+        runAction: async () => ({ ok: true }),
+        copyDiagnostics: async () => '',
+      }
+
+      const exhausted = Dock({ sessionId: 's1', store }) as FakeElement
+      expect(exhausted.props['data-acp-dock-tone']).toBe('error')
+      expect(tickCount).toBe(0)
+
+      // Advancing past resetsAt triggers the scheduled tick and hides the now-expired exhaustion banner.
+      vi.advanceTimersByTime(60_500)
+      expect(tickCount).toBe(1)
+      expect(Dock({ sessionId: 's1', store })).toBeNull()
+      cleanup?.()
+    } finally {
+      vi.useRealTimers()
+    }
+
+    // Duplicate poolId / meterId entries get distinct index-disambiguated React keys.
+    const panel = renderQuotaPanel(fakeReact, {
+      quota: {
+        updatedAt: 1,
+        pools: [
+          {
+            poolId: 'dup',
+            label: 'Pool A',
+            meters: [
+              { meterId: 'five_hour', usedPercent: 20 },
+              { meterId: 'five_hour', usedPercent: 40 },
+            ],
+          },
+          {
+            poolId: 'dup',
+            label: 'Pool B',
+            meters: [{ meterId: 'five_hour', usedPercent: 60 }],
+          },
+        ],
+      },
+    }) as FakeElement
+    const poolsContainer = panel.children.find(c => (c as FakeElement | null)?.props?.['className'] === 'acp-quota-pools') as FakeElement
+    const poolKeys = (poolsContainer.children as FakeElement[]).map(el => el.props['key'])
+    expect(new Set(poolKeys).size).toBe(2)
+    const firstPoolMeters = ((poolsContainer.children[0] as FakeElement).children[1] as FakeElement).children as FakeElement[]
+    const meterKeys = firstPoolMeters.map(el => el.props['key'])
+    expect(new Set(meterKeys).size).toBe(2)
   })
 
   it('keeps en/zh locale dictionaries in full key parity', () => {

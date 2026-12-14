@@ -17,7 +17,7 @@ import {
 } from '../../shared/quota-model'
 import type { DshMenuEntry, DshStateDotState, DshUiPrimitives } from '../host-compat/ui-primitives'
 import type { SlotProps } from '../index'
-import { renderQuotaPanel, renderQuotaRing } from './quota-panel'
+import { renderQuotaPanel, renderQuotaRing, useQuotaResetRefresh } from './quota-panel'
 import type { DockReactLike } from './status-dock'
 
 export interface HeaderStoreLike {
@@ -64,20 +64,32 @@ function fallbackDotColor(state: DshStateDotState): string {
   }
 }
 
+interface PillUiState {
+  readonly open: boolean
+  readonly tick?: number
+}
+
 export function createHeaderPill(
   React: DockReactLike,
   defaultTranslate?: (key: string, params?: Record<string, string | number>) => string,
   primitives?: DshUiPrimitives,
 ) {
   const h = React.createElement
+  const hasUseState = typeof React.useState === 'function'
   const useNativeMenu = primitives?.Menu !== undefined
     && primitives.Button !== undefined
-    && typeof React.useState === 'function'
+    && hasUseState
 
   return function AcpHeaderPill(props: HeaderPillProps): unknown {
     const store = props.store
     const snap = React.useSyncExternalStore(store?.subscribe ?? noSubscribe, store?.getSnapshot ?? emptySnapshot)
-    const openState = useNativeMenu ? React.useState!(false) : undefined
+    const uiState = hasUseState ? React.useState!<PillUiState>({ open: false }) : undefined
+    const setUiState = uiState?.[1]
+    useQuotaResetRefresh(
+      React,
+      snap.sessionState?.quota,
+      setUiState === undefined ? undefined : () => { setUiState(prev => ({ ...prev, tick: (prev.tick ?? 0) + 1 })) },
+    )
     if (snap.route === undefined || store === undefined) return null
 
     const t = props.t ?? props.tLocale ?? defaultTranslate
@@ -164,8 +176,11 @@ export function createHeaderPill(
       dataTarget: snap.route.backend,
     })
 
-    if (useNativeMenu && openState !== undefined) {
-      const [open, setOpen] = openState
+    if (useNativeMenu && uiState !== undefined) {
+      const [{ open }, setUi] = uiState
+      const setOpen = (next: boolean | ((prev: boolean) => boolean)) => {
+        setUi(prev => ({ ...prev, open: typeof next === 'function' ? next(prev.open) : next }))
+      }
       const Menu = primitives.Menu
       const Button = primitives.Button
       const StateDot = primitives.StateDot
@@ -237,7 +252,6 @@ export function createHeaderPill(
             renderMenuAction('restart', tr('acpActionRestart', 'Restart CLI'), primitives.IconRefreshOutlineRegular),
             renderMenuAction('restart_fresh', tr('acpActionRestartFresh', 'New ACP context'), primitives.IconNewChatOutlineRegular),
             renderMenuAction('refresh', tr('acpActionRefresh', 'Refresh options'), primitives.IconRefreshOutlineRegular),
-            renderMenuAction('refresh_quota', tr('acpActionRefreshQuota', 'Refresh usage'), primitives.IconRefreshOutlineRegular),
           ),
           h('div', { className: 'acp-header-menu-sep', role: 'separator' }),
           h('div', { className: 'acp-header-menu-actions' },
@@ -305,7 +319,9 @@ export function createHeaderPill(
         h('button', { key: 'restart', type: 'button', role: 'menuitem', className: 'acp-header-menu-item', onClick: closeOnClick(() => runMenuAction('restart')) }, tr('acpActionRestart', 'Restart CLI')),
         h('button', { key: 'fresh', type: 'button', role: 'menuitem', className: 'acp-header-menu-item', onClick: closeOnClick(() => runMenuAction('restart_fresh')) }, tr('acpActionRestartFresh', 'New ACP context')),
         h('button', { key: 'refresh', type: 'button', role: 'menuitem', className: 'acp-header-menu-item', onClick: closeOnClick(() => runMenuAction('refresh')) }, tr('acpActionRefresh', 'Refresh options')),
-        h('button', { key: 'refresh_quota', type: 'button', role: 'menuitem', className: 'acp-header-menu-item', onClick: closeOnClick(() => runMenuAction('refresh_quota')) }, tr('acpActionRefreshQuota', 'Refresh usage')),
+        quotaPanel === null
+          ? h('button', { key: 'refresh_quota', type: 'button', role: 'menuitem', className: 'acp-header-menu-item', onClick: closeOnClick(() => runMenuAction('refresh_quota')) }, tr('acpActionRefreshQuota', 'Refresh usage'))
+          : null,
         h('button', { key: 'diag', type: 'button', role: 'menuitem', className: 'acp-header-menu-item', onClick: closeOnClick(() => runMenuAction('diagnostics')) }, tr('acpCopyDiagnostics', 'Copy diagnostics')),
       ),
     )

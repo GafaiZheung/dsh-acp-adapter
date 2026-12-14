@@ -21,12 +21,13 @@ import { formatProblemTag } from '../../shared/error-catalog'
 import { summarizeQuotaAlert } from '../../shared/quota-model'
 import type { DshStateDotState, DshUiPrimitives } from '../host-compat/ui-primitives'
 import type { SlotProps } from '../index'
-import { renderQuotaRing } from './quota-panel'
+import { renderQuotaRing, useQuotaResetRefresh } from './quota-panel'
 
 export interface DockReactLike {
   createElement(type: unknown, props?: Record<string, unknown> | null, ...children: unknown[]): unknown
   useSyncExternalStore<T>(subscribe: (notify: () => void) => () => void, getSnapshot: () => T): T
   useState?<T>(initial: T | (() => T)): [T, (next: T | ((prev: T) => T)) => void]
+  useEffect?(effect: () => void | (() => void), deps?: readonly unknown[]): void
 }
 
 export interface DockStoreLike {
@@ -64,6 +65,7 @@ function planDotState(status: string | undefined): DshStateDotState {
 interface DockUiState {
   readonly planCollapsed: boolean
   readonly dismissedQuotaKey?: string
+  readonly tick?: number
 }
 
 export function createStatusDock(
@@ -80,6 +82,12 @@ export function createStatusDock(
     const uiState = hasUseState
       ? React.useState!<DockUiState>({ planCollapsed: true })
       : undefined
+    const setUiState = uiState?.[1]
+    useQuotaResetRefresh(
+      React,
+      snap.sessionState?.quota,
+      setUiState === undefined ? undefined : () => { setUiState(prev => ({ ...prev, tick: (prev.tick ?? 0) + 1 })) },
+    )
     if (snap.route === undefined || store === undefined) return null
 
     const t = props.t ?? props.tLocale ?? defaultTranslate

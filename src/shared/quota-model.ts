@@ -53,26 +53,49 @@ export const QUOTA_PILL_WARN_PERCENT = 80
 /** Ambient composer status dock surfaces a warning banner starting at 85%. */
 export const QUOTA_DOCK_WARN_PERCENT = 85
 
-/** Normalize a Unix epoch (seconds or milliseconds) or ISO string to ISO-8601. */
+const MAX_EPOCH_MS = 8.64e15
+
+function epochToIso(num: number): string | undefined {
+  if (!Number.isFinite(num) || num <= 0) return undefined
+  // Seconds (< 1e11) → ms; milliseconds (< 1e14) → ms; microseconds (< 1e17) → ms; nanoseconds → ms.
+  let ms = num
+  if (num < 100_000_000_000) ms = num * 1_000
+  else if (num >= 100_000_000_000_000_000) ms = Math.floor(num / 1_000_000)
+  else if (num >= 100_000_000_000_000) ms = Math.floor(num / 1_000)
+  if (!Number.isFinite(ms) || Math.abs(ms) > MAX_EPOCH_MS) return undefined
+  const date = new Date(ms)
+  return Number.isNaN(date.getTime()) ? undefined : date.toISOString()
+}
+
+/** Normalize a Unix epoch (seconds, ms, µs, ns) or ISO string to ISO-8601 without throwing. */
 export function normalizeResetTimestamp(raw: unknown): string | undefined {
-  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
-    const ms = raw < 100_000_000_000 ? raw * 1000 : raw
-    return new Date(ms).toISOString()
+  if (typeof raw === 'number') {
+    return epochToIso(raw)
   }
   if (typeof raw === 'string') {
     const trimmed = raw.trim()
     if (trimmed === '') return undefined
     if (/^\d+(?:\.\d+)?$/u.test(trimmed)) {
-      const num = Number(trimmed)
-      if (Number.isFinite(num) && num > 0) {
-        const ms = num < 100_000_000_000 ? num * 1000 : num
-        return new Date(ms).toISOString()
-      }
+      return epochToIso(Number(trimmed))
     }
     const parsed = Date.parse(trimmed)
-    if (Number.isFinite(parsed)) return new Date(parsed).toISOString()
+    if (Number.isFinite(parsed) && Math.abs(parsed) <= MAX_EPOCH_MS) {
+      const date = new Date(parsed)
+      return Number.isNaN(date.getTime()) ? undefined : date.toISOString()
+    }
   }
   return undefined
+}
+
+/**
+ * Clamp and normalize a raw percentage to 2 decimal places while never rounding
+ * a non-exhausted value (`< 100`) up to `100` (preserving `effectiveMeterPercent`'s
+ * anti-false-exhaustion guarantee and eliminating IEEE-754 noise like `28.000000000000004`).
+ */
+export function normalizeQuotaPercent(raw: number, max = 1000): number {
+  const clamped = Math.max(0, Math.min(max, raw))
+  const rounded = Math.round(clamped * 100) / 100
+  return clamped < 100 && rounded >= 100 ? 99.99 : rounded
 }
 
 /** Convert a window duration in minutes (e.g. Codex 300 / 10080) to ISO-8601 duration. */
@@ -82,6 +105,24 @@ export function minutesToIsoWindow(minutes: number): string | undefined {
   if (rounded % (24 * 60) === 0) return `P${String(rounded / (24 * 60))}D`
   if (rounded % 60 === 0) return `PT${String(rounded / 60)}H`
   return `PT${String(rounded)}M`
+}
+
+/** Soonest future reset epoch (ms) across all meters in `quota`, if any. */
+export function nextQuotaResetAtMs(
+  quota: AcpQuotaSnapshot | undefined | null,
+  nowMs = Date.now(),
+): number | undefined {
+  if (quota === undefined || quota === null) return undefined
+  let earliest: number | undefined
+  for (const pool of quota.pools) {
+    for (const meter of pool.meters) {
+      if (meter.resetsAt === undefined) continue
+      const ms = Date.parse(meter.resetsAt)
+      if (!Number.isFinite(ms) || ms <= nowMs) continue
+      if (earliest === undefined || ms < earliest) earliest = ms
+    }
+  }
+  return earliest
 }
 
 /** Whether a meter's reset timestamp has already passed relative to `nowMs`. */
@@ -305,7 +346,7 @@ function formatMeterValue(meter: AcpQuotaMeter, nowMs: number): string | undefin
   const expired = isQuotaMeterExpired(meter, nowMs)
   const pct = effectiveMeterPercent(meter, nowMs)
   if (pct !== undefined && (meter.usedPercent !== undefined || meter.unit === undefined)) {
-    return `${String(pct)}%`
+    return `${String(pct)}% used`
   }
   const unit = meter.unit?.trim() ?? ''
   const fmtUnit = (n: number) => (unit.toUpperCase() === 'USD' ? `$${n.toFixed(2)}` : unit ? `${String(n)} ${unit}` : String(n))
@@ -318,7 +359,7 @@ function formatMeterValue(meter: AcpQuotaMeter, nowMs: number): string | undefin
   if (typeof meter.remaining === 'number') {
     return `${fmtUnit(meter.remaining)} left`
   }
-  if (pct !== undefined) return `${String(pct)}%`
+  if (pct !== undefined) return `${String(pct)}% used`
   if (meter.status !== undefined && meter.status !== '') return meter.status
   return undefined
 }

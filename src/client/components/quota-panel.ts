@@ -22,11 +22,35 @@ import {
   formatRelativeReset,
   formatSessionCost,
   isQuotaMeterExpired,
+  nextQuotaResetAtMs,
 } from '../../shared/quota-model'
 import type { DshUiPrimitives } from '../host-compat/ui-primitives'
 
 export interface QuotaReactLike {
   createElement(type: unknown, props?: Record<string, unknown> | null, ...children: unknown[]): unknown
+  useEffect?(effect: () => void | (() => void), deps?: readonly unknown[]): void
+}
+
+const MAX_RESET_TIMER_MS = 2_147_483_647
+
+/**
+ * Schedule a single wake-up re-render right after the soonest quota window
+ * resets so stale countdowns and expired alert banners clear automatically.
+ */
+export function useQuotaResetRefresh(
+  React: Pick<QuotaReactLike, 'useEffect'>,
+  quota: AcpQuotaSnapshot | undefined | null,
+  onReset: (() => void) | undefined,
+): void {
+  const nextResetAtMs = nextQuotaResetAtMs(quota)
+  if (typeof React.useEffect !== 'function') return
+  React.useEffect(() => {
+    if (nextResetAtMs === undefined || onReset === undefined) return
+    const delayMs = nextResetAtMs - Date.now()
+    if (delayMs > MAX_RESET_TIMER_MS) return
+    const timer = setTimeout(() => { onReset() }, Math.max(50, delayMs + 250))
+    return () => { clearTimeout(timer) }
+  }, [nextResetAtMs])
 }
 
 export type QuotaTranslate = (key: string, params?: Record<string, string | number>) => string
@@ -202,10 +226,12 @@ export function renderQuotaPanel(React: QuotaReactLike, options: QuotaPanelOptio
   let renderedMeters = 0
 
   if (quota !== undefined && quota !== null) {
-    for (const pool of quota.pools) {
+    for (let poolIndex = 0; poolIndex < quota.pools.length; poolIndex += 1) {
+      const pool = quota.pools[poolIndex]!
       if (renderedMeters >= maxMeters) break
       const rowNodes: unknown[] = []
-      for (const meter of pool.meters) {
+      for (let meterIndex = 0; meterIndex < pool.meters.length; meterIndex += 1) {
+        const meter = pool.meters[meterIndex]!
         if (renderedMeters >= maxMeters) break
         renderedMeters += 1
         const expired = isQuotaMeterExpired(meter, nowMs)
@@ -220,7 +246,7 @@ export function renderQuotaPanel(React: QuotaReactLike, options: QuotaPanelOptio
 
         rowNodes.push(
           h('div', {
-            key: `${pool.poolId}:${meter.meterId}`,
+            key: `${pool.poolId}#${String(poolIndex)}:${meter.meterId}#${String(meterIndex)}`,
             className: 'acp-quota-row',
             'data-acp-quota-meter': meter.meterId,
             'data-acp-quota-tone': tone,
@@ -244,7 +270,7 @@ export function renderQuotaPanel(React: QuotaReactLike, options: QuotaPanelOptio
       const poolTitle = pool.label?.trim()
       poolNodes.push(
         h('div', {
-          key: pool.poolId,
+          key: `${pool.poolId}#${String(poolIndex)}`,
           className: 'acp-quota-pool',
           'data-acp-quota-pool': pool.poolId,
         },

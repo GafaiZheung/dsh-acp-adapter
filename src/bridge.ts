@@ -327,8 +327,9 @@ export class AcpBridgeService implements AdapterBridge {
       this.readiness.set(id, readiness)
       if ((prevFingerprint !== undefined && prevFingerprint !== readiness.fingerprint) || readiness.status === 'missing') {
         this.agentVersions.delete(id)
-        this.quotaStatuses.delete(id)
+        const hadQuota = this.quotaStatuses.delete(id)
         this.lastQuotaProbeAt.delete(id)
+        if (hadQuota) this.notifyBackendQuotaUpdated(id)
       }
       if (prevFingerprint !== undefined && prevFingerprint !== readiness.fingerprint) {
         void this.cache.invalidateBackend(id)
@@ -369,17 +370,21 @@ export class AcpBridgeService implements AdapterBridge {
     return this.quotaStatuses.get(backendId)
   }
 
+  private notifyBackendQuotaUpdated(backendId: string): void {
+    for (const binding of this.bindings.values()) {
+      if (binding.backend.id === backendId) {
+        binding.notifyQuotaUpdated()
+      }
+    }
+  }
+
   /** Merge and broadcast an account quota snapshot for `backendId`. */
   recordQuotaStatus(backendId: string, snapshot: AcpQuotaSnapshot): AcpQuotaSnapshot {
     const previous = this.quotaStatuses.get(backendId)
     const merged = mergeQuotaSnapshots(previous, snapshot)
     if (merged === previous) return merged
     this.quotaStatuses.set(backendId, merged)
-    for (const binding of this.bindings.values()) {
-      if (binding.backend.id === backendId) {
-        binding.notifyQuotaUpdated()
-      }
-    }
+    this.notifyBackendQuotaUpdated(backendId)
     return merged
   }
 
@@ -451,7 +456,9 @@ export class AcpBridgeService implements AdapterBridge {
             ...(readiness?.resolvedPath === undefined ? {} : { resolvedPath: readiness.resolvedPath }),
             ...(knownVersion === undefined ? {} : { version: knownVersion }),
             env: backend.env,
-            cwd: options?.cwd ?? process.cwd(),
+            cwd: options?.cwd !== undefined && options.cwd.trim() !== '' && directoryExists(options.cwd)
+              ? options.cwd
+              : process.cwd(),
             spawner: this.delegatingSpawner,
             signal: sharedSignal,
             logger: this.logger,
@@ -703,6 +710,7 @@ export class AcpBridgeService implements AdapterBridge {
     const run = this.reconfigureTail.catch(() => {}).then(async () => {
       if (this.disposed) return
       const previous = this.config
+      const prevById = new Map(previous.backends.map(b => [b.id, b]))
       const prevBackendsKey = backendFingerprint(previous.backends)
       const nextBackendsKey = backendFingerprint(nextConfig.backends)
       const shellPathChanged = previous.shellPathProbe !== nextConfig.shellPathProbe
@@ -754,6 +762,15 @@ export class AcpBridgeService implements AdapterBridge {
         }
         for (const id of [...this.authStatuses.keys()]) {
           if (!this.backendById.has(id)) this.authStatuses.delete(id)
+        }
+        for (const nextBackend of nextConfig.backends) {
+          const prevBackend = prevById.get(nextBackend.id)
+          if (prevBackend !== undefined && backendQuotaSignature(prevBackend) !== backendQuotaSignature(nextBackend)) {
+            this.agentVersions.delete(nextBackend.id)
+            const hadQuota = this.quotaStatuses.delete(nextBackend.id)
+            this.lastQuotaProbeAt.delete(nextBackend.id)
+            if (hadQuota) this.notifyBackendQuotaUpdated(nextBackend.id)
+          }
         }
         await this.refreshReadiness()
       }
@@ -1304,8 +1321,8 @@ export class AcpBridgeService implements AdapterBridge {
         this.recordQuotaStatus(backend.id, status)
       },
       getQuotaStatus: () => this.quotaStatuses.get(backend.id),
-      onTurnSettled: () => {
-        void this.refreshQuota(backend.id, { force: false, cwd: binding.cwd })
+      onTurnSettled: ({ forceQuotaRefresh }) => {
+        void this.refreshQuota(backend.id, { force: forceQuotaRefresh, cwd: binding.cwd })
       },
       resolveCurrentCwd: signal => this.resolveCurrentCwdForBinding(agent, signal),
       missingWorktree: currentCwd => this.missingWorktreeFor(agent, currentCwd),
@@ -1656,7 +1673,11 @@ function message(error: unknown): string {
 }
 
 function backendFingerprint(backends: readonly ResolvedBackend[]): string {
-  return JSON.stringify(backends.map(b => [b.id, b.label, b.command, b.args, b.env, b.icon, b.presetId, b.idleTimeoutMs, b.promptTimeoutMs, b.resume]))
+  return JSON.stringify(backends.map(b => [b.id, b.label, b.command, b.args, b.env, b.dialect, b.icon, b.presetId, b.idleTimeoutMs, b.promptTimeoutMs, b.resume]))
+}
+
+function backendQuotaSignature(backend: ResolvedBackend): string {
+  return JSON.stringify([backend.command, backend.args, backend.env, backend.dialect])
 }
 
 export type { ApprovalOutcome }

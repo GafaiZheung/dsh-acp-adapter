@@ -23,6 +23,30 @@ export type DshMenuEntry =
     readonly shortcut?: string
   }
 
+export type DshTagTone = 'neutral' | 'info' | 'success' | 'warning' | 'error'
+
+export interface DshMenuProps {
+  readonly open: boolean
+  readonly onClose: () => void
+  readonly anchor: unknown
+  readonly items?: readonly DshMenuEntry[]
+  readonly onSelect?: (id: string) => void
+  readonly children?: unknown
+  readonly portal?: boolean
+  readonly autoFocus?: boolean
+  readonly dense?: boolean
+  readonly align?: 'start' | 'center' | 'end'
+  readonly side?: 'top' | 'bottom' | 'left' | 'right'
+  readonly className?: string
+  readonly listClassName?: string
+}
+
+export interface DshTagProps {
+  readonly tone?: DshTagTone
+  readonly className?: string
+  readonly children?: unknown
+}
+
 export interface DshUiPrimitives {
   readonly Button?: unknown
   readonly Input?: unknown

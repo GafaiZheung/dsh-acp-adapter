@@ -14,10 +14,11 @@ import { extractClaudeUsageMeta } from '../../src/backends/builtins/claude-code'
 import { parseCodexRateLimits, probeCodexLocalQuota } from '../../src/backends/builtins/codex-quota'
 import { extractOpencodeUsageMeta } from '../../src/backends/builtins/opencode'
 import { AcpBridgeService } from '../../src/bridge'
+import { AcpSessionBinding } from '../../src/bindings'
 import { registerAcpCommands } from '../../src/commands'
 import { AcpComposerService } from '../../src/composer'
 import { resolveConfig } from '../../src/config'
-import { formatMeterLabel } from '../../src/shared/quota-model'
+import { classifyQuotaMeterStatus, effectiveMeterPercent, formatMeterLabel } from '../../src/shared/quota-model'
 import { createFakeAgent } from './fixtures'
 
 describe('backend dialect quota extraction, local probes, and Host /acp-usage integration', () => {
@@ -280,10 +281,10 @@ describe('backend dialect quota extraction, local probes, and Host /acp-usage in
       })
       expect(usageOut.kind).toBe('success')
       expect(usageOut.text).toContain('Codex CLI (codex) — session & plan usage')
-      expect(usageOut.text).toContain('5h: 48%')
+      expect(usageOut.text).toContain('5h: 48% used')
 
       // /acp-status also includes the cached quota summary.
-      expect(bridge.formatStatus()).toContain('quota: 5h: 48%')
+      expect(bridge.formatStatus()).toContain('quota: 5h: 48% used')
 
       // acpComposer action('refresh_quota') returns updated quota in ComposerSessionState.
       const composer = new AcpComposerService(new Context(), bridge)
@@ -539,10 +540,223 @@ describe('backend dialect quota extraction, local probes, and Host /acp-usage in
     await binding?.syncWorkingDirectory('/var/tmp')
     expect(binding?.sessionCost).toBeUndefined()
 
-    // Upgrading binary path/fingerprint clears stale cached quota and version state on refreshReadiness().
+    // Upgrading binary path/fingerprint clears stale cached quota and version state on refreshReadiness(),
+    // and notifies subscribed bindings so live UIs drop stale quota immediately.
+    let stateChanges = 0
+    const unsub = binding!.onStateChange(() => { stateChanges += 1 })
+    bridge.recordQuotaStatus('antigravity', {
+      updatedAt: Date.now(),
+      source: 'probe',
+      pools: [{ poolId: 'gemini', label: 'Gemini', meters: [{ meterId: 'gemini-5h', usedPercent: 40 }] }],
+    })
+    const beforeRefreshChanges = stateChanges
     resolvedBin = '/opt/agy-v2/agy'
     await bridge.refreshReadiness()
     expect(bridge.quotaFor('antigravity')).toBeUndefined()
+    expect(stateChanges).toBeGreaterThan(beforeRefreshChanges)
+    unsub()
     await bridge.dispose()
+  })
+
+  it('preserves 99.6% non-exhausted fractions in Antigravity/Claude, ignores non-numeric Codex session entries, and falls back from missing probe cwd', async () => {
+    // 99.6% must stay <100 so effectiveMeterPercent guards against premature exhaustion.
+    const agyNearLimit = parseAntigravityUsageJson(JSON.stringify({
+      groups: [{ name: 'Gemini', buckets: [{ id: 'gemini-5h', remaining_fraction: 0.004 }] }],
+    }))
+    const agyMeter = agyNearLimit?.pools[0]?.meters[0]
+    expect(agyMeter?.usedPercent).toBe(99.6)
+    expect(effectiveMeterPercent(agyMeter!)).toBe(99)
+    expect(classifyQuotaMeterStatus(agyMeter!)).toBe('warning')
+
+    const claudeNearLimit = extractClaudeUsageMeta({
+      '_claude/rateLimit': { rateLimitType: 'five_hour', utilization: 0.996, status: 'allowed_warning' },
+    })
+    const claudeMeter = claudeNearLimit?.pools[0]?.meters[0]
+    expect(claudeMeter?.usedPercent).toBe(99.6)
+    expect(effectiveMeterPercent(claudeMeter!)).toBe(99)
+    expect(classifyQuotaMeterStatus(claudeMeter!)).toBe('warning')
+
+    // Non-numeric folders/files in $CODEX_HOME/sessions must not crowd out YYYY/MM/DD directories.
+    const dir = await mkdtemp(join(tmpdir(), 'codex-non-numeric-'))
+    try {
+      await mkdir(join(dir, 'sessions', 'archive'), { recursive: true })
+      await mkdir(join(dir, 'sessions', 'tmp'), { recursive: true })
+      await writeFile(join(dir, 'sessions', 'index.json'), '{}', 'utf8')
+      const dayDir = join(dir, 'sessions', '2026', '12', '13')
+      await mkdir(dayDir, { recursive: true })
+      await writeFile(join(dir, 'sessions', '2026', 'notes.txt'), 'ignore', 'utf8')
+      await writeFile(join(dir, 'sessions', '2026', '12', 'zz-meta'), 'ignore', 'utf8')
+      await writeFile(join(dayDir, 'rollout.jsonl'), `${JSON.stringify({
+        type: 'event_msg',
+        payload: { type: 'token_count', rate_limits: { primary: { used_percent: 51, window_minutes: 300 } } },
+      })}\n`, 'utf8')
+
+      const snapshot = await probeCodexLocalQuota({
+        backendId: 'codex',
+        command: 'codex-acp',
+        env: { CODEX_HOME: dir },
+        cwd: dir,
+        spawner: {
+          resolveExecutable: async cmd => cmd,
+          spawn: () => { throw new Error('codex probe must not spawn') },
+        },
+        signal: new AbortController().signal,
+      })
+      expect(snapshot?.pools[0]?.meters[0]?.usedPercent).toBe(51)
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+
+    // Deleted/missing worktree cwd falls back to process.cwd() when spawning `agy usage --json`.
+    let observedCwd: string | undefined
+    const probed = await probeAntigravityQuota({
+      backendId: 'antigravity',
+      command: 'agy',
+      version: '1.5.24',
+      env: {},
+      cwd: join(tmpdir(), 'nonexistent-deleted-worktree-path-12345'),
+      spawner: {
+        resolveExecutable: async () => '/usr/local/bin/agy',
+        spawn: (spec): AcpProcessHandle => {
+          observedCwd = spec.cwd
+          const stdin = new PassThrough()
+          const stdout = new PassThrough()
+          queueMicrotask(() => {
+            stdout.write(JSON.stringify({ groups: [{ name: 'Gemini', buckets: [{ id: 'g', remaining_fraction: 0.5 }] }] }))
+            stdout.end()
+          })
+          return {
+            stdin,
+            stdout,
+            done: Promise.resolve({ exitCode: 0, signal: null }),
+            readStderrTail: () => '',
+            terminate: () => {},
+            waitForExit: async () => true,
+          }
+        },
+      },
+      signal: new AbortController().signal,
+    })
+    expect(observedCwd).toBe(process.cwd())
+    expect(probed?.pools[0]?.meters[0]?.usedPercent).toBe(50)
+  })
+
+  it('invalidates cached quota on env reconfigure and forces quota refresh + forwards hints on ACP_QUOTA_EXCEEDED', async () => {
+    const dirA = await mkdtemp(join(tmpdir(), 'codex-reconf-a-'))
+    const dirB = await mkdtemp(join(tmpdir(), 'codex-reconf-b-'))
+    try {
+      const fakeAgent = createFakeAgent({ sessionId: 'sess_reconf', agentPreset: 'acp-codex', provider: 'acp', model: 'codex', cwd: dirA })
+      const fakeCtx = {
+        logger: { debug: () => {}, warn: () => {}, error: () => {} },
+        effect: (fn: () => () => void) => fn(),
+        inject: (_deps: unknown, cb: (c: unknown) => void) => cb(fakeCtx),
+        get: (name: string) => {
+          if (name === 'subprocess') {
+            return {
+              resolveExecutable: async () => '/usr/local/bin/codex-acp',
+              spawn: () => { throw new Error('unused') },
+            }
+          }
+          if (name === 'agents') {
+            return {
+              list: () => [fakeAgent.agent],
+              get: (id: unknown) => (String(id) === 'sess_reconf' ? fakeAgent.agent : undefined),
+            }
+          }
+          return undefined
+        },
+      } as unknown as Context
+
+      const configA = resolveConfig({
+        includeBuiltins: false,
+        registerPresets: false,
+        backends: { codex: { command: 'codex-acp', label: 'Codex CLI', env: { CODEX_HOME: dirA } } },
+      })
+      const bridge = new AcpBridgeService(fakeCtx, configA)
+      await bridge.start()
+      const binding = await bridge.ensureAttached(fakeAgent.agent.session.id, configA.backends[0]!)
+      let notifies = 0
+      const unsub = binding!.onStateChange(() => { notifies += 1 })
+      bridge.recordQuotaStatus('codex', {
+        updatedAt: Date.now(),
+        source: 'probe',
+        pools: [{ poolId: 'codex', label: 'Codex', meters: [{ meterId: 'primary', usedPercent: 30 }] }],
+      })
+      const beforeReconf = notifies
+
+      // Changing env (CODEX_HOME) without changing the binary path must clear and broadcast stale quota.
+      const configB = resolveConfig({
+        includeBuiltins: false,
+        registerPresets: false,
+        backends: { codex: { command: 'codex-acp', label: 'Codex CLI', env: { CODEX_HOME: dirB } } },
+      })
+      await bridge.reconfigure(configB)
+      expect(bridge.quotaFor('codex')).toBeUndefined()
+      expect(notifies).toBeGreaterThan(beforeReconf)
+      unsub()
+      await bridge.dispose()
+    } finally {
+      await rm(dirA, { recursive: true, force: true })
+      await rm(dirB, { recursive: true, force: true })
+    }
+
+    // Binding turn settlement: ACP_QUOTA_EXCEEDED forces quota refresh and forwards hint; ACP_AUTH_REQUIRED does not trigger probe.
+    const settledCalls: Array<{ forceQuotaRefresh: boolean }> = []
+    const fakeAgent2 = createFakeAgent({ sessionId: 'sess_err', agentPreset: 'acp-codex', provider: 'acp', model: 'codex', cwd: '/tmp' })
+    const binding2 = new AcpSessionBinding({
+      sessionId: fakeAgent2.agent.session.id,
+      agent: fakeAgent2.agent,
+      backend: resolveConfig({
+        includeBuiltins: false,
+        registerPresets: false,
+        backends: { codex: { command: 'codex-acp', label: 'Codex CLI' } },
+      }).backends[0]!,
+      cwd: '/tmp',
+      spawner: { resolveExecutable: async c => c, spawn: () => { throw new Error('unused') } },
+      storage: { get: () => undefined, put: async () => {}, delete: async () => {} } as never,
+      approval: undefined,
+      logger: { debug: () => {}, warn: () => {}, error: () => {} },
+      liveClientCount: () => 0,
+      maxConcurrentSessions: 4,
+      onClientStateChange: () => {},
+      onTurnSettled: info => { settledCalls.push(info) },
+    })
+
+    // Simulate ACP_QUOTA_EXCEEDED event with hint through consume().
+    const { AcpEventQueue } = await import('../../src/acp/event-queue')
+    const queue = new AcpEventQueue({ label: 'Codex CLI' })
+    queue.push({
+      type: 'error',
+      code: 'ACP_QUOTA_EXCEEDED',
+      message: 'Codex CLI quota exceeded',
+      hint: 'Wait until 2026-12-14T18:00:00Z or switch models with /acp-model.',
+      retryable: true,
+    })
+    ;(binding2 as unknown as { streamQueue: unknown }).streamQueue = queue
+    const chunks = []
+    for await (const chunk of binding2.consume(new AbortController().signal)) {
+      chunks.push(chunk)
+    }
+    expect(chunks).toEqual([{
+      type: 'finish',
+      reason: {
+        kind: 'error',
+        failure: {
+          code: 'ACP_QUOTA_EXCEEDED',
+          message: 'Codex CLI quota exceeded — Wait until 2026-12-14T18:00:00Z or switch models with /acp-model.',
+        },
+      },
+    }])
+
+    // markPromptSettled distinguishes ACP_QUOTA_EXCEEDED (force=true) vs ACP_AUTH_REQUIRED (skip).
+    ;(binding2 as unknown as { promptSettled: boolean }).promptSettled = false
+    ;(binding2 as unknown as { markPromptSettled: (ok?: boolean, meta?: { errorCode?: string }) => void }).markPromptSettled(false, { errorCode: 'ACP_AUTH_REQUIRED' })
+    await Promise.resolve()
+    expect(settledCalls).toEqual([])
+
+    ;(binding2 as unknown as { promptSettled: boolean }).promptSettled = false
+    ;(binding2 as unknown as { markPromptSettled: (ok?: boolean, meta?: { errorCode?: string }) => void }).markPromptSettled(false, { errorCode: 'ACP_QUOTA_EXCEEDED' })
+    await Promise.resolve()
+    expect(settledCalls).toEqual([{ forceQuotaRefresh: true }])
   })
 })

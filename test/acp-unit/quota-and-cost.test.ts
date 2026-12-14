@@ -13,6 +13,8 @@ import {
   formatSessionCost,
   mergeQuotaSnapshots,
   minutesToIsoWindow,
+  nextQuotaResetAtMs,
+  normalizeQuotaPercent,
   normalizeResetTimestamp,
   summarizeQuotaAlert,
 } from '../../src/shared/quota-model'
@@ -21,9 +23,23 @@ import { categorizeErrorCode, isRetryableProblemCode } from '../../src/shared/er
 describe('shared quota model and ACP protocol usage/quota extensions', () => {
   it('normalizes timestamps, window durations, meter lines, and session costs', () => {
     expect(normalizeResetTimestamp(1790640000)).toBe(new Date(1790640000 * 1000).toISOString())
+    expect(normalizeResetTimestamp(1790640000000)).toBe(new Date(1790640000 * 1000).toISOString())
+    expect(normalizeResetTimestamp(1790640000000000)).toBe(new Date(1790640000 * 1000).toISOString())
+    expect(normalizeResetTimestamp(1790640000000000000)).toBe(new Date(1790640000 * 1000).toISOString())
     expect(normalizeResetTimestamp('1790640000')).toBe(new Date(1790640000 * 1000).toISOString())
     expect(normalizeResetTimestamp('2026-12-14T05:43:25Z')).toBe('2026-12-14T05:43:25.000Z')
     expect(normalizeResetTimestamp('not-a-date')).toBeUndefined()
+    // Out-of-range numeric/string epochs must never throw RangeError.
+    expect(normalizeResetTimestamp(1e30)).toBeUndefined()
+    expect(normalizeResetTimestamp(Number.MAX_VALUE)).toBeUndefined()
+    expect(normalizeResetTimestamp('999999999999999999999999999999')).toBeUndefined()
+
+    expect(normalizeQuotaPercent((1 - 0.72) * 100, 100)).toBe(28)
+    expect(normalizeQuotaPercent(99.6, 100)).toBe(99.6)
+    expect(normalizeQuotaPercent(99.999, 100)).toBe(99.99)
+    expect(normalizeQuotaPercent(100, 100)).toBe(100)
+    expect(effectiveMeterPercent({ meterId: 'primary', usedPercent: normalizeQuotaPercent(99.6, 100) })).toBe(99)
+    expect(classifyQuotaMeterStatus({ meterId: 'primary', usedPercent: normalizeQuotaPercent(99.6, 100) })).toBe('warning')
 
     expect(minutesToIsoWindow(300)).toBe('PT5H')
     expect(minutesToIsoWindow(10080)).toBe('P7D')
@@ -61,7 +77,19 @@ describe('shared quota model and ACP protocol usage/quota extensions', () => {
       { meterId: 'gemini-5h', usedPercent: 42, window: 'PT5H', resetsAt: '2026-12-14T02:15:00Z' },
       { multiPool: true, nowMs },
     )
-    expect(line).toBe('Gemini · 5h: 42% · resets in 2h 15m')
+    expect(line).toBe('Gemini · 5h: 42% used · resets in 2h 15m')
+
+    expect(nextQuotaResetAtMs({
+      updatedAt: nowMs,
+      pools: [{
+        poolId: 'p',
+        meters: [
+          { meterId: 'expired', resetsAt: '2026-12-13T23:00:00Z' },
+          { meterId: 'later', resetsAt: '2026-12-15T00:00:00Z' },
+          { meterId: 'sooner', resetsAt: '2026-12-14T01:30:00Z' },
+        ],
+      }],
+    }, nowMs)).toBe(Date.parse('2026-12-14T01:30:00Z'))
 
     // Remaining + limit clearly indicates remaining allowance and resets cleanly when expired.
     expect(formatQuotaMeterLine(

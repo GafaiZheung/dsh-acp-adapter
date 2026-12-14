@@ -134,24 +134,29 @@ async function listSortedEntries(dir: string): Promise<string[]> {
 
 async function findRecentCodexSessionFiles(sessionsRoot: string, signal: AbortSignal): Promise<string[]> {
   const files: { path: string; mtimeMs: number }[] = []
-  const years = (await listSortedEntries(sessionsRoot)).slice(0, 2)
+  const rootEntries = await listSortedEntries(sessionsRoot)
+
+  const rootJsonls = rootEntries.filter(name => name.endsWith('.jsonl')).slice(0, MAX_STAT_FILES_PER_DAY)
+  for (const file of rootJsonls) {
+    if (signal.aborted || files.length >= MAX_TOTAL_STAT_FILES) break
+    const full = join(sessionsRoot, file)
+    try {
+      const st = await stat(full)
+      if (st.isFile() && st.size > 0) files.push({ path: full, mtimeMs: st.mtimeMs })
+    } catch { /* ignore */ }
+  }
+
+  const years = rootEntries.filter(name => /^\d{4}$/u.test(name)).slice(0, 2)
   for (const year of years) {
-    if (signal.aborted) break
+    if (signal.aborted || files.length >= MAX_TOTAL_STAT_FILES) break
     const yearPath = join(sessionsRoot, year)
-    if (year.endsWith('.jsonl')) {
-      try {
-        const st = await stat(yearPath)
-        if (st.isFile()) files.push({ path: yearPath, mtimeMs: st.mtimeMs })
-      } catch { /* ignore */ }
-      continue
-    }
-    const months = (await listSortedEntries(yearPath)).slice(0, 2)
+    const months = (await listSortedEntries(yearPath)).filter(name => /^\d{1,2}$/u.test(name)).slice(0, 2)
     for (const month of months) {
-      if (signal.aborted) break
+      if (signal.aborted || files.length >= MAX_TOTAL_STAT_FILES) break
       const monthPath = join(yearPath, month)
-      const days = (await listSortedEntries(monthPath)).slice(0, 3)
+      const days = (await listSortedEntries(monthPath)).filter(name => /^\d{1,2}$/u.test(name)).slice(0, 3)
       for (const day of days) {
-        if (signal.aborted) break
+        if (signal.aborted || files.length >= MAX_TOTAL_STAT_FILES) break
         const dayPath = join(monthPath, day)
         const jsonls = (await listSortedEntries(dayPath)).filter(name => name.endsWith('.jsonl')).slice(0, MAX_STAT_FILES_PER_DAY)
         for (const file of jsonls) {
@@ -164,9 +169,7 @@ async function findRecentCodexSessionFiles(sessionsRoot: string, signal: AbortSi
           }
           if (files.length >= MAX_TOTAL_STAT_FILES) break
         }
-        if (files.length >= MAX_TOTAL_STAT_FILES) break
       }
-      if (files.length >= MAX_TOTAL_STAT_FILES) break
     }
   }
   return files

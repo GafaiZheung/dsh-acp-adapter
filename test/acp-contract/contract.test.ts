@@ -810,4 +810,22 @@ describe('Experimental ACP v2 protocol negotiation and background jobs', () => {
     })
     expect(errorEvent?.hint).toContain('2026-12-14T18:00:00Z')
   })
+
+  it('isolates out-of-range _meta timestamps and throwing quota/cost callbacks without failing the turn', async () => {
+    const { client, acpSessionId } = await open(undefined, {
+      backendId: 'codex',
+      onQuotaStatus: () => { throw new Error('quota observer boom') },
+      onSessionCost: () => { throw new Error('cost observer boom') },
+    })
+    const events = await consumePrompt(client, acpSessionId, { text: '/scenario quota-meta-out-of-range-ts' })
+    expect(promptText(events)).toContain('out-of-range-ok')
+    expect(events.some(e => e.type === 'error')).toBe(false)
+    expect(client.sessionCost).toEqual({ amount: 0.05, currency: 'USD' })
+    expect(client.quotaStatus?.pools[0]?.meters[0]).toMatchObject({
+      meterId: 'primary',
+      usedPercent: 40,
+      window: 'PT5H',
+    })
+    expect(client.quotaStatus?.pools[0]?.meters[0]?.resetsAt).toBeUndefined()
+  })
 })
