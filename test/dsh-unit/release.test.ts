@@ -56,8 +56,13 @@ describe('release preflight and DSH plugin market index generator', () => {
     expect(sorted).toEqual(['1.0.0', '0.2.0', '0.2.0-rc.2', '0.2.0-rc.1', '0.2.0-alpha.1', '0.1.0'])
   })
 
-  it('builds a valid Format 1 market index for dsh-acp-bridge and merges prior published versions', () => {
+  it('builds a valid Format 1 market index for the workspace package and merges prior published versions', () => {
     const dir = makeRepoFixture()
+    const workspacePkg = JSON.parse(readFileSync(join(REPO, 'package.json'), 'utf8')) as {
+      name: string
+      version: string
+      engines: { dsh: string }
+    }
     const prevPath = join(dir, 'prev-index.json')
     writeFileSync(prevPath, JSON.stringify({
       format: 1,
@@ -65,7 +70,7 @@ describe('release preflight and DSH plugin market index generator', () => {
       metadata: { categories: {}, labels: {}, sortKeys: {} },
       plugins: [
         {
-          name: 'dsh-acp-bridge',
+          name: workspacePkg.name,
           metadata: { keywords: [], labels: [], sortKeys: {} },
           versions: [
             {
@@ -88,15 +93,15 @@ describe('release preflight and DSH plugin market index generator', () => {
     expect(index.format).toBe(1)
     expect(index.plugins).toHaveLength(1)
     const plugin = index.plugins[0]!
-    expect(plugin.name).toBe('dsh-acp-bridge')
+    expect(plugin.name).toBe(workspacePkg.name)
     expect(plugin.icon.startsWith('data:image/svg+xml;base64,')).toBe(true)
     expect(plugin.repository).toEqual({ url: 'https://github.com/GafaiZheung/dsh-acp-adapter' })
-    expect(plugin.versions.map((v: { version: string }) => v.version)).toEqual(['0.2.0', '0.1.0'])
+    expect(plugin.versions.map((v: { version: string }) => v.version)).toEqual([workspacePkg.version, '0.1.0'])
     expect(plugin.versions[0]).toEqual({
-      version: '0.2.0',
+      version: workspacePkg.version,
       publishTimestamp: 1797175200,
       source: { type: 'npm' },
-      engines: { dsh: '>=0.3.0-rc.1' },
+      engines: { dsh: workspacePkg.engines.dsh },
     })
   })
 
@@ -120,16 +125,20 @@ describe('release preflight and DSH plugin market index generator', () => {
   })
 
   it('passes release-check on the workspace and enforces tag, package name, and prerelease guards', () => {
-    const ok = runReleaseCheck(['--tag', 'v0.2.0'], { repoDir: REPO })
-    expect(ok.name).toBe('dsh-acp-bridge')
-    expect(ok.version).toBe('0.2.0')
+    const workspacePkg = JSON.parse(readFileSync(join(REPO, 'package.json'), 'utf8')) as {
+      name: string
+      version: string
+    }
+    const ok = runReleaseCheck(['--tag', `v${workspacePkg.version}`], { repoDir: REPO })
+    expect(ok.name).toBe('dsh-acp-adapter')
+    expect(ok.version).toBe(workspacePkg.version)
 
     const dir = makeRepoFixture()
     expect(() => runReleaseCheck(['--tag', 'v9.9.9'], { repoDir: dir })).toThrow(/does not match package\.json version/)
 
     const pkgPath = join(dir, 'package.json')
     const pkg = JSON.parse(readFileSync(pkgPath, 'utf8'))
-    writeFileSync(pkgPath, JSON.stringify({ ...pkg, name: '@local/dsh-acp-bridge' }, null, 2), 'utf8')
+    writeFileSync(pkgPath, JSON.stringify({ ...pkg, name: '@local/dsh-acp-adapter' }, null, 2), 'utf8')
     expect(() => runReleaseCheck([], { repoDir: dir })).toThrow(/not a publishable public npm package name/)
 
     writeFileSync(pkgPath, JSON.stringify({ ...pkg, version: '0.3.0-rc.1' }, null, 2), 'utf8')

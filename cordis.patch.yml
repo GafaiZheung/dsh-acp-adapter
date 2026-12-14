@@ -7,7 +7,7 @@
 # ACP backends to verify installation and login status.
 - insert:
     - id: acp-bridge
-      name: 'dsh-acp-bridge'
+      name: 'dsh-acp-adapter'
       config:
         includeBuiltins: true
         registerPresets: true

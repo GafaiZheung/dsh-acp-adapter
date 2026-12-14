@@ -105,13 +105,13 @@ function props(overrides: Record<string, unknown> = {}): Record<string, unknown>
 describe('client bundle registration', () => {
   it('registers exactly one lazy factory through window.__ModuleLoader__', () => {
     expect(registrations).toHaveLength(1)
-    expect(registrations[0]?.id).toBe('dsh-acp-bridge')
+    expect(registrations[0]?.id).toBe('dsh-acp-adapter')
     expect(typeof registrations[0]?.factory).toBe('function')
   })
 
   it('returns a cordis client plugin shape and requires react from the host', () => {
     const plugin = loadModule()
-    expect(plugin.name).toBe('dsh-acp-bridge')
+    expect(plugin.name).toBe('dsh-acp-adapter')
     expect(plugin.inject).toEqual(['slots', 'locale'])
     expect(registrations[0]?.factory(() => fakeReact)).toBeDefined()
     const failing = registrations[0]?.factory(() => { throw new Error('missing: react') }) as { apply(ctx: never): void }
@@ -136,7 +136,7 @@ describe('client bundle registration', () => {
     loadModule().apply(ctx as never)
     expect(mount).toHaveBeenCalledTimes(1)
     const contribution = mount.mock.calls[0]?.[0]
-    expect(contribution?.package).toBe('dsh-acp-bridge')
+    expect(contribution?.package).toBe('dsh-acp-adapter')
     expect(contribution?.descriptors.map(({ namespace, method }) => `${namespace}/${method}`).sort()).toEqual([
       'acpComposer/action', 'acpComposer/contextUsage', 'acpComposer/diagnostics', 'acpComposer/list', 'acpComposer/select', 'acpComposer/sessionState', 'acpComposer/subscribeSession',
       'acpStatus/check', 'acpStatus/list', 'acpStatus/refresh',
@@ -535,12 +535,12 @@ describe('built artifacts', () => {
     vm.runInNewContext(text, context)
     expect(loaded).toHaveLength(1)
     const registration = loaded[0] as Registration
-    expect(registration.id).toBe('dsh-acp-bridge')
+    expect(registration.id).toBe('dsh-acp-adapter')
     const module = registration.factory((id: string) => {
       if (id === 'react') return fakeReact
       throw new Error(id)
     })
-    expect(module['name']).toBe('dsh-acp-bridge')
+    expect(module['name']).toBe('dsh-acp-adapter')
   })
 
   it('does not ship a second copy of React in the client bundle', async () => {

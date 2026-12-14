@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Zero-dependency installation, packaging, release preflight, and diagnostic CLI for `dsh-acp-bridge`.
+ * Zero-dependency installation, packaging, release preflight, and diagnostic CLI for `dsh-acp-adapter`.
  *
  * Commands:
  *   node scripts/setup.mjs prepare

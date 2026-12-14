@@ -2,7 +2,7 @@
 
 English | [中文](CONTRIBUTING.zh.md)
 
-Thank you for contributing to `dsh-acp-adapter` (`dsh-acp-bridge`)! Community bug reports, backend integrations, documentation improvements, and pull requests are welcome.
+Thank you for contributing to `dsh-acp-adapter`! Community bug reports, backend integrations, documentation improvements, and pull requests are welcome.
 
 Before editing code or docs, read [AGENTS.md](AGENTS.md), [docs/architecture.md](docs/architecture.md), and [docs/development.md](docs/development.md).
 

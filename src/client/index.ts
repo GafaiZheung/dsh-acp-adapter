@@ -1,5 +1,5 @@
 /**
- * Browser half of `dsh-acp-bridge`.
+ * Browser half of `dsh-acp-adapter`.
  *
  * Loaded through the host module table as a lazy-CJS bundle: executing the
  * script only calls `window.__ModuleLoader__.load({ id, factory })`; the factory
@@ -29,7 +29,7 @@ import { resolveHostUiPrimitives } from './host-compat/ui-primitives'
 import { composerNamespace } from '../composer-contract'
 import { statusNamespace } from '../status-contract'
 
-export const PLUGIN_ID = 'dsh-acp-bridge'
+export const PLUGIN_ID = 'dsh-acp-adapter'
 export const LOCALE_NAMESPACE = 'acpBridge'
 export const LEADING_SLOT = 'sidebar.session.row.leading'
 export const TRAILING_SLOT = 'sidebar.session.row.trailing'

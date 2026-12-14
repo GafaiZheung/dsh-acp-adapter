@@ -8,7 +8,7 @@ import type { InvocationDescriptor, TypertCodec, TypertRemoteContribution } from
 import type { BackendStatusSnapshot } from './backend-guidance'
 
 export const statusNamespace = 'acpStatus'
-const statusPackage = 'dsh-acp-bridge'
+const statusPackage = 'dsh-acp-adapter'
 
 export type StatusCodecKind = 'status' | 'backend'
 

@@ -1,6 +1,6 @@
 {
-  "name": "dsh-acp-bridge",
-  "version": "0.2.0",
+  "name": "dsh-acp-adapter",
+  "version": "0.2.1",
   "description": "Use external ACP agent CLIs (Codex, Claude Code, Antigravity, OpenCode) as normal DSH sessions.",
   "license": "MIT",
   "author": "GafaiZheung",

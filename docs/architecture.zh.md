@@ -2,7 +2,7 @@
 
 [English](architecture.md) | 中文
 
-修改 `src/` 之前请先阅读本文。`dsh-acp-adapter`（`dsh-acp-bridge`）将外部 Agent Client Protocol（ACP）v1 及实验性 ACP v2 agent CLI 接入 DeepSeek Harness（DSH），使其作为普通 DSH 会话运行，不替换全局 `AgentFactory`，不新增自定义 `SessionEvent` 类型，也不走 subagent 路径。
+修改 `src/` 之前请先阅读本文。`dsh-acp-adapter` 将外部 Agent Client Protocol（ACP）v1 及实验性 ACP v2 agent CLI 接入 DeepSeek Harness（DSH），使其作为普通 DSH 会话运行，不替换全局 `AgentFactory`，不新增自定义 `SessionEvent` 类型，也不走 subagent 路径。
 
 ## 核心设计
 

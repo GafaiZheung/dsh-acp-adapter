@@ -8,7 +8,7 @@
 
 <p align="center"><a href="README.md">English</a> | 中文</p>
 
-ACP Bridge（`dsh-acp-bridge`）将遵循 [Agent Client Protocol（ACP）](https://agentclientprotocol.com/) v1 的外部 agent CLI 接入 [DeepSeek Harness（DSH）](https://github.com/deepseek-ai/deepseek-harness)。接入后的 agent 会作为普通 DSH 会话出现在侧边栏、时间线和审批流程中，同时保留各 CLI 自身的模型、工具、权限模式与登录态。
+ACP Bridge（`dsh-acp-adapter`）将遵循 [Agent Client Protocol（ACP）](https://agentclientprotocol.com/) v1 的外部 agent CLI 接入 [DeepSeek Harness（DSH）](https://github.com/deepseek-ai/deepseek-harness)。接入后的 agent 会作为普通 DSH 会话出现在侧边栏、时间线和审批流程中，同时保留各 CLI 自身的模型、工具、权限模式与登录态。
 
 > **安全提示：**仅支持 ACP **v1**。外部 CLI 以 DSH Host 的用户权限运行，**不受 DSH sandbox 覆盖**。启动子进程前会清洗宿主凭据与 `DSH_*` 变量；工具审批严格 fail-closed。
 
@@ -40,17 +40,17 @@ ACP Bridge（`dsh-acp-bridge`）将遵循 [Agent Client Protocol（ACP）](https
 
 **从 npm 安装（推荐 —— 支持 DSH 原生更新检测与提示）：**
 
-在 DSH 侧边栏打开 **插件 → 添加插件** 并输入 `dsh-acp-bridge`，或在终端执行：
+在 DSH 侧边栏打开 **插件 → 添加插件** 并输入 `dsh-acp-adapter`，或在终端执行：
 
 ```sh
-dsh plugin --profile <profile> add dsh-acp-bridge
+dsh plugin --profile <profile> add dsh-acp-adapter
 ```
 
 npm 注册表包内置预编译产物（`index.js`、`client.js`），无需批准构建脚本；后续发版后，打开 **插件 → ACP 桥接** 或在**插件**列表页点击**刷新**即可自动检测并提示一键更新。
 
 **从 DSH「发现」标签页安装（可选自定义插件索引）：**
 
-若已在 **插件 → 实验性插件** 中开启**自定义插件索引**，可在**发现**标签页添加索引源 `https://raw.githubusercontent.com/GafaiZheung/dsh-acp-adapter/market-index/index.json`（或仓库地址 `https://github.com/GafaiZheung/dsh-acp-adapter`）浏览与安装 `dsh-acp-bridge`。
+若已在 **插件 → 实验性插件** 中开启**自定义插件索引**，可在**发现**标签页添加索引源 `https://raw.githubusercontent.com/GafaiZheung/dsh-acp-adapter/market-index/index.json`（或仓库地址 `https://github.com/GafaiZheung/dsh-acp-adapter`）浏览与安装 `dsh-acp-adapter`。
 
 **从本地源码克隆安装：**
 

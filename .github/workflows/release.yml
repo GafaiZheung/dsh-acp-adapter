@@ -44,7 +44,9 @@ jobs:
       - name: Resolve release metadata
         id: meta
         run: |
+          PKG_NAME="$(node -p "require('./package.json').name")"
           PKG_VERSION="$(node -p "require('./package.json').version")"
+          PKG_TARBALL_PREFIX="$(node -p "require('./package.json').name.replace(/^@/, '').replace('/', '-')")"
           if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
             RELEASE_TAG="${GITHUB_REF_NAME}"
           else
@@ -59,7 +61,9 @@ jobs:
             NPM_TAG="latest"
             CHECK_EXTRA=""
           fi
+          echo "name=${PKG_NAME}" >> "${GITHUB_OUTPUT}"
           echo "version=${PKG_VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "tarball=.dist/${PKG_TARBALL_PREFIX}-${PKG_VERSION}.tgz" >> "${GITHUB_OUTPUT}"
           echo "tag=${RELEASE_TAG}" >> "${GITHUB_OUTPUT}"
           echo "prerelease=${IS_PRERELEASE}" >> "${GITHUB_OUTPUT}"
           echo "npm_tag=${NPM_TAG}" >> "${GITHUB_OUTPUT}"
@@ -81,7 +85,7 @@ jobs:
           NPM_TOKEN_SECRET: ${{ secrets.NPM_TOKEN }}
           DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
         run: |
-          TARBALL=".dist/dsh-acp-bridge-${{ steps.meta.outputs.version }}.tgz"
+          TARBALL="${{ steps.meta.outputs.tarball }}"
           if [[ "${DRY_RUN}" == "true" ]]; then
             npm publish "${TARBALL}" --dry-run --access public --tag "${{ steps.meta.outputs.npm_tag }}"
             exit 0
@@ -135,7 +139,7 @@ jobs:
             PRERELEASE_FLAG=(--prerelease)
           fi
           gh release create "${{ steps.meta.outputs.tag }}" \
-            .dist/dsh-acp-bridge-${{ steps.meta.outputs.version }}.tgz \
+            "${{ steps.meta.outputs.tarball }}" \
             .dist/index.json \
             --verify-tag \
             --generate-notes \

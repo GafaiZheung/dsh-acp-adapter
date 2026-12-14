@@ -5,8 +5,8 @@
     "zh": "ACP 桥接插件索引"
   },
   "description": {
-    "en": "Official DSH plugin index for dsh-acp-bridge.",
-    "zh": "dsh-acp-bridge 官方 DSH 插件索引。"
+    "en": "Official DSH plugin index for dsh-acp-adapter.",
+    "zh": "dsh-acp-adapter 官方 DSH 插件索引。"
   },
   "metadata": {
     "categories": {
@@ -29,7 +29,7 @@
   },
   "plugins": [
     {
-      "name": "dsh-acp-bridge",
+      "name": "dsh-acp-adapter",
       "title": {
         "en": "ACP Bridge",
         "zh": "ACP 桥接"
@@ -65,8 +65,8 @@
       },
       "versions": [
         {
-          "version": "0.2.0",
-          "publishTimestamp": 1797175192,
+          "version": "0.2.1",
+          "publishTimestamp": 1797211193,
           "source": {
             "type": "npm"
           },

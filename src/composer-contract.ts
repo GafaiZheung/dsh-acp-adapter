@@ -2,7 +2,7 @@ import type { InvocationDescriptor, TypertCodec, TypertRemoteContribution } from
 import type { StructuredProblem } from './shared/error-catalog'
 
 export const composerNamespace = 'acpComposer'
-const composerPackage = 'dsh-acp-bridge'
+const composerPackage = 'dsh-acp-adapter'
 
 export type OptionCatalogStatus = 'ready' | 'loading' | 'unavailable' | 'error'
 export type ComposerActionKind =

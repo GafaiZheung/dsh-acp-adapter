@@ -2,7 +2,7 @@
 
 English | [中文](DETAIL.zh.md)
 
-`dsh-acp-bridge` connects external Agent Client Protocol (ACP) v1 and experimental ACP v2 agent CLIs — **Codex CLI**, **Claude Code**, **Antigravity**, **OpenCode**, and custom ACP CLIs — to DeepSeek Harness (DSH) as normal DSH sessions.
+`dsh-acp-adapter` connects external Agent Client Protocol (ACP) v1 and experimental ACP v2 agent CLIs — **Codex CLI**, **Claude Code**, **Antigravity**, **OpenCode**, and custom ACP CLIs — to DeepSeek Harness (DSH) as normal DSH sessions.
 
 For backend CLI installation, login, and error-code troubleshooting, see [Backend Setup & Authentication Guide](backend-setup.md). For internal plugin architecture, see [Architecture](architecture.md).
 
@@ -88,6 +88,6 @@ The default [`cordis.patch.yml`](../cordis.patch.yml) sets `includeBuiltins: tru
 
 ## Updating and uninstalling
 
-When installed from npm as `dsh-acp-bridge`, open **Plugins → ACP Bridge** (or click **Refresh** on the **Plugins** list) in DSH to check for newer releases and update in place. Profiles migrating from an earlier `@local/dsh-acp-bridge` checkout can run `dsh plugin --profile <profile> remove @local/dsh-acp-bridge && dsh plugin --profile <profile> add dsh-acp-bridge`; session storage (`acp_bridge`, `acp_bridge_cache`) and `id: acp-bridge` settings remain intact.
+When installed from npm as `dsh-acp-adapter`, open **Plugins → ACP Bridge** (or click **Refresh** on the **Plugins** list) in DSH to check for newer releases and update in place. Profiles migrating from an earlier `@local/dsh-acp-bridge` checkout can run `dsh plugin --profile <profile> remove @local/dsh-acp-bridge && dsh plugin --profile <profile> add dsh-acp-adapter`; session storage (`acp_bridge`, `acp_bridge_cache`) and `id: acp-bridge` settings remain intact.
 
-Disable or remove `dsh-acp-bridge` through DSH's plugin manager or `dsh plugin --profile <profile> remove dsh-acp-bridge`. Disposal rejects new streams, cancels active prompts, terminates every child CLI process, releases presets and the `acp` projection, and closes the storage domain while keeping saved mapping records on disk.
+Disable or remove `dsh-acp-adapter` through DSH's plugin manager or `dsh plugin --profile <profile> remove dsh-acp-adapter`. Disposal rejects new streams, cancels active prompts, terminates every child CLI process, releases presets and the `acp` projection, and closes the storage domain while keeping saved mapping records on disk.

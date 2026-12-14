@@ -69,9 +69,9 @@ pnpm test
 
 本仓库通过 `scripts/setup.mjs` 与 `package.json` 支持四种 DSH 组合包安装方式：
 
-1. **已发布的 npm 包（`dsh-acp-bridge`，在 DSH 中启用 `update: 'registry'` 更新检测）**：
+1. **已发布的 npm 包（`dsh-acp-adapter`，在 DSH 中启用 `update: 'registry'` 更新检测）**：
    ```sh
-   dsh plugin --profile <profile> add dsh-acp-bridge
+   dsh plugin --profile <profile> add dsh-acp-adapter
    ```
 2. **源码开发链接（`link:`）**：
    ```sh
@@ -82,7 +82,7 @@ pnpm test
 3. **离线预构建压缩包（`.tgz`，安装时无需构建脚本授权）**：
    ```sh
    pnpm run setup -- pack --out .dist
-   dsh plugin --profile <profile> add ./.dist/dsh-acp-bridge-0.2.0.tgz
+   dsh plugin --profile <profile> add ./.dist/dsh-acp-adapter-0.2.1.tgz
    ```
    `prepack` 会在打包前依次执行 `typecheck`、`build` 与 `verify:bundle`，仅打包 `package.json#files` 中声明的产物。
 4. **直接从 GitHub 安装（`github:`）**：
@@ -93,30 +93,30 @@ pnpm test
 
 ### 发版流程与 DSH 更新检测
 
-DSH 插件管理器（`@deepseek-ai/dsh-plugin-manager`）仅对从 npm 注册表按自身包名（`dsh-acp-bridge`）安装、且版本号为正式版 SemVer 的组合包开启注册表更新检测（`update: 'registry'`）；`link:`、离线 `.tgz` 与未锁定 commit 的 Git 分支安装均不触发应用内更新提示，带 `-rc.1` / `-beta.1` 的预发布版本默认折叠在**显示预发布版本**开关后。
+DSH 插件管理器（`@deepseek-ai/dsh-plugin-manager`）仅对从 npm 注册表按自身包名（`dsh-acp-adapter`）安装、且版本号为正式版 SemVer 的组合包开启注册表更新检测（`update: 'registry'`）；`link:`、离线 `.tgz` 与未锁定 commit 的 Git 分支安装均不触发应用内更新提示，带 `-rc.1` / `-beta.1` 的预发布版本默认折叠在**显示预发布版本**开关后。
 
 #### GitHub Actions 一次性鉴权配置
 
 `.github/workflows/release.yml` 原生同时支持两种 npm 发布鉴权模式：
 
-- **方式 A —— npm Trusted Publishing（OIDC，推荐，免长期 Token）**：在 npmjs.com 的 `dsh-acp-bridge` 包设置（Trusted Publisher）中绑定 GitHub Owner `GafaiZheung`、仓库 `dsh-acp-adapter` 与工作流文件名 `release.yml`（首次建包如尚未存在包名，可先用方式 B 发布首版后再切至 OIDC 并删除 Token）。无需配置 `NPM_TOKEN`，工作流会自动使用 npm v11 + `--provenance` 完成签名发布。
-- **方式 B —— 仓库 Secret `NPM_TOKEN`**：在 npmjs.com 创建具备 `dsh-acp-bridge` 读写发布权限（勾选自动化免 2FA）的 Granular Access Token，存入 GitHub 仓库 **Settings → Secrets and variables → Actions** 的 `NPM_TOKEN` Secret。
+- **方式 A —— npm Trusted Publishing（OIDC，推荐，免长期 Token）**：在 npmjs.com 的 `dsh-acp-adapter` 包设置（Trusted Publisher）中绑定 GitHub Owner `GafaiZheung`、仓库 `dsh-acp-adapter` 与工作流文件名 `release.yml`（首次建包如尚未存在包名，可先用方式 B 发布首版后再切至 OIDC 并删除 Token）。无需配置 `NPM_TOKEN`，工作流会自动使用 npm v11 + `--provenance` 完成签名发布。
+- **方式 B —— 仓库 Secret `NPM_TOKEN`**：在 npmjs.com 创建具备 `dsh-acp-adapter` 读写发布权限（勾选自动化免 2FA）的 Granular Access Token，存入 GitHub 仓库 **Settings → Secrets and variables → Actions** 的 `NPM_TOKEN` Secret。
 
 #### 标准发版步骤
 
-1. 将 `package.json` 中的 `"version"` 更新为目标正式版 SemVer（如 `0.2.0`）。
+1. 将 `package.json` 中的 `"version"` 更新为目标正式版 SemVer（如 `0.2.1`）。
 2. 在本地重新生成根目录 Format 1 插件市场索引并执行发版预检：
    ```sh
    pnpm run build
    pnpm run release:index
-   pnpm run release:check -- --tag v0.2.0
+   pnpm run release:check -- --tag v0.2.1
    pnpm test
    ```
 3. 提交 `package.json` 与 `index.json`，打上对应 `v*` 标签并推送：
    ```sh
    git add package.json index.json
-   git commit -m "chore(release): v0.2.0"
-   git tag v0.2.0
+   git commit -m "chore(release): v0.2.1"
+   git tag v0.2.1
    git push origin main --tags
    ```
-4. GitHub Actions `.github/workflows/release.yml` 会自动校验标签与 `package.json` 版本一致、将 `dsh-acp-bridge` 发布至 npm 官方源（`registry.npmmirror.com` 自动同步）、合并历史版本并将 `index.json` 推送至 `market-index` 分支（`https://raw.githubusercontent.com/GafaiZheung/dsh-acp-adapter/market-index/index.json`），同时创建附带 `.tgz` 与 `index.json` 的 GitHub Release。
+4. GitHub Actions `.github/workflows/release.yml` 会自动校验标签与 `package.json` 版本一致、将 `dsh-acp-adapter` 发布至 npm 官方源（`registry.npmmirror.com` 自动同步）、合并历史版本并将 `index.json` 推送至 `market-index` 分支（`https://raw.githubusercontent.com/GafaiZheung/dsh-acp-adapter/market-index/index.json`），同时创建附带 `.tgz` 与 `index.json` 的 GitHub Release。

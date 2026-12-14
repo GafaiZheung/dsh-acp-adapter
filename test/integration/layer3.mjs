@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Layer 3 — isolated DSH integration for `dsh-acp-bridge`.
+ * Layer 3 — isolated DSH integration for `dsh-acp-adapter`.
  *
  * Creates a throwaway `DSH_HOME` under /tmp (never `~/.dsh`), copies the shipped
  * `headless` profile template into a custom profile, installs the plugin bundle
@@ -101,7 +101,7 @@ async function main2() {
   const installedBefore = JSON.parse(readFileSync(join(profileDir, 'package.json'), 'utf8'))
   record(
     'plugin bundles installed into the profile',
-    ['dsh-acp-bridge', '@local/dsh-test-approval-answerer', '@local/dsh-test-acp-driver']
+    ['dsh-acp-adapter', '@local/dsh-test-approval-answerer', '@local/dsh-test-acp-driver']
       .every(name => name in (installedBefore.dependencies ?? {})),
     JSON.stringify(Object.keys(installedBefore.dependencies ?? {})),
   )
@@ -113,7 +113,7 @@ async function main2() {
   const stateDir = join(home, 'fake-acp-state')
   mkdirSync(stateDir, { recursive: true })
   writeFileSync(decisionFile, 'allowed-once')
-  const patch = `# Test-only composition for dsh-acp-bridge (never installed into a real profile).
+  const patch = `# Test-only composition for dsh-acp-adapter (never installed into a real profile).
 - id: headless-runner
   disabled: true
 - id: session-persistence-jsonl

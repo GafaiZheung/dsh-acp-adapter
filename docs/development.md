@@ -69,9 +69,9 @@ If you change an existing built-in backend's `label` or `icon`, increment `ACP_P
 
 The repository supports four DSH bundle installation paths via `scripts/setup.mjs` and `package.json`:
 
-1. **Published npm package (`dsh-acp-bridge`, enables `update: 'registry'` in DSH)**:
+1. **Published npm package (`dsh-acp-adapter`, enables `update: 'registry'` in DSH)**:
    ```sh
-   dsh plugin --profile <profile> add dsh-acp-bridge
+   dsh plugin --profile <profile> add dsh-acp-adapter
    ```
 2. **Developer checkout (`link:`)**:
    ```sh
@@ -82,7 +82,7 @@ The repository supports four DSH bundle installation paths via `scripts/setup.mj
 3. **Offline prebuilt tarball (`.tgz`, no build permissions needed on install)**:
    ```sh
    pnpm run setup -- pack --out .dist
-   dsh plugin --profile <profile> add ./.dist/dsh-acp-bridge-0.2.0.tgz
+   dsh plugin --profile <profile> add ./.dist/dsh-acp-adapter-0.2.1.tgz
    ```
    `prepack` runs `typecheck`, `build`, and `verify:bundle` before packaging the files declared in `package.json#files`.
 4. **Direct GitHub install (`github:`)**:
@@ -93,30 +93,30 @@ The repository supports four DSH bundle installation paths via `scripts/setup.mj
 
 ### Releasing and DSH update detection
 
-DSH's plugin manager (`@deepseek-ai/dsh-plugin-manager`) marks a third-party bundle eligible for registry update checks (`update: 'registry'`) only when installed from an npm registry under its own package name (`dsh-acp-bridge`) with a non-prerelease SemVer version; `link:`, `.tgz`, and unpinned Git branch installs are not eligible for in-app update prompts, and prerelease versions (`-rc.1`, `-beta.1`) stay hidden behind **Show prereleases**.
+DSH's plugin manager (`@deepseek-ai/dsh-plugin-manager`) marks a third-party bundle eligible for registry update checks (`update: 'registry'`) only when installed from an npm registry under its own package name (`dsh-acp-adapter`) with a non-prerelease SemVer version; `link:`, `.tgz`, and unpinned Git branch installs are not eligible for in-app update prompts, and prerelease versions (`-rc.1`, `-beta.1`) stay hidden behind **Show prereleases**.
 
 #### One-time GitHub Actions configuration
 
 `.github/workflows/release.yml` supports both npm authentication modes out of the box:
 
-- **Option A — npm Trusted Publishing (OIDC, recommended, no stored token):** After the initial package exists on npmjs.com (or via npm's Trusted Publisher settings for `dsh-acp-bridge`), link GitHub owner `GafaiZheung`, repository `dsh-acp-adapter`, and workflow filename `release.yml`. Leave the `NPM_TOKEN` repository secret unset; the workflow upgrades npm to v11 and publishes with `--provenance`.
-- **Option B — `NPM_TOKEN` secret:** Create a Granular Access Token on npmjs.com with Read/Write publish permission for `dsh-acp-bridge` (bypass 2FA for automation enabled) and save it as `NPM_TOKEN` under GitHub repository **Settings → Secrets and variables → Actions**.
+- **Option A — npm Trusted Publishing (OIDC, recommended, no stored token):** After the initial package exists on npmjs.com (or via npm's Trusted Publisher settings for `dsh-acp-adapter`), link GitHub owner `GafaiZheung`, repository `dsh-acp-adapter`, and workflow filename `release.yml`. Leave the `NPM_TOKEN` repository secret unset; the workflow upgrades npm to v11 and publishes with `--provenance`.
+- **Option B — `NPM_TOKEN` secret:** Create a Granular Access Token on npmjs.com with Read/Write publish permission for `dsh-acp-adapter` (bypass 2FA for automation enabled) and save it as `NPM_TOKEN` under GitHub repository **Settings → Secrets and variables → Actions**.
 
 #### Cutting a release
 
-1. Update `"version"` in `package.json` to the new stable SemVer version (for example, `0.2.0`).
+1. Update `"version"` in `package.json` to the new stable SemVer version (for example, `0.2.1`).
 2. Regenerate the root Format 1 market index and run the release preflight locally:
    ```sh
    pnpm run build
    pnpm run release:index
-   pnpm run release:check -- --tag v0.2.0
+   pnpm run release:check -- --tag v0.2.1
    pnpm test
    ```
 3. Commit `package.json` and `index.json`, create the matching Git tag, and push:
    ```sh
    git add package.json index.json
-   git commit -m "chore(release): v0.2.0"
-   git tag v0.2.0
+   git commit -m "chore(release): v0.2.1"
+   git tag v0.2.1
    git push origin main --tags
    ```
-4. GitHub Actions `.github/workflows/release.yml` verifies the tag against `package.json`, publishes `dsh-acp-bridge` to npm (`registry.npmjs.org`, mirrored automatically by `registry.npmmirror.com`), merges and pushes `index.json` to the `market-index` branch (`https://raw.githubusercontent.com/GafaiZheung/dsh-acp-adapter/market-index/index.json`), and creates the GitHub Release attaching `.tgz` and `index.json`.
+4. GitHub Actions `.github/workflows/release.yml` verifies the tag against `package.json`, publishes `dsh-acp-adapter` to npm (`registry.npmjs.org`, mirrored automatically by `registry.npmmirror.com`), merges and pushes `index.json` to the `market-index` branch (`https://raw.githubusercontent.com/GafaiZheung/dsh-acp-adapter/market-index/index.json`), and creates the GitHub Release attaching `.tgz` and `index.json`.

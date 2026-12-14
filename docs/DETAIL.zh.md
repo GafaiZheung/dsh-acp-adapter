@@ -2,7 +2,7 @@
 
 [English](DETAIL.md) | 中文
 
-`dsh-acp-bridge` 将外部 Agent Client Protocol（ACP）v1 及实验性 ACP v2 agent CLI —— **Codex CLI**、**Claude Code**、**Antigravity**、**OpenCode** 以及自定义 ACP CLI —— 接入 DeepSeek Harness（DSH），作为普通 DSH 会话使用。
+`dsh-acp-adapter` 将外部 Agent Client Protocol（ACP）v1 及实验性 ACP v2 agent CLI —— **Codex CLI**、**Claude Code**、**Antigravity**、**OpenCode** 以及自定义 ACP CLI —— 接入 DeepSeek Harness（DSH），作为普通 DSH 会话使用。
 
 各后端 CLI 的安装、登录与错误码排错见 [后端安装与授权指南](backend-setup.zh.md)；内部架构与扩展点说明见 [架构说明](architecture.zh.md)。
 
@@ -88,6 +88,6 @@
 
 ## 更新与卸载
 
-从 npm 安装 `dsh-acp-bridge` 后，可在 DSH 中打开 **插件 → ACP 桥接**（或在**插件**列表页点击**刷新**）自动检测新版本并原地一键更新。若当前 profile 曾通过早期包名 `@local/dsh-acp-bridge` 安装，可执行 `dsh plugin --profile <profile> remove @local/dsh-acp-bridge && dsh plugin --profile <profile> add dsh-acp-bridge` 平滑切换，历史会话映射（`acp_bridge`、`acp_bridge_cache`）与 `id: acp-bridge` 配置均完整保留。
+从 npm 安装 `dsh-acp-adapter` 后，可在 DSH 中打开 **插件 → ACP 桥接**（或在**插件**列表页点击**刷新**）自动检测新版本并原地一键更新。若当前 profile 曾通过早期包名 `@local/dsh-acp-bridge` 安装，可执行 `dsh plugin --profile <profile> remove @local/dsh-acp-bridge && dsh plugin --profile <profile> add dsh-acp-adapter` 平滑切换，历史会话映射（`acp_bridge`、`acp_bridge_cache`）与 `id: acp-bridge` 配置均完整保留。
 
-通过 DSH 插件管理器移除，或运行 `dsh plugin --profile <profile> remove dsh-acp-bridge`。卸载时插件会拒绝新请求、取消活动回合、关闭全部 CLI 子进程、注销 preset 与 `acp` projection，并关闭存储域（保留磁盘映射便于后续重装恢复）。
+通过 DSH 插件管理器移除，或运行 `dsh plugin --profile <profile> remove dsh-acp-adapter`。卸载时插件会拒绝新请求、取消活动回合、关闭全部 CLI 子进程、注销 preset 与 `acp` projection，并关闭存储域（保留磁盘映射便于后续重装恢复）。

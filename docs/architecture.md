@@ -2,7 +2,7 @@
 
 English | [中文](architecture.zh.md)
 
-Read this document before changing `src/`. `dsh-acp-adapter` (`dsh-acp-bridge`) integrates external Agent Client Protocol (ACP) v1 and experimental ACP v2 agent CLIs into DeepSeek Harness (DSH) as ordinary DSH sessions without replacing the host `AgentFactory`, adding custom `SessionEvent` types, or routing through subagents.
+Read this document before changing `src/`. `dsh-acp-adapter` integrates external Agent Client Protocol (ACP) v1 and experimental ACP v2 agent CLIs into DeepSeek Harness (DSH) as ordinary DSH sessions without replacing the host `AgentFactory`, adding custom `SessionEvent` types, or routing through subagents.
 
 ## Core design
 
