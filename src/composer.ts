@@ -7,6 +7,7 @@ import { formatStderrTail, isAcpError, isAbortError } from './acp/errors'
 import type { AcpSessionOption } from './acp/interaction'
 import { filterStderrNoise } from './backends/registry'
 import type { AcpBridgeService } from './bridge'
+import { isBridgeError } from './errors'
 import { composerNamespace, composerRemoteWith } from './composer-contract'
 import type {
   ComposerActionKind,
@@ -46,6 +47,7 @@ const sessionStateSchema: z.ZodType<ComposerSessionState> = z.object({
   turnPhase: z.string(),
   activeTools: z.number().int().nonnegative(),
   paused: z.boolean(),
+  worktreeMissing: z.literal(true).optional(),
   processId: z.number().int().optional(),
   acpSessionId: z.string().optional(),
   agentInfo: z.object({ name: z.string(), version: z.string() }).optional(),
@@ -85,6 +87,7 @@ const schemas = {
     modeStatus: z.enum(['ready', 'loading', 'unavailable', 'error']).optional(),
     source: z.enum(['cache', 'discovery', 'session']).optional(),
     paused: z.literal(true).optional(),
+    worktreeMissing: z.literal(true).optional(),
     problem: problemSchema.optional(),
   }),
   context: z.object({ used: z.number().int().nonnegative(), size: z.number().int().positive() }).nullable(),
@@ -156,10 +159,10 @@ export class AcpComposerService extends TypertRemoteService {
     return restored
   }
 
-  private readCachedSettingsForCwd(backend: string, cwd: string): ComposerSettings | undefined {
+  private readCachedSettingsForCwd(agent: Agent, backend: string, cwd: string): ComposerSettings | undefined {
     const direct = this.readCachedSettings(this.cacheKey(backend, cwd).key)
     if (direct !== undefined) return direct
-    const repoRoot = inspectLinkedWorktree(cwd)?.repositoryRoot
+    const repoRoot = this.bridge.worktreeRepositoryRoot?.(agent, cwd) ?? inspectLinkedWorktree(cwd)?.repositoryRoot
     if (repoRoot === undefined || repoRoot === cwd) return undefined
     return this.readCachedSettings(this.cacheKey(backend, repoRoot).key)
   }
@@ -175,9 +178,21 @@ export class AcpComposerService extends TypertRemoteService {
       await binding.syncLatestCwd?.(signal)
       signal.throwIfAborted()
       this.assertBackend(agent, backend)
-      const cached = this.readCachedSettingsForCwd(backend, binding.cwd)
+      const cached = this.readCachedSettingsForCwd(agent, backend, binding.cwd)
       if (binding.paused) {
         return { ...(cached ?? {}), source: 'cache', paused: true }
+      }
+      const missingWorktree = this.bridge.missingWorktreeFor?.(agent, binding.cwd)
+      if (missingWorktree !== undefined) {
+        // Keep the composer quiet while DSH Forge presents its missing-worktree
+        // restoration card instead of spawning a doomed CLI process.
+        return {
+          ...(cached ?? {}),
+          modelStatus: cached?.model !== undefined ? 'ready' : 'unavailable',
+          modeStatus: cached?.mode !== undefined ? 'ready' : 'unavailable',
+          ...(cached === undefined ? {} : { source: 'cache' }),
+          worktreeMissing: true,
+        }
       }
       const live = binding.confirmedOptions
       if (live !== undefined) return settingsOf(live, 'session')
@@ -194,22 +209,24 @@ export class AcpComposerService extends TypertRemoteService {
     } catch (error) {
       if (signal.aborted || isAbortError(error)) throw error
       const failure = isAcpError(error) ? error : undefined
-      const code = failure?.code ?? (error instanceof Error && 'code' in error && typeof error.code === 'string' ? error.code : 'ACP_SETTINGS_LOAD_FAILED')
+      const bridgeFailure = isBridgeError(error) ? error : undefined
+      const code = failure?.code ?? bridgeFailure?.code ?? (error instanceof Error && 'code' in error && typeof error.code === 'string' ? error.code : 'ACP_SETTINGS_LOAD_FAILED')
       const id = failure?.diagnosticId ?? randomUUID().slice(0, 8)
       const phase = failure?.phase
       const detail = filterStderrNoise(failure?.stderrTail, resolvedBinding?.dialect)
       this.context.logger.warn(`ACP settings ${id} backend=${backend} phase=${phase ?? 'binding'} code=${code} rpcCode=${failure?.jsonRpcCode ?? '-'} elapsedMs=${Math.round(performance.now() - start)}`)
       if (detail) this.context.logger.debug(`ACP settings ${id} stderr: ${formatStderrTail(detail, 1024, 8)}`)
       const backendConfig = this.bridge.backendForModel?.(backend)
+      const hint = failure?.hint ?? bridgeFailure?.hint
       const problem: StructuredProblem = {
         id,
         code,
         category: categorizeErrorCode(code),
-        retryable: failure?.recoverable === true || isRetryableProblemCode(code),
+        retryable: failure?.recoverable === true || bridgeFailure?.recoverable === true || isRetryableProblemCode(code),
         ...(phase === undefined ? {} : { phase }),
         ...(failure?.jsonRpcCode === undefined ? {} : { rpcCode: failure.jsonRpcCode }),
         message: error instanceof Error ? error.message : String(error),
-        ...(failure?.hint === undefined ? {} : { hint: failure.hint }),
+        ...(hint === undefined ? {} : { hint }),
         ...(code === 'ACP_BINARY_NOT_FOUND' && backendConfig?.installHint !== undefined
           ? { installCommand: backendConfig.installHint }
           : {}),
@@ -412,6 +429,7 @@ export class AcpComposerService extends TypertRemoteService {
     const binding = this.bridge.bindingFor?.(agent.session.id)
     if (binding !== undefined && typeof binding.sessionSnapshot === 'function') {
       const snap = binding.sessionSnapshot()
+      const worktreeMissing = this.bridge.missingWorktreeFor?.(agent, snap.cwd) !== undefined
       return {
         sessionId: snap.sessionId,
         backend: snap.backend,
@@ -420,6 +438,7 @@ export class AcpComposerService extends TypertRemoteService {
         turnPhase: snap.fsm.turnPhase,
         activeTools: snap.fsm.activeTools,
         paused: snap.paused,
+        ...(worktreeMissing ? { worktreeMissing: true } : {}),
         ...(snap.processId === undefined ? {} : { processId: snap.processId }),
         ...(snap.acpSessionId === undefined ? {} : { acpSessionId: snap.acpSessionId }),
         ...(snap.agentInfo === undefined ? {} : { agentInfo: snap.agentInfo }),

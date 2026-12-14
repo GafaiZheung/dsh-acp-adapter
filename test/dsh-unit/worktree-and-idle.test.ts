@@ -12,7 +12,9 @@ import { resolveConfig } from '../../src/config'
 import { registerAcpRemotes } from '../../src/remotes'
 import { AcpCacheStore, AcpSessionStore } from '../../src/storage'
 import {
+  directoryExists,
   inspectLinkedWorktree,
+  parseCreatedWorktreeProjection,
   parseForgeWorktreeRecord,
   resolveWorktreeAdditionalDirectories,
 } from '../../src/worktree'
@@ -86,6 +88,43 @@ describe('linked Git worktree inspection and Forge record parsing', () => {
     expect(parseForgeWorktreeRecord({ action: 'restored' })).toEqual({ action: 'restored' })
     expect(parseForgeWorktreeRecord({ action: 'unknown' })).toBeUndefined()
     expect(parseForgeWorktreeRecord(null)).toBeUndefined()
+  })
+
+  it('extracts recorded worktree projections and checks directory existence safely', () => {
+    const fx = createTempGitWorktreeFixture()
+    expect(directoryExists(fx.worktreePath)).toBe(true)
+    expect(directoryExists(join(fx.root, 'missing-dir'))).toBe(false)
+    expect(directoryExists('relative/path')).toBe(false)
+
+    const fromForge = parseCreatedWorktreeProjection({
+      forgeWorktree: {
+        path: fx.worktreePath,
+        branch: 'dsh-feat',
+        repositoryRoot: fx.repoRoot,
+      },
+    }, fx.worktreeSubdir)
+    expect(fromForge).toEqual({
+      path: fx.worktreePath,
+      branch: 'dsh-feat',
+      repositoryRoot: fx.repoRoot,
+    })
+
+    const fromWorktreeList = parseCreatedWorktreeProjection({
+      forgeWorktree: null,
+      worktree: [
+        { worktree: { path: fx.worktreePath, branch: 'dsh-feat', repositoryRoot: fx.repoRoot }, owned: true },
+      ],
+    }, fx.worktreePath)
+    expect(fromWorktreeList).toEqual({
+      path: fx.worktreePath,
+      branch: 'dsh-feat',
+      repositoryRoot: fx.repoRoot,
+    })
+
+    // Outside the recorded worktree -> undefined.
+    expect(parseCreatedWorktreeProjection({
+      forgeWorktree: { path: fx.worktreePath, branch: 'dsh-feat', repositoryRoot: fx.repoRoot },
+    }, fx.repoRoot)).toBeUndefined()
   })
 })
 
@@ -342,6 +381,249 @@ describe('DSH worktree integration: dynamic cwd sync, restoration, and additiona
       mode: { currentValue: 'auto' },
     })
     expect(loadOptions).toHaveBeenCalledTimes(1)
+  })
+
+  it('preserves missing worktree cwd for DSH Forge restoration instead of reverting via workingDirectory.ensure, then resumes after restore or resets after continueInProject', async () => {
+    const fx = createTempGitWorktreeFixture()
+    const spawner = createRecordingSpawner()
+    let currentDir = fx.worktreePath
+    const acpFake = createFakeAgent({
+      sessionId: 'sess_missing_wt',
+      agentPreset: 'acp-antigravity',
+      provider: 'acp',
+      model: 'antigravity',
+      cwd: fx.repoRoot,
+      messages: [{ role: 'assistant', content: [{ type: 'text', text: 'Earlier turn in worktree' }] }],
+    })
+    const nativeFake = createFakeAgent({
+      sessionId: 'sess_native_wt',
+      agentPreset: 'default',
+      provider: 'deepseek',
+      model: 'deepseek-chat',
+      cwd: fx.repoRoot,
+    })
+
+    // Simulate real DSH WorkingDirectoryService: `get` is read-only, while `ensure`
+    // mutates `currentDir` back to `header.cwd` when the directory is missing!
+    const ensureSpy = vi.fn(async () => {
+      if (!directoryExists(currentDir)) currentDir = fx.repoRoot
+      return currentDir
+    })
+    const storageMemory = new Map<string, unknown>([
+      ['sess_missing_wt', {
+        backend: 'antigravity',
+        acpSessionId: 'agy-saved-wt-session',
+        cwd: fx.worktreePath,
+        createdAt: Date.now() - 10_000,
+        lastUsedAt: Date.now() - 5_000,
+        selectedOptions: { model: 'large', mode: 'review' },
+      }],
+    ])
+    const storageDomain = {
+      open: async (spec: { name: string }) => {
+        if (spec.name === 'acp_bridge') {
+          return {
+            table: () => ({
+              get: (k: string) => storageMemory.get(k),
+              put: async (k: string, v: unknown) => { storageMemory.set(k, v) },
+              delete: async (k: string) => { storageMemory.delete(k) },
+            }),
+            close: async () => {},
+          }
+        }
+        const catalogs = new Map<string, unknown>()
+        const prefs = new Map<string, unknown>()
+        return {
+          table: (name: string) => {
+            const map = name === 'catalogs' ? catalogs : prefs
+            return {
+              get: (k: string) => map.get(k),
+              put: async (k: string, v: unknown) => { map.set(k, v) },
+              delete: async (k: string) => { map.delete(k) },
+              entries: () => map.entries(),
+            }
+          },
+          close: async () => {},
+        }
+      },
+    }
+    const forgeProjection = {
+      path: fx.worktreePath,
+      branch: 'dsh-feat',
+      repositoryRoot: fx.repoRoot,
+    }
+    const projectionHandle = { dispose: vi.fn(async () => {}), stateOf: () => null, readerFor: () => () => null }
+    const ctx = {
+      logger: silentLogger,
+      get: (name: string) => {
+        if (name === 'agents') {
+          return {
+            list: () => [acpFake.agent, nativeFake.agent],
+            get: (id: unknown) => String(id) === 'sess_missing_wt' ? acpFake.agent : String(id) === 'sess_native_wt' ? nativeFake.agent : undefined,
+          }
+        }
+        if (name === 'workingDirectory') return { get: () => currentDir, ensure: ensureSpy }
+        if (name === 'sessionProjections') {
+          return {
+            register: async () => projectionHandle,
+            snapshot: () => ({ values: { forgeWorktree: forgeProjection } }),
+          }
+        }
+        if (name === 'storageDomain') return storageDomain
+        if (name === 'subprocess') {
+          return {
+            resolveExecutable: async () => process.execPath,
+            spawn: (spec: Parameters<typeof spawner.spawn>[0]) => {
+              const handle = spawner.spawn({
+                argv: spec.argv,
+                cwd: spec.cwd,
+                env: spec.env,
+                graceMs: spec.graceMs ?? 5_000,
+                stdio: { stdin: 'pipe', stdout: 'pipe', stderr: { maxBytes: 16_384 } },
+              })
+              return {
+                stdin: handle.stdin,
+                stdout: handle.stdout,
+                done: handle.done,
+                collected: { stderr: { readFrom: () => ({ text: handle.readStderrTail() }) } },
+                terminate: () => handle.terminate(),
+                waitForExit: (s?: AbortSignal) => handle.waitForExit(s),
+                pid: handle.processId?.(),
+              }
+            },
+          }
+        }
+        return undefined
+      },
+      effect: () => () => {},
+      on: () => () => {},
+    } as unknown as Context
+
+    const bridge = new AcpBridgeService(ctx, resolveConfig({
+      backends: {
+        antigravity: {
+          command: process.execPath,
+          args: [FAKE_ACP_PATH],
+          label: 'Antigravity',
+          env: { FAKE_ACP_MODE: 'resume-resets-options' },
+        },
+      },
+      registerPresets: false,
+    }))
+    disposers.push(() => bridge.dispose())
+    await bridge.start()
+
+    // Seed warm repository-root catalog cache (as if the user ran earlier turns in this repo).
+    const fingerprint = bridge.readinessFingerprint('antigravity')
+    await bridge.cacheStore.putCatalog({
+      key: JSON.stringify(['antigravity', fingerprint, fx.repoRoot]),
+      backend: 'antigravity',
+      executableFingerprint: fingerprint,
+      cwd: fx.repoRoot,
+      model: { currentValue: 'large', options: [{ value: 'large', name: 'Large' }] },
+      mode: { currentValue: 'review', options: [{ value: 'review', name: 'Review' }] },
+      updatedAt: Date.now(),
+    })
+
+    // Delete the worktree directory (simulating manual deletion or archive auto-cleanup).
+    rmSync(fx.worktreePath, { recursive: true, force: true })
+    expect(directoryExists(fx.worktreePath)).toBe(false)
+
+    // Reopen / resume the ACP session: must read cwd via `workingDirectory.get()` without calling `ensure()`.
+    bridge.onAgentCreated({ agent: acpFake.agent, source: 'resume' })
+    await vi.waitFor(() => expect(bridge.bindingFor('sess_missing_wt' as never)).toBeDefined())
+    const binding = bridge.bindingFor('sess_missing_wt' as never)!
+
+    expect(ensureSpy).not.toHaveBeenCalled()
+    expect(currentDir).toBe(fx.worktreePath)
+    expect(binding.cwd).toBe(fx.worktreePath)
+    expect(binding.acpSessionIdValue).toBe('agy-saved-wt-session')
+    expect(binding.notice).toBeUndefined()
+    expect(bridge.missingWorktreeFor(acpFake.agent, binding.cwd)).toEqual(forgeProjection)
+
+    // Guarding `working-directory/access`:
+    // 1. `ensure()` (`path === null`) on this ACP session returns the worktree path without calling `next()`.
+    const signal = new AbortController().signal
+    const nextEnsure = vi.fn(async () => fx.repoRoot)
+    await expect(bridge.onWorkingDirectoryAccess({ agent: acpFake.agent, path: null, signal }, nextEnsure)).resolves.toBe(fx.worktreePath)
+    expect(nextEnsure).not.toHaveBeenCalled()
+
+    // 2. Non-ACP sessions pass straight through to `next()`.
+    const nextNative = vi.fn(async () => fx.repoRoot)
+    await expect(bridge.onWorkingDirectoryAccess({ agent: nativeFake.agent, path: null, signal }, nextNative)).resolves.toBe(fx.repoRoot)
+    expect(nextNative).toHaveBeenCalledTimes(1)
+
+    // 3. Explicit `workingDirectory.set()` (e.g. Forge `continueInProject`, `path !== null`) passes straight through!
+    const nextExplicitSet = vi.fn(async () => fx.repoRoot)
+    await expect(bridge.onWorkingDirectoryAccess({ agent: acpFake.agent, path: fx.repoRoot, signal }, nextExplicitSet)).resolves.toBe(fx.repoRoot)
+    expect(nextExplicitSet).toHaveBeenCalledTimes(1)
+
+    // Composer list & sessionState stay quiet while worktree is missing: warm repo cache hits, no CLI spawn, no red error!
+    const remoteCtx = new Context()
+    remoteCtx.provide('typert', { register: () => () => {} } as unknown as Context['typert'])
+    registerAcpRemotes(remoteCtx, bridge)
+    const composer = await vi.waitFor(() => {
+      const remote = remoteCtx.get('acpComposer', false)
+      expect(remote).toBeDefined()
+      return remote as {
+        list(agent: typeof acpFake.agent, backend: string, fresh: boolean, s: AbortSignal): Promise<Record<string, unknown>>
+        sessionState(agent: typeof acpFake.agent, backend: string, s: AbortSignal): Record<string, unknown>
+      }
+    })
+    const listed = await composer.list(acpFake.agent, 'antigravity', true, signal)
+    expect(listed).toMatchObject({
+      source: 'cache',
+      worktreeMissing: true,
+      modelStatus: 'ready',
+      modeStatus: 'ready',
+      model: { currentValue: 'large' },
+      mode: { currentValue: 'review' },
+    })
+    expect(listed).not.toHaveProperty('problem')
+    expect(spawner.pids).toHaveLength(0)
+    expect(composer.sessionState(acpFake.agent, 'antigravity', signal)).toMatchObject({
+      cwd: fx.worktreePath,
+      worktreeMissing: true,
+    })
+
+    // Direct CLI connection attempt while worktree is missing fails cleanly with ACP_WORKTREE_MISSING without spawning.
+    await expect(binding.ensureClient(signal)).rejects.toMatchObject({
+      code: 'ACP_WORKTREE_MISSING',
+      recoverable: true,
+    })
+    expect(spawner.pids).toHaveLength(0)
+    expect(binding.acpSessionIdValue).toBe('agy-saved-wt-session')
+
+    // Forge restores the worktree at the same path and emits `{ action: 'restored' }`!
+    const stateChanges = vi.fn()
+    const unsub = binding.onStateChange(stateChanges)
+    mkdirSync(fx.worktreePath, { recursive: true })
+    writeFileSync(join(fx.worktreePath, '.git'), `gitdir: ${join(fx.commonDir, 'worktrees', 'dsh-feat')}\n`, 'utf8')
+    bridge.onForgeWorktreeEvent('sess_missing_wt' as never, { action: 'restored' })
+    await vi.waitFor(() => expect(stateChanges).toHaveBeenCalledTimes(1))
+    unsub()
+
+    expect(bridge.missingWorktreeFor(acpFake.agent, binding.cwd)).toBeUndefined()
+    expect(composer.sessionState(acpFake.agent, 'antigravity', signal)).not.toHaveProperty('worktreeMissing')
+
+    // Now `working-directory/access` passes through to `next()` and the next turn resumes the saved ACP session!
+    const nextAfterRestore = vi.fn(async () => fx.worktreePath)
+    await expect(bridge.onWorkingDirectoryAccess({ agent: acpFake.agent, path: null, signal }, nextAfterRestore)).resolves.toBe(fx.worktreePath)
+    expect(nextAfterRestore).toHaveBeenCalledTimes(1)
+
+    await binding.ensurePrompt('Continue after worktree restore', signal, 2)
+    for await (const _chunk of binding.consume(signal)) { /* drain */ }
+    expect(binding.cwd).toBe(fx.worktreePath)
+    expect(binding.notice).toBeUndefined()
+    expect(spawner.messages.some(m => m.raw['method'] === 'session/resume')).toBe(true)
+
+    // Finally, if the user explicitly clicks Forge "Continue in project", cwd switches to repoRoot with context_reset.
+    currentDir = fx.repoRoot
+    bridge.onWorkingDirectoryChanged('sess_missing_wt' as never, fx.repoRoot)
+    await vi.waitFor(() => expect(binding.cwd).toBe(fx.repoRoot))
+    expect(binding.acpSessionIdValue).toBeUndefined()
+    expect(binding.notice?.reason).toBe('context_reset')
+    expect(binding.selectedOptionsSnapshot).toEqual({ model: 'large', mode: 'review' })
   })
 })
 

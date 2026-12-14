@@ -322,7 +322,7 @@ export class ComposerState {
     if (this.changing) return Promise.resolve({ ok: true, value: this.snapshot.settings ?? {} })
     const route = this.routeLifetime.signal
     const request = this.request(undefined, fresh).then(result =>
-      !fresh && result.ok && result.value.source === 'cache' && !result.value.paused
+      !fresh && result.ok && result.value.source === 'cache' && !result.value.paused && !result.value.worktreeMissing
         && !route.aborted && !this.lifetime.signal.aborted && !this.changing
         ? this.request(undefined, true) : result,
     )
@@ -360,6 +360,7 @@ export class ComposerState {
     try {
       for await (const nextState of remote.subscribeSession(this.sessionId, route.backend, combinedSignal)) {
         if (routeGen !== this.routeGeneration || combinedSignal.aborted) return
+        const prevState = this.sessionStateValue
         this.sessionStateValue = nextState
         if (nextState.contextUsage !== undefined) {
           this.pressure = nextState.contextUsage === null
@@ -368,7 +369,11 @@ export class ComposerState {
         }
         this.snapshot = { ...this.snapshot, sessionState: nextState }
         this.emit()
-        if (!this.changing && nextState.connectionPhase === 'session_ready') {
+        const worktreeRecovered = prevState?.worktreeMissing === true && nextState.worktreeMissing !== true
+        const cwdChanged = prevState !== undefined && prevState.cwd !== '' && nextState.cwd !== '' && prevState.cwd !== nextState.cwd
+        if (!this.changing && nextState.worktreeMissing !== true && (worktreeRecovered || cwdChanged)) {
+          void this.load(true)
+        } else if (!this.changing && nextState.connectionPhase === 'session_ready') {
           const settings = this.snapshot.settings
           const selected = nextState.selectedOptions
           const drifted = settings?.source !== 'session'

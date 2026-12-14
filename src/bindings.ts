@@ -64,6 +64,7 @@ import { isAbsoluteLocalPath, parseFileUri } from './shared/file-links'
 import { formatPermissionSummary, safeParseJsonRecord } from './shared/tool-presentation'
 import type { AcpCacheStore, AcpSelectedOptions, AcpSessionRecord, AcpSessionStore } from './storage'
 import { resolveWorktreeAdditionalDirectories } from './worktree'
+import type { SessionWorktreeRecord } from './worktree'
 
 /** Approval service face used by the binding (fail-closed when absent). */
 export interface ApprovalFace {
@@ -111,6 +112,8 @@ export interface BindingOptions {
   readonly onAuthStatus?: (status: AcpAuthStatus) => void
   /** Resolve the Session's current effective working directory (e.g. after worktree checkout). */
   readonly resolveCurrentCwd?: (signal?: AbortSignal) => Promise<string | undefined>
+  /** Return recorded worktree metadata when `cwd` resides in a removed DSH worktree. */
+  readonly missingWorktree?: (cwd: string) => SessionWorktreeRecord | undefined
 }
 
 export interface BindingPlanStep {
@@ -172,6 +175,7 @@ export class AcpSessionBinding {
   private readonly onSessionTitle: BindingOptions['onSessionTitle']
   private readonly onAuthStatus: BindingOptions['onAuthStatus']
   private readonly resolveCurrentCwd: BindingOptions['resolveCurrentCwd']
+  private readonly missingWorktree: BindingOptions['missingWorktree']
   private readonly fsm = new SessionFsm()
   private resolvedDialect: BackendDialect
   private selectedOptions: AcpSelectedOptions = {}
@@ -250,6 +254,7 @@ export class AcpSessionBinding {
     this.onSessionTitle = options.onSessionTitle
     this.onAuthStatus = options.onAuthStatus
     this.resolveCurrentCwd = options.resolveCurrentCwd
+    this.missingWorktree = options.missingWorktree
     this.resolvedDialect = resolveBackendDialect({
       backendId: options.backend.id,
       explicitDialect: options.backend.dialect,
@@ -896,7 +901,10 @@ export class AcpSessionBinding {
       return
     }
     this.pendingWorktreeRestore = false
-    if (!this.hasLiveClient) return
+    if (!this.hasLiveClient) {
+      this.notifyStateChange()
+      return
+    }
     this.clearIdleTimer()
     this.clearRecycleTimer()
     this.diagnostics?.record({
@@ -1062,6 +1070,17 @@ export class AcpSessionBinding {
       signal.throwIfAborted()
       this.client = undefined
       this.onClientStateChange()
+    }
+    const missing = this.missingWorktree?.(this.currentCwd)
+    if (missing !== undefined) {
+      throw new BridgeError(
+        'ACP_WORKTREE_MISSING',
+        `${this.backend.label}: worktree directory "${missing.path}" no longer exists. Restore the worktree or continue in the project directory first.`,
+        {
+          recoverable: true,
+          hint: `Use DSH Forge to restore ${missing.branch === undefined ? 'the worktree' : `worktree "${missing.branch}"`} or continue in the main project.`,
+        },
+      )
     }
     const maxConcurrentSessions = this.maxConcurrentSessionsLimit()
     if (this.liveClientCount() >= maxConcurrentSessions) {

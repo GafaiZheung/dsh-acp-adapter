@@ -26,6 +26,7 @@ export interface ComposerSettings {
   modeStatus?: OptionCatalogStatus
   source?: 'cache' | 'discovery' | 'session'
   paused?: true
+  worktreeMissing?: true
   problem?: StructuredProblem
 }
 export interface ComposerChange {
@@ -40,6 +41,7 @@ export interface ComposerSessionState {
   turnPhase: string
   activeTools: number
   paused: boolean
+  worktreeMissing?: true
   processId?: number
   acpSessionId?: string
   agentInfo?: { name: string; version: string }

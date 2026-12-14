@@ -264,7 +264,8 @@ Requirements:
 |---|---|---|
 | `ACP_BINARY_NOT_FOUND` | Executable resolution or spawn failed | Run the install command from `/acp-status`, or set `command` to the absolute path from `which`. |
 | `ACP_CONFIG_INVALID` | Invalid plugin config value | Fix the reported field in Settings or `cordis.patch.yml`. |
-| `ACP_INVALID_CWD` | Session `cwd` is not an absolute path | Verify the workspace or session header working directory. |
+| `ACP_INVALID_CWD` | Session `cwd` is not an absolute path or no longer exists on disk | Verify the workspace or session header working directory. |
+| `ACP_WORKTREE_MISSING` | Recorded DSH worktree directory was deleted or cleaned up on archive | Use DSH Forge's missing-worktree card to restore the worktree or continue in the main repository. |
 | `ACP_START_TIMEOUT` | `initialize` handshake timed out | Upgrade the CLI, inspect stderr in logs, or increase `startupTimeoutMs`. |
 | `ACP_AUTH_REQUIRED` | Backend requires authentication | Run the command in `authHint`, or set the backend API key in `backends.<id>.env`. |
 | `ACP_INCOMPATIBLE_PROTOCOL` | Backend did not negotiate ACP v1 | Use an ACP v1 adapter/version; this plugin locks `protocolVersion: 1`. |

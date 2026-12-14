@@ -62,6 +62,7 @@ export function isRetryableProblemCode(code: string): boolean {
     case 'ACP_AGENT_ERROR':
     case 'ACP_SETTINGS_LOAD_FAILED':
     case 'ACP_RESUME_UNAVAILABLE':
+    case 'ACP_WORKTREE_MISSING':
       return true
     default:
       return false

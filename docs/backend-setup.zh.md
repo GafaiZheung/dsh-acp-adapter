@@ -264,7 +264,8 @@ opencode models
 |---|---|---|
 | `ACP_BINARY_NOT_FOUND` | 可执行文件解析或启动失败 | 按 `/acp-status` 的安装命令安装，或用 `which` 输出的绝对路径配置 `command`。 |
 | `ACP_CONFIG_INVALID` | 插件配置项非法 | 根据报错修正 Settings 或 `cordis.patch.yml` 中的对应字段。 |
-| `ACP_INVALID_CWD` | 会话 `cwd` 不是绝对路径 | 检查 workspace 或 session header 的工作目录。 |
+| `ACP_INVALID_CWD` | 会话 `cwd` 不是绝对路径或目录已不存在 | 检查 workspace 或 session header 的工作目录。 |
+| `ACP_WORKTREE_MISSING` | 会话记录的 DSH worktree 目录已被删除或归档清理 | 通过 DSH Forge 的缺失工作树卡片恢复工作树，或选择在主项目中继续。 |
 | `ACP_START_TIMEOUT` | `initialize` 握手超时 | 升级 CLI、查看日志 stderr 尾部，或调大 `startupTimeoutMs`。 |
 | `ACP_AUTH_REQUIRED` | 后端要求认证 | 按 `authHint` 登录，或在 `backends.<id>.env` 中显式填写 API key。 |
 | `ACP_INCOMPATIBLE_PROTOCOL` | 后端未协商 ACP v1 | 更换支持 ACP v1 的适配器或版本；本插件锁定 `protocolVersion: 1`。 |

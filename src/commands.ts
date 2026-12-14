@@ -147,6 +147,11 @@ export function registerAcpCommands(ctx: Context, bridge: AcpBridgeService): voi
       if (worktree !== undefined) {
         lines.push(`  worktree: ${worktree.worktreeRoot}${worktree.repositoryRoot === undefined ? '' : ` (repo: ${worktree.repositoryRoot})`}`)
         lines.push(`  gitCommonDir: ${worktree.commonDir}`)
+      } else {
+        const missingWt = bridge.missingWorktreeFor?.(agent, snap.cwd)
+        if (missingWt !== undefined) {
+          lines.push(`  worktree: ${missingWt.path} (missing on disk; restore or continue in project via DSH Forge)`)
+        }
       }
       const hostCwd = bridge.currentWorkingDirectory?.(agent)
       if (hostCwd !== undefined && hostCwd !== snap.cwd) {

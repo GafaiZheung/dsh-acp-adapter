@@ -64,7 +64,7 @@
 - **附件**：图片和文件在发送前按握手 `promptCapabilities`（`image`、`embeddedContext`）与 7 MiB 出站预算校验；`/acp-interrupt` 会在取消当前回合前先完成附件预检。
 - **会话标题**：后端 `session_info_update.title` 通过 `ctx.sessionTitle.rename()` 写入（不推送标题的后端在首轮后执行 `session/list` 回退）；用户手动改名后不再被覆盖，且后端声明 `sessionCapabilities.title` 时回写 `session/set_title`。
 - **后台任务与定时提示**：在 ACP v2 连接上（例如 `codex-acp` 2.12+ 以及开启 `experimentalAcpV2: true` 时的 `claude-agent-acp`），代理拥有的后台终端和可取消后台任务会接入 DSH 会话顶部任务栏（`ctx.jobs`），支持实时输出流、停止操作（`terminal/cancel`、`tool_call/cancel`）并在后台任务运行期间暂停空闲回收。ACP 会话同时放行 DSH 原生 `/schedule`（`source.kind === 'schedule'`）。
-- **Worktree 与空闲回收**：自动识别 linked Git worktree，在下一回合前同步 DSH Forge worktree 切换，并静默回收空闲 CLI 进程而不影响 DSH 历史记录（存在活跃后台任务时暂停回收）。
+- **Worktree 与空闲回收**：自动识别 linked Git worktree，在下一回合前同步 DSH Forge worktree 切换；当工作树目录被删除或归档自动清理时，通过只读 `workingDirectory.get()` 与 `working-directory/access` 守卫保留原工作树路径，使 DSH Forge 正常弹出「恢复工作树 / 在原项目中继续」交互而不提前重置 ACP 上下文；同时静默回收空闲 CLI 进程而不影响 DSH 历史记录（存在活跃后台任务时暂停回收）。
 
 ## 安全与保真概要
 

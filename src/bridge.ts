@@ -56,7 +56,15 @@ import type { AttachmentFace } from './attachments'
 import { registerAcpCommands } from './commands'
 import { normalizePresetLocale } from './shared/preset-descriptions'
 import type { PresetLocale } from './shared/preset-descriptions'
-import { parseForgeWorktreeRecord } from './worktree'
+import { parseAgentsWorktreePath } from './shared/file-links'
+import {
+  directoryExists,
+  inspectLinkedWorktree,
+  isWithinDirectory,
+  parseCreatedWorktreeProjection,
+  parseForgeWorktreeRecord,
+} from './worktree'
+import type { SessionWorktreeRecord } from './worktree'
 
 /** Optional DSH `settings` service face (used to inspect active locale preference). */
 interface SettingsServiceFace {
@@ -83,6 +91,7 @@ interface AgentDefaultModelFace {
 /** Session-projection registry face. */
 interface SessionProjectionFace {
   register(definition: ReturnType<typeof createAcpProjectionDefinition>): Promise<ProjectionHandle<AcpProjectionState>>
+  snapshot?(session: Agent['session'], keys?: readonly string[]): { readonly values?: Record<string, unknown> }
 }
 
 /** Subprocess face. */
@@ -1072,6 +1081,7 @@ export class AcpBridgeService implements AdapterBridge {
         }
       },
       resolveCurrentCwd: signal => this.resolveCurrentCwdForBinding(agent, signal),
+      missingWorktree: currentCwd => this.missingWorktreeFor(agent, currentCwd),
     })
     this.bindings.set(String(sessionId), binding)
     this.logger.debug(`acp-bridge: attached ${String(sessionId)} to backend ${backend.id} (cwd ${cwd}); CLI starts lazily`)
@@ -1121,6 +1131,105 @@ export class AcpBridgeService implements AdapterBridge {
     if (fromService !== undefined && fromService !== '') return fromService
     const headerCwd = agent.session.header.cwd
     return headerCwd !== undefined && headerCwd !== '' ? headerCwd : undefined
+  }
+
+  /**
+   * Resolve the recorded DSH / Forge worktree containing `cwd` (read-only).
+   * Prefers `sessionProjections.snapshot(session, ['forgeWorktree', 'worktree'])`
+   * and falls back to the standard `<repo>/.agents/worktrees/<name>` path when
+   * DSH's worktree/Forge service is mounted.
+   */
+  sessionWorktreeFor(agent: Agent, cwd: string): SessionWorktreeRecord | undefined {
+    if (cwd.trim() === '') return undefined
+    const projections = this.ctx.get('sessionProjections', false) as SessionProjectionFace | undefined
+    if (typeof projections?.snapshot === 'function') {
+      try {
+        const snap = projections.snapshot(agent.session, ['forgeWorktree', 'worktree'])
+        const fromProjection = parseCreatedWorktreeProjection(snap?.values, cwd)
+        if (fromProjection !== undefined) return fromProjection
+      } catch {
+        /* ignore projection read failures in partial host environments */
+      }
+    }
+    const hasWorktreeService = this.ctx.get('forgePanel', false) !== undefined
+      || this.ctx.get('worktrees', false) !== undefined
+    if (hasWorktreeService) {
+      const parsed = parseAgentsWorktreePath(cwd)
+      if (parsed !== undefined && parsed.repositoryRoot !== cwd) {
+        const headerCwd = agent.session.header.cwd
+        if (
+          headerCwd === undefined
+          || headerCwd === ''
+          || isWithinDirectory(parsed.repositoryRoot, headerCwd)
+          || isWithinDirectory(headerCwd, parsed.repositoryRoot)
+        ) {
+          return {
+            path: parsed.worktreeRoot,
+            branch: parsed.worktreeName,
+            repositoryRoot: parsed.repositoryRoot,
+          }
+        }
+      }
+    }
+    return undefined
+  }
+
+  /**
+   * Return the session's recorded DSH/Forge worktree metadata when `cwd` lies
+   * inside that worktree and its root directory is currently missing on disk.
+   */
+  missingWorktreeFor(agent: Agent, cwd = this.currentWorkingDirectory(agent)): SessionWorktreeRecord | undefined {
+    if (cwd === undefined || cwd.trim() === '') return undefined
+    const recorded = this.sessionWorktreeFor(agent, cwd)
+    if (recorded === undefined) return undefined
+    return directoryExists(recorded.path) ? undefined : recorded
+  }
+
+  /**
+   * Best-effort parent repository root for a worktree session, including when
+   * the worktree directory is absent on disk (so warm catalog caches still hit).
+   */
+  worktreeRepositoryRoot(agent: Agent, cwd: string): string | undefined {
+    const linked = inspectLinkedWorktree(cwd)?.repositoryRoot
+    if (linked !== undefined && linked !== cwd) return linked
+    const recorded = this.sessionWorktreeFor(agent, cwd)?.repositoryRoot
+    if (recorded !== undefined && recorded !== cwd) return recorded
+    const parsed = parseAgentsWorktreePath(cwd)?.repositoryRoot
+    if (parsed !== undefined && parsed !== cwd) return parsed
+    const headerCwd = agent.session.header.cwd
+    return headerCwd !== undefined && headerCwd !== '' && headerCwd !== cwd ? headerCwd : undefined
+  }
+
+  /**
+   * `working-directory/access` waterfall guard: when an ACP session's recorded
+   * DSH worktree directory was deleted (manually or by archive cleanup), avoid
+   * letting `workingDirectory.ensure()` (`path === null`) silently revert the
+   * session to `header.cwd`. Preserving the recorded worktree path allows DSH
+   * Forge to present its "Restore worktree / Continue in project" card instead
+   * of prematurely resetting the ACP context. Explicit directory changes
+   * (`path !== null`, including Forge's `continueInProject`) always pass through.
+   */
+  onWorkingDirectoryAccess(
+    request: { readonly agent: Agent; readonly path: string | null; readonly signal: AbortSignal },
+    next: () => Promise<string>,
+  ): Promise<string> {
+    if (this.disposed || request.path !== null || !this.isAcpAgent(request.agent)) {
+      return next()
+    }
+    const currentCwd = this.currentWorkingDirectory(request.agent)
+    if (currentCwd === undefined) return next()
+    const missing = this.missingWorktreeFor(request.agent, currentCwd)
+    if (missing === undefined) return next()
+    this.logger.debug?.(
+      `acp-bridge: preserving missing worktree cwd ${currentCwd} for ${String(request.agent.session.id)} so DSH Forge can offer restoration`,
+    )
+    return Promise.resolve(currentCwd)
+  }
+
+  private isAcpAgent(agent: Agent): boolean {
+    if (this.bindings.has(String(agent.session.id))) return true
+    if (agent.model.current()?.provider === 'acp') return true
+    return this.presetBackendForAgent(agent) !== undefined
   }
 
   /**
@@ -1200,11 +1309,16 @@ export class AcpBridgeService implements AdapterBridge {
   }
 
   private async resolveCwd(agent: Agent): Promise<string> {
-    const signal = this.landingClient.signal
     const wd = this.workingDirectory ?? (this.ctx.get('workingDirectory', false) as WorkingDirectoryFace | undefined)
-    if (wd !== undefined) {
+    // Prefer read-only `workingDirectory.get()` so opening/resuming a session
+    // whose worktree directory was deleted never triggers `ensure()` to silently
+    // revert the session back to `header.cwd` before DSH Forge offers restoration.
+    if (typeof wd?.get === 'function') {
+      const fromService = wd.get(agent.session)
+      if (fromService !== undefined && fromService !== '') return fromService
+    } else if (wd !== undefined && typeof wd.ensure === 'function') {
       try {
-        const cwd = await wd.ensure(agent, signal)
+        const cwd = await wd.ensure(agent, this.landingClient.signal)
         if (cwd !== undefined && cwd !== '') return cwd
       } catch (error) {
         this.logger.debug(`acp-bridge: workingDirectory.ensure failed, using session header cwd: ${message(error)}`)
@@ -1216,18 +1330,19 @@ export class AcpBridgeService implements AdapterBridge {
   }
 
   private async resolveCurrentCwdForBinding(agent: Agent, signal?: AbortSignal): Promise<string | undefined> {
-    const effectiveSignal = signal === undefined
-      ? this.landingClient.signal
-      : AbortSignal.any([this.landingClient.signal, signal])
     const wd = this.workingDirectory ?? (this.ctx.get('workingDirectory', false) as WorkingDirectoryFace | undefined)
-    if (wd !== undefined) {
+    if (typeof wd?.get === 'function') {
+      const fromService = wd.get(agent.session)
+      if (fromService !== undefined && fromService !== '') return fromService
+    } else if (wd !== undefined && typeof wd.ensure === 'function') {
+      const effectiveSignal = signal === undefined
+        ? this.landingClient.signal
+        : AbortSignal.any([this.landingClient.signal, signal])
       try {
         const ensured = await wd.ensure(agent, effectiveSignal)
         if (ensured !== undefined && ensured !== '') return ensured
       } catch (error) {
         if (signal?.aborted) throw error
-        const fallback = wd.get?.(agent.session)
-        if (fallback !== undefined && fallback !== '') return fallback
         this.logger.debug(`acp-bridge: workingDirectory.ensure failed during cwd sync: ${message(error)}`)
       }
     }

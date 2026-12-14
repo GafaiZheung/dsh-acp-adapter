@@ -21,6 +21,13 @@ export interface ForgeWorktreeRecord {
   readonly from?: string | null
 }
 
+/** Recorded DSH / Forge worktree metadata derived from session projections (read-only). */
+export interface SessionWorktreeRecord {
+  readonly path: string
+  readonly branch?: string
+  readonly repositoryRoot?: string
+}
+
 /** Resolved Git metadata when `cwd` resides inside a linked Git worktree. */
 export interface LinkedWorktreeInfo {
   /** Directory containing the `.git` file for this linked worktree. */
@@ -40,6 +47,59 @@ const GITDIR_PREFIX = 'gitdir:'
 export function isWithinDirectory(root: string, target: string): boolean {
   const rel = relative(resolve(root), resolve(target))
   return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel))
+}
+
+/** Whether `target` currently exists on disk as a directory. */
+export function directoryExists(target: string): boolean {
+  if (typeof target !== 'string' || target.trim() === '' || !isAbsolute(target)) return false
+  return isDirectory(target)
+}
+
+/**
+ * Extract the recorded DSH / Forge worktree that contains `currentCwd` from a
+ * `sessionProjections.snapshot(session, ['forgeWorktree', 'worktree']).values`
+ * bag without importing `@deepseek-ai/dsh-experimental-*`.
+ */
+export function parseCreatedWorktreeProjection(
+  values: Readonly<Record<string, unknown>> | undefined,
+  currentCwd: string,
+): SessionWorktreeRecord | undefined {
+  if (values === undefined || typeof currentCwd !== 'string' || currentCwd.trim() === '' || !isAbsolute(currentCwd)) {
+    return undefined
+  }
+  const forgeWorktree = parseWorktreeObject(values['forgeWorktree'])
+  if (forgeWorktree !== undefined && isWithinDirectory(forgeWorktree.path, currentCwd)) {
+    return forgeWorktree
+  }
+  const rawList = values['worktree']
+  if (Array.isArray(rawList)) {
+    for (let idx = rawList.length - 1; idx >= 0; idx -= 1) {
+      const entry = rawList[idx]
+      if (typeof entry !== 'object' || entry === null || !('worktree' in entry)) continue
+      const parsed = parseWorktreeObject((entry as { worktree?: unknown }).worktree)
+      if (parsed !== undefined && isWithinDirectory(parsed.path, currentCwd)) {
+        return parsed
+      }
+    }
+  }
+  return undefined
+}
+
+function parseWorktreeObject(raw: unknown): SessionWorktreeRecord | undefined {
+  if (typeof raw !== 'object' || raw === null) return undefined
+  const record = raw as { path?: unknown; branch?: unknown; repositoryRoot?: unknown }
+  if (typeof record.path !== 'string' || record.path.trim() === '' || !isAbsolute(record.path)) {
+    return undefined
+  }
+  const branch = typeof record.branch === 'string' && record.branch.trim() !== '' ? record.branch : undefined
+  const repositoryRoot = typeof record.repositoryRoot === 'string' && record.repositoryRoot.trim() !== '' && isAbsolute(record.repositoryRoot)
+    ? record.repositoryRoot
+    : undefined
+  return {
+    path: record.path,
+    ...(branch === undefined ? {} : { branch }),
+    ...(repositoryRoot === undefined ? {} : { repositoryRoot }),
+  }
 }
 
 /**

@@ -14,6 +14,7 @@
  * The transport never parses JSON-RPC itself: parsed payloads go to `onMessage`
  * and framing/protocol violations go to `onFramingError` (terminal).
  */
+import { statSync } from 'node:fs'
 import { isAbsolute } from 'node:path'
 import type { Readable, Writable } from 'node:stream'
 import { AcpError, formatStderrTail, isAcpError, measureSetup } from './errors'
@@ -142,6 +143,13 @@ export class AcpTransport {
       })
     } catch (error) {
       this.options.traceSetup?.('spawn', Math.round(performance.now() - spawnStart), error)
+      if (!isExistingDirectory(spec.cwd)) {
+        throw new AcpError(
+          'ACP_INVALID_CWD',
+          `${spec.label}: working directory "${spec.cwd}" does not exist or is not a directory: ${errorMessage(error)}`,
+          { cause: error, phase: 'spawn' },
+        )
+      }
       throw new AcpError(
         'ACP_BINARY_NOT_FOUND',
         `${spec.label}: failed to spawn "${executable}": ${errorMessage(error)}. `
@@ -376,6 +384,14 @@ function withDeadline(parent: AbortSignal | undefined, ms: number | undefined): 
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
+}
+
+function isExistingDirectory(target: string): boolean {
+  try {
+    return statSync(target).isDirectory()
+  } catch {
+    return false
+  }
 }
 
 /** Exported for tests: one ACP frame's textual form. */

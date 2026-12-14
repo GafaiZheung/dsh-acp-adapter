@@ -644,4 +644,107 @@ describe('ACP native composer integration', () => {
     await bridged.select({ provider: 'deepseek', model: 'deepseek-chat' })
     expect(nativeSelect).toHaveBeenCalledWith({ provider: 'deepseek', model: 'deepseek-chat' })
   })
+
+  it('skips fresh reload while worktreeMissing is active and reloads automatically once the worktree is restored', async () => {
+    const route = { backend: 'antigravity', label: 'Antigravity' }
+    const emptyNativeState: ModelState = { current: null, groups: [], status: 'ready', pending: null, failures: [], error: null, routable: null }
+    const nativeDirectory: ModelDirectory = {
+      store: { getSnapshot: () => emptyNativeState, subscribe: () => () => {} },
+      load: vi.fn(async () => emptyNativeState),
+      select: vi.fn(async () => ({ ok: true as const, value: undefined })),
+    }
+    const cachedModel = { currentValue: 'gemini-4', options: [{ value: 'gemini-4', name: 'Gemini 4' }] }
+    const list = vi.fn()
+      .mockResolvedValueOnce({
+        ok: true as const,
+        value: { source: 'cache' as const, worktreeMissing: true as const, modelStatus: 'ready' as const, model: cachedModel },
+      })
+      .mockResolvedValueOnce({
+        ok: true as const,
+        value: { source: 'session' as const, modelStatus: 'ready' as const, model: cachedModel },
+      })
+    let pushState!: (item: unknown) => void
+    let endStream!: () => void
+    const subscribeSession = vi.fn(() => ({
+      async *[Symbol.asyncIterator]() {
+        while (true) {
+          const next = await new Promise<{ done: true } | { done: false; value: unknown }>(resolve => {
+            pushState = value => resolve({ done: false, value })
+            endStream = () => resolve({ done: true })
+          })
+          if (next.done) return
+          yield next.value as never
+        }
+      },
+    }))
+    const binding = {
+      session: {
+        getSnapshot: () => ({ running: false }),
+        subscribe: () => () => {},
+        projections: {
+          faceOf: (key: string) => ({
+            getSnapshot: () => (key === 'acp' ? route : undefined),
+            subscribe: () => () => {},
+          }),
+        },
+      },
+    }
+    const ctx = {
+      effect: (cb: () => () => void) => cb(),
+      slots: { entries: () => [], subscribe: () => () => {}, inject: () => {}, register: () => () => {} },
+      locale: { bind: () => (k: string) => k },
+      sessions: { scope: () => ({ get: () => undefined, effect: (cb: () => () => void) => cb() }), binding: () => binding },
+      modelDirectories: { directoryFor: () => nativeDirectory },
+      remote: {
+        acpComposer: {
+          list,
+          select: vi.fn(async () => ({ ok: true as const, value: {} })),
+          contextUsage: vi.fn(async () => ({ ok: true as const, value: null })),
+          subscribeSession,
+        },
+      },
+    } as unknown as Parameters<typeof registerComposerControls>[0]
+
+    registerComposerControls(
+      ctx,
+      { createElement: () => null, useSyncExternalStore: <T>(_s: unknown, r: () => T) => r() },
+      'acpBridge',
+    )
+    const dir = ctx.modelDirectories.directoryFor('sess_missing_client')
+
+    // Initial cache hit with worktreeMissing=true must NOT chain a fresh=true CLI spawn.
+    await vi.waitFor(() => expect(list).toHaveBeenCalledTimes(1))
+    expect(list).toHaveBeenCalledWith('sess_missing_client', 'antigravity', false, expect.any(AbortSignal))
+    await new Promise(resolve => setTimeout(resolve, 20))
+    expect(list).toHaveBeenCalledTimes(1)
+    expect(dir.store.getSnapshot().status).toBe('ready')
+
+    // Stream delivers missing state, then restored state (worktreeMissing cleared) -> triggers live refresh!
+    pushState({
+      sessionId: 'sess_missing_client',
+      backend: 'antigravity',
+      cwd: '/repo/.agents/worktrees/dsh-1',
+      connectionPhase: 'detached',
+      turnPhase: 'idle',
+      activeTools: 0,
+      paused: false,
+      worktreeMissing: true,
+    })
+    await new Promise(resolve => setTimeout(resolve, 10))
+    expect(list).toHaveBeenCalledTimes(1)
+
+    pushState({
+      sessionId: 'sess_missing_client',
+      backend: 'antigravity',
+      cwd: '/repo/.agents/worktrees/dsh-1',
+      connectionPhase: 'detached',
+      turnPhase: 'idle',
+      activeTools: 0,
+      paused: false,
+    })
+    await vi.waitFor(() => expect(list).toHaveBeenCalledTimes(2))
+    expect(list).toHaveBeenLastCalledWith('sess_missing_client', 'antigravity', true, expect.any(AbortSignal))
+    await vi.waitFor(() => expect(dir.store.getSnapshot().current).toEqual({ provider: 'antigravity', model: 'gemini-4' }))
+    endStream()
+  })
 })

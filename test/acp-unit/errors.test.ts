@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { AcpError, formatStderrTail, mapJsonRpcError, redactSecrets } from '../../src/acp/errors'
 import { decideForApproval } from '../../src/acp/permission-gate'
+import { AcpTransport } from '../../src/acp/transport'
 
 describe('errors', () => {
   it('redacts credential-shaped fragments', () => {
@@ -56,5 +57,28 @@ describe('errors', () => {
   it('never lets a one-shot approval become allow_always', () => {
     const decision = decideForApproval('allowed-once', [{ optionId: 'always', kind: 'allow_always' }])
     expect(decision).toEqual({ kind: 'cancelled' })
+  })
+
+  it('reports ACP_INVALID_CWD instead of ACP_BINARY_NOT_FOUND when spawn fails in a missing directory', async () => {
+    const transport = new AcpTransport({
+      spawner: {
+        resolveExecutable: async () => '/usr/bin/fake-cli',
+        spawn: () => { throw new Error('spawn ENOENT') },
+      },
+      spec: {
+        label: 'Antigravity',
+        command: 'agy',
+        args: ['acp'],
+        cwd: '/nonexistent-dsh-acp-worktree-dir-for-test',
+      },
+      timeouts: { resolveTimeoutMs: 1_000, eofExitGraceMs: 100, terminateWaitMs: 100 },
+      onMessage: () => {},
+      onFramingError: () => {},
+      onExit: () => {},
+    })
+    await expect(transport.start()).rejects.toMatchObject({
+      code: 'ACP_INVALID_CWD',
+      phase: 'spawn',
+    })
   })
 })

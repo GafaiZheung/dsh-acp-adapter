@@ -127,6 +127,7 @@ export async function apply(ctx: Context, config: BridgeConfig): Promise<void> {
     return { ...decision, additionalContexts: [] }
   }, { prepend: true })
   ctx.on('agent/inbox/inserted', ({ agent, message }) => bridge.onInboxInserted(agent, message))
+  ctx.on('working-directory/access', (request, next) => bridge.onWorkingDirectoryAccess(request, next))
   ctx.on('workspace/session-archived', request => bridge.onSessionArchived(request))
 
   // Live settings updates from DSH Plugin Settings (`dsh-settings` volatile fields)
