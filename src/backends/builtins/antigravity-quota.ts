@@ -11,8 +11,9 @@ import { normalizeQuotaPercent, normalizeResetTimestamp } from '../../shared/quo
 import type { QuotaProbeContext } from '../types'
 
 const MAX_USAGE_STDOUT_BYTES = 64 * 1024
-const AGY_USAGE_TIMEOUT_MS = 5_000
+const AGY_USAGE_TIMEOUT_MS = 25_000
 const AGY_USAGE_UPGRADE_NOTE = 'Update Antigravity CLI to v1.5.22+ (`agy update`) to view model quota pools.'
+const GENERIC_AGY_WINDOW_NAME_RE = /^(?:(?:weekly|daily|monthly|hourly)|(?:one|two|three|four|five|six|seven|eight|twelve|twenty[-\s]*four|\d+)[\s-]*(?:h|hr|hrs|hour|hours|d|day|days|w|wk|week|weeks|m|min|mins|minute|minutes))\s+limit(?:\s+remaining)?$/iu
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -52,14 +53,19 @@ function parseBucketMeter(raw: unknown, fallbackIndex: number): AcpQuotaMeter | 
     : typeof rec['meterId'] === 'string' && rec['meterId'].trim() !== ''
       ? rec['meterId'].trim()
       : `bucket-${String(fallbackIndex)}`)
-  const label = typeof rec['label'] === 'string' && rec['label'].trim() !== ''
-    ? rec['label'].trim()
-    : typeof rec['name'] === 'string' && rec['name'].trim() !== ''
-      ? rec['name'].trim()
-      : undefined
   const window = typeof rec['window'] === 'string' && rec['window'].trim() !== ''
     ? rec['window'].trim()
     : undefined
+  const rawLabel = typeof rec['label'] === 'string' && rec['label'].trim() !== ''
+    ? rec['label'].trim()
+    : undefined
+  const rawName = typeof rec['name'] === 'string' && rec['name'].trim() !== ''
+    ? rec['name'].trim()
+    : undefined
+  const label = rawLabel
+    ?? (rawName !== undefined && !(window !== undefined && GENERIC_AGY_WINDOW_NAME_RE.test(rawName))
+      ? rawName
+      : undefined)
 
   let usedPercent: number | undefined
   const rawUsedPercent = rec['usedPercent'] ?? rec['used_percent']

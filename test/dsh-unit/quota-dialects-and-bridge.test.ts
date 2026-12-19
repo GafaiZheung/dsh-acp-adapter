@@ -766,11 +766,17 @@ describe('backend dialect quota extraction, local probes, and Host /acp-usage in
     expect(turnErr?.code).toBe('ACP_QUOTA_EXCEEDED')
     expect(turnErr?.retryable).toBe(true)
 
-    // Trailing CLI log lines after JSON object do not break Antigravity usage parsing.
+    // Trailing CLI log lines after JSON object do not break Antigravity usage parsing,
+    // and real agy 1.5.30 generic window names ("Weekly Limit Remaining" / "Five Hour Limit Remaining")
+    // defer to `window` so localized headings ("每周限额" / "5 小时限额") take effect while custom bucket names stay intact.
     const withTrailingLog = parseAntigravityUsageJson(
-      `{"groups":[{"name":"Gemini","buckets":[{"id":"g","remaining_fraction":0.25}]}]}\n[agy] telemetry flushed`,
+      `{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":0.132176},{"id":"gemini-5h","name":"Five Hour Limit Remaining","window":"5h","remaining_fraction":0.897222},{"id":"imagen","name":"Imagen Generations","window":"weekly","remaining_fraction":0.5}]}]}\n[agy] telemetry flushed`,
     )
-    expect(withTrailingLog?.pools[0]?.meters[0]?.usedPercent).toBe(75)
+    expect(withTrailingLog?.pools[0]?.meters[0]).toMatchObject({ meterId: 'gemini-weekly', window: 'weekly', usedPercent: 86.78 })
+    expect(withTrailingLog?.pools[0]?.meters[0]?.label).toBeUndefined()
+    expect(withTrailingLog?.pools[0]?.meters[1]).toMatchObject({ meterId: 'gemini-5h', window: '5h', usedPercent: 10.28 })
+    expect(withTrailingLog?.pools[0]?.meters[1]?.label).toBeUndefined()
+    expect(withTrailingLog?.pools[0]?.meters[2]?.label).toBe('Imagen Generations')
 
     // An in-flight probe started under configA is aborted on reconfigure(configB) and never poisons quotaStatuses.
     let probeAborted = false
@@ -916,5 +922,27 @@ describe('backend dialect quota extraction, local probes, and Host /acp-usage in
     expect(liveAcpDuringUsageProbe).toBe(0)
     expect(bridge.quotaFor('antigravity')?.pools[0]?.meters[0]?.usedPercent).toBe(80)
     await bridge.dispose()
+
+    // Opening a session in AcpComposerService.list() prewarms uncached backend quota asynchronously.
+    const prewarmCalls: string[] = []
+    const prewarmAgent = createFakeAgent({ sessionId: 'sess_prewarm', agentPreset: 'acp-antigravity', provider: 'acp', model: 'antigravity', cwd: '/tmp' })
+    const fakeBinding = {
+      cwd: '/tmp',
+      paused: false,
+      confirmedOptions: [{ id: 'model', name: 'Model', category: 'model' as const, currentValue: 'gemini', options: [{ value: 'gemini', name: 'Gemini' }] }],
+      syncLatestCwd: async () => {},
+    }
+    const fakeBridgeForComposer = {
+      bindingForCommand: async () => fakeBinding,
+      quotaFor: () => undefined,
+      refreshQuota: async (id: string) => { prewarmCalls.push(id); return undefined },
+    }
+    const composer = new AcpComposerService(
+      new Context(),
+      fakeBridgeForComposer as unknown as AcpBridgeService,
+    )
+    const listed = await composer.list(prewarmAgent.agent, 'antigravity', false, new AbortController().signal)
+    expect(listed.source).toBe('session')
+    expect(prewarmCalls).toEqual(['antigravity'])
   })
 })

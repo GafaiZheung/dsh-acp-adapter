@@ -598,9 +598,13 @@ export class AcpBridgeService implements AdapterBridge {
     for (const backend of selected) {
       signal.throwIfAborted()
       const controller = new AbortController()
+      const checkBudgetMs = Math.max(
+        backend.startupTimeoutMs ?? 20_000,
+        backend.sessionSetupTimeoutMs ?? 20_000,
+      ) + 25_000
       const timer = setTimeout(
         () => controller.abort(new Error('backend check timed out')),
-        (backend.startupTimeoutMs ?? 20_000) + 5_000,
+        checkBudgetMs,
       )
       timer.unref?.()
       const lifetime = AbortSignal.any([signal, controller.signal])

@@ -253,14 +253,24 @@ export class AcpComposerService extends TypertRemoteService {
           worktreeMissing: true,
         }
       }
+      const prewarmQuotaIfNeeded = (): void => {
+        if (this.bridge.quotaFor?.(backend) === undefined) {
+          void this.bridge.refreshQuota?.(backend, { cwd: binding.cwd })
+        }
+      }
       const live = binding.confirmedOptions
-      if (live !== undefined) return settingsOf(live, 'session')
+      if (live !== undefined) {
+        prewarmQuotaIfNeeded()
+        return settingsOf(live, 'session')
+      }
       if (!fresh && cached !== undefined) {
+        prewarmQuotaIfNeeded()
         return { ...cached, source: 'cache' }
       }
       const { options, confirmed } = await binding.loadOptions(signal)
       signal.throwIfAborted()
       this.assertBackend(agent, backend)
+      prewarmQuotaIfNeeded()
       const settings = settingsOf(options, confirmed ? 'session' : 'discovery')
       const resolvedCache = this.cacheKey(backend, binding.cwd)
       this.cache(resolvedCache.key, backend, resolvedCache.fingerprint, binding.cwd, settings)
