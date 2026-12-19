@@ -89,6 +89,20 @@ export class AcpOptionManager {
     }
   }
 
+  async selectOptionById(
+    peer: JsonRpcPeer,
+    sessionId: string | undefined,
+    configId: string,
+    value: string,
+    signal: AbortSignal,
+  ): Promise<AcpSessionOption> {
+    const option = this.options.find(candidate => candidate.id === configId)
+    if (option === undefined || option.mutable === false) {
+      throw new InvalidParamsError(`The ACP option "${configId}" is unavailable`)
+    }
+    return this.selectOption(peer, sessionId, option, value, signal)
+  }
+
   async selectOption(
     peer: JsonRpcPeer,
     sessionId: string | undefined,

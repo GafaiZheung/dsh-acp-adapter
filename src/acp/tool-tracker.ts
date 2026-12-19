@@ -356,11 +356,13 @@ function buildDetails(record: ToolRecord, dialect: BackendDialect | undefined): 
     parsedIn,
     record.diffs.length > 0 ? record.diffs : undefined,
   )
+  const outputText = record.text !== '' ? record.text : record.accumulated !== '' ? record.accumulated : undefined
   const meta = extractKindMetadata({
     kind: inferred,
     title: record.title,
     rawInput: record.rawInput,
     rawOutput: record.rawOutput,
+    ...(outputText === undefined ? {} : { text: outputText }),
     locations,
     diffs: record.diffs.length > 0 ? record.diffs : undefined,
   })
@@ -370,12 +372,17 @@ function buildDetails(record: ToolRecord, dialect: BackendDialect | undefined): 
     || meta.read !== undefined
     || meta.search !== undefined
     || meta.web !== undefined
+    || meta.plan !== undefined
+    || meta.task !== undefined
+    || inferred === 'plan'
     || (record.kind === undefined && inferred !== 'other')
 
   if (!record.detailsChanged && !hasStructured && dialect?.normalizeToolCall === undefined) {
     return undefined
   }
-  const effectiveKind = record.kind ?? (inferred !== 'other' ? inferred : undefined)
+  const effectiveKind = inferred === 'plan'
+    ? 'plan'
+    : (record.kind ?? (inferred !== 'other' ? inferred : undefined))
   let base: AcpToolDetails = {
     title: record.title,
     ...(effectiveKind === undefined ? {} : { kind: effectiveKind }),
@@ -386,6 +393,8 @@ function buildDetails(record: ToolRecord, dialect: BackendDialect | undefined): 
     ...(meta.read === undefined ? {} : { read: meta.read }),
     ...(meta.search === undefined ? {} : { search: meta.search }),
     ...(meta.web === undefined ? {} : { web: meta.web }),
+    ...(meta.plan === undefined ? {} : { plan: meta.plan }),
+    ...(meta.task === undefined ? {} : { task: meta.task }),
   }
   if (dialect?.normalizeToolCall !== undefined) {
     base = dialect.normalizeToolCall(record.lastUpdateRaw ?? {}, base)

@@ -14,7 +14,7 @@
 import { z } from 'zod'
 import { defineDomain, domainTable } from '@deepseek-ai/dsh-storage-domain'
 import type { Domain } from '@deepseek-ai/dsh-storage-domain'
-import type { AcpLogger } from './acp/types'
+import type { AcpAvailableCommand, AcpLogger } from './acp/types'
 import type { ComposerOption } from './composer-contract'
 
 /** User-selected ACP options persisted per session (and per backend as default). */
@@ -22,6 +22,8 @@ export interface AcpSelectedOptions {
   model?: string
   mode?: string
   thought_level?: string
+  /** Extra ACP `configOptions` selections keyed by `configId` (e.g. planner/executor selectors). */
+  configOptions?: Readonly<Record<string, string>>
 }
 
 /** One session's recovery record (key = DSH session id). */
@@ -49,6 +51,7 @@ const selectedOptionsSchema = z.object({
   model: z.string().optional(),
   mode: z.string().optional(),
   thought_level: z.string().optional(),
+  configOptions: z.record(z.string(), z.string()).optional(),
 })
 
 const recordSchema = z.object({
@@ -84,6 +87,12 @@ const composerOptionSchema: z.ZodType<ComposerOption> = z.object({
   })),
 })
 
+const availableCommandSchema: z.ZodType<AcpAvailableCommand> = z.object({
+  name: z.string(),
+  description: z.string().optional(),
+  inputHint: z.string().optional(),
+})
+
 export interface AcpCatalogCacheEntry {
   key: string
   backend: string
@@ -91,6 +100,7 @@ export interface AcpCatalogCacheEntry {
   cwd: string
   model?: ComposerOption
   mode?: ComposerOption
+  commands?: readonly AcpAvailableCommand[]
   promptCapabilities?: { image: boolean; embeddedContext: boolean }
   updatedAt: number
   agentVersion?: string
@@ -101,6 +111,7 @@ export interface AcpBackendPreferenceRecord {
   model?: string
   mode?: string
   thought_level?: string
+  configOptions?: Readonly<Record<string, string>>
   updatedAt: number
 }
 
@@ -111,6 +122,7 @@ const catalogCacheSchema: z.ZodType<AcpCatalogCacheEntry> = z.object({
   cwd: z.string().min(1),
   model: composerOptionSchema.optional(),
   mode: composerOptionSchema.optional(),
+  commands: z.array(availableCommandSchema).optional(),
   promptCapabilities: z.object({
     image: z.boolean(),
     embeddedContext: z.boolean(),
@@ -124,6 +136,7 @@ const preferenceSchema: z.ZodType<AcpBackendPreferenceRecord> = z.object({
   model: z.string().optional(),
   mode: z.string().optional(),
   thought_level: z.string().optional(),
+  configOptions: z.record(z.string(), z.string()).optional(),
   updatedAt: z.number(),
 })
 
@@ -297,8 +310,12 @@ export class AcpCacheStore {
 
   async putCatalog(entry: AcpCatalogCacheEntry): Promise<void> {
     if (this.closed) return
-    this.catalogs.delete(entry.key)
-    this.catalogs.set(entry.key, entry)
+    const existing = this.catalogs.get(entry.key) ?? this.readDomainCatalog(entry.key)
+    const merged: AcpCatalogCacheEntry = entry.commands === undefined && existing?.commands !== undefined
+      ? { ...entry, commands: existing.commands }
+      : entry
+    this.catalogs.delete(merged.key)
+    this.catalogs.set(merged.key, merged)
     const evicted: string[] = []
     while (this.catalogs.size > MAX_PERSISTENT_CATALOGS) {
       const oldest = this.catalogs.keys().next().value
@@ -309,10 +326,46 @@ export class AcpCacheStore {
     if (this.domain === undefined) return
     try {
       const table = this.domain.table('catalogs')
-      await table.put(entry.key, entry)
+      await table.put(merged.key, merged)
       for (const oldKey of evicted) await table.delete(oldKey)
     } catch (error) {
       this.logger?.debug?.(`acp-bridge: failed to persist catalog cache: ${errorMessage(error)}`)
+    }
+  }
+
+  /** Persist discovered ACP slash commands for one `[backend, fingerprint, cwd]` tuple without dropping model/mode cache. */
+  async updateCatalogCommands(input: {
+    readonly key: string
+    readonly backend: string
+    readonly executableFingerprint: string
+    readonly cwd: string
+    readonly commands: readonly AcpAvailableCommand[]
+  }): Promise<void> {
+    if (this.closed) return
+    const existing = this.catalogs.get(input.key) ?? this.readDomainCatalog(input.key)
+    const entry: AcpCatalogCacheEntry = {
+      key: input.key,
+      backend: input.backend,
+      executableFingerprint: input.executableFingerprint,
+      cwd: input.cwd,
+      ...(existing?.model === undefined ? {} : { model: existing.model }),
+      ...(existing?.mode === undefined ? {} : { mode: existing.mode }),
+      ...(existing?.promptCapabilities === undefined ? {} : { promptCapabilities: existing.promptCapabilities }),
+      ...(existing?.agentVersion === undefined ? {} : { agentVersion: existing.agentVersion }),
+      commands: [...input.commands],
+      updatedAt: Date.now(),
+    }
+    await this.putCatalog(entry)
+  }
+
+  private readDomainCatalog(key: string): AcpCatalogCacheEntry | undefined {
+    if (this.domain === undefined) return undefined
+    try {
+      const stored = this.domain.table('catalogs').get(key)
+      if (stored !== undefined) this.catalogs.set(key, stored)
+      return stored
+    } catch {
+      return undefined
     }
   }
 
@@ -359,11 +412,15 @@ export class AcpCacheStore {
 
   async putPreference(backendId: string, selected: AcpSelectedOptions): Promise<void> {
     if (this.closed) return
+    const configOptions = selected.configOptions !== undefined && Object.keys(selected.configOptions).length > 0
+      ? { ...selected.configOptions }
+      : undefined
     const record: AcpBackendPreferenceRecord = {
       backend: backendId,
       ...(selected.model === undefined ? {} : { model: selected.model }),
       ...(selected.mode === undefined ? {} : { mode: selected.mode }),
       ...(selected.thought_level === undefined ? {} : { thought_level: selected.thought_level }),
+      ...(configOptions === undefined ? {} : { configOptions }),
       updatedAt: Date.now(),
     }
     this.preferences.set(backendId, record)

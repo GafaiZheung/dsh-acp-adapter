@@ -1,5 +1,6 @@
 import { defaultAuthHint } from '../../backend-guidance'
 import type { BackendSetup } from '../../backend-guidance'
+import { extractTodoWriteSteps } from '../../shared/plan-model'
 import { codexCompanionRule } from '../../shared/question-model'
 import type { BackendDescriptor, BackendDialect } from '../types'
 
@@ -14,6 +15,7 @@ const CODEX_SETUP: BackendSetup = {
 
 export const codexDialect: BackendDialect = {
   id: 'codex',
+  slashPrefix: 'codex',
   matches({ backendId, agentInfo }) {
     return backendId === 'codex' || agentInfo?.name === '@agentclientprotocol/codex-acp'
   },
@@ -28,6 +30,9 @@ export const codexDialect: BackendDialect = {
     },
   },
   companionFieldRule: codexCompanionRule,
+  extractPlanFromToolCall(input) {
+    return extractTodoWriteSteps(input)
+  },
 }
 
 export const codexDescriptor: BackendDescriptor = {

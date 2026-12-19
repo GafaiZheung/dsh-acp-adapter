@@ -1,5 +1,5 @@
 /**
- * DSH `ctx.jobs` bridge for ACP v2 background work.
+ * DSH `ctx.jobs` bridge for ACP v2 and dialect-observed ACP v1 background work.
  *
  * Uses structural interfaces matching `@deepseek-ai/dsh-jobs` so this plugin
  * stays decoupled from optional Host packages while integrating directly with
@@ -11,9 +11,12 @@
  *   `agent.ctx.get('jobs', false)?.attachController('acp-bridge')` so global
  *   presets (such as `minimal`) are never polluted and `dsh-tool-jobs` is never
  *   required.
- * - **Bounded cancellation**: `hooks.cancel()` is synchronous, idempotent,
- *   never throws, and starts a finite fallback timer so owner disposal or
- *   session archive can never hang waiting for an unresponsive external CLI.
+ * - **Bounded & honest cancellation**: when cancellation is accepted,
+ *   `hooks.cancel()` is synchronous, idempotent, and starts a finite fallback
+ *   timer so owner disposal or session archive can never hang waiting for an
+ *   unresponsive external CLI; when an ACP v1 task cannot be stopped
+ *   individually mid-turn, synchronous refusal propagates so `@deepseek-ai/dsh-jobs`
+ *   keeps the row `running` instead of faking a `killed` outcome.
  * - **Graceful degradation**: if `ctx.jobs` is unavailable or rejects with
  *   `JOB_LIMIT_REACHED`, active background tasks remain tracked locally (to
  *   pause idle process reclamation) without failing the active turn.
@@ -221,20 +224,34 @@ export class AcpBackgroundJobBridge {
 
   private requestCancel(record: LiveJobRecord, reason?: string): void {
     if (record.settled || record.cancelRequested) return
-    record.cancelRequested = true
-    record.cancelReason = reason
     if (!record.cancellable || record.onCancel === undefined) {
+      if (record.onCancel !== undefined) {
+        // Allow a synchronous refusal (e.g. ACP v1 cannot kill a single
+        // background task mid-turn) to propagate without mutating job state.
+        record.onCancel()
+      }
+      record.cancelRequested = true
+      record.cancelReason = reason
       this.settleRecord(record, 'killed', reason ?? 'stopped')
       return
     }
+    const cancelTask = record.onCancel
+    let pending: Promise<void> | void
+    try {
+      pending = cancelTask()
+    } catch (error) {
+      // Synchronous cancel refusal propagates per `@deepseek-ai/dsh-jobs` so
+      // the row remains `running` instead of faking a killed outcome.
+      throw error
+    }
+    record.cancelRequested = true
+    record.cancelReason = reason
     try {
       record.handle?.updateProgress('stopping')
     } catch {
       /* handle already settled */
     }
-    const cancelTask = record.onCancel
-    void Promise.resolve()
-      .then(() => cancelTask())
+    void Promise.resolve(pending)
       .catch((error) => {
         this.logger.debug?.(`ACP: background job cancel request failed for ${record.key}: ${errorMessage(error)}`)
       })

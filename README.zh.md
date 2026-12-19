@@ -16,9 +16,10 @@ ACP Bridge（`dsh-acp-adapter`）将遵循 [Agent Client Protocol（ACP）](http
 
 - **后端即普通会话**：为每个后端注册身份 preset（`acp-<id>`），不替换 DSH 的 `AgentFactory`，不新增自定义 `SessionEvent`，也不向非 ACP 预设的原生模型选择器注入 `acp` 提供商。
 - **原生对话体验**：完整支持标准消息、思考过程、停止、排队、`/acp-interrupt`、原生审批弹窗与按后端区分的侧边栏图标。
-- **原生模型、思考强度与权限控制**：在 Composer 中展示后端确认的模型、思考强度和权限模式（重启或新建同后端会话时自动保留与重放），并支持 `/acp-model`、`/acp-effort`、`/acp-permissions`。
-- **Kind 感知原生工具视图**：按 ACP `kind` 将镜像工具调用路由到 DSH 原生终端、Diff、代码阅读、搜索、网页、问答与降级视图，并配备 `ErrorBoundary`。
-- **实时状态与诊断交互**：`AcpStatusDock` 自动提示未安装、未登录、暂停、工具运行与 ACP `plan` 进度；`AcpHeaderPill` 提供重启 CLI、重置上下文、暂停/恢复与一键复制脱敏诊断。
+- **原生模型、思考强度、权限与扩展 `configOptions` 控制**：在 Composer 与头部胶囊中展示后端确认的模型、思考强度、权限模式及厂商声明的扩展 `configOptions`（重启或新建同后端会话时按依赖级联重放），并支持 `/acp-model`、`/acp-effort`、`/acp-permissions`、`/acp-option` 与 `/acp-orchestrator`。
+- **后端专属斜杠命令零冲突直通**：将当前 ACP 后端的斜杠命令（如 Antigravity 的 `/grill-me`、`/boost`、`/teamwork` 及工作区 Skills）通过 `agent.ctx` 会话级作用域注入该会话的 `/` 菜单，不污染普通 DSH 会话，且与 DSH 内置命令重名时自动映射前缀别名（如 `/agy-plan`、`/agy-compact`、`/claude-compact`），触发时仍向后端发送原始命令。
+- **Kind 感知原生工具视图与 5 态步骤/后台任务接入**：按 ACP `kind` 将镜像工具路由至 DSH 原生终端、Diff、代码阅读、搜索、网页、问答、`todo_write` 以及紧凑步骤/`manage_task` 视图（带 `ErrorBoundary`），并将 ACP v2 与 ACP v1（`agy` 后台 `run_command`/`manage_task`、Claude `Bash`）后台任务统一接入 DSH Session 面板原生 **Background jobs**（`ctx.jobs`）。
+- **实时状态与诊断交互**：`AcpStatusDock` 自动提示未安装、未登录、暂停状态与 5 态 `plan` / `update_steps` / `TodoWrite` 清单（全完成后自动收起）；`AcpHeaderPill` 提供扩展选项切换、重启 CLI、重置上下文、暂停/恢复与一键复制脱敏诊断。
 - **附件、结构化提问与 Worktree**：按握手 `promptCapabilities` 发送图片/文件，将 ACP 表单提问映射为原生 DSH 表单，同步后端会话标题，支持 linked Git worktree 与空闲静默回收。
 
 ## 支持的后端
@@ -80,10 +81,12 @@ pnpm run setup -- install --profile desktop
 | `/acp-model [id]` | 打开或切换后端模型并持久化。 |
 | `/acp-effort [level]` | 查看或切换后端思考强度（`thought_level`）并持久化。 |
 | `/acp-permissions [mode]` | 查看或切换后端权限模式并持久化。 |
+| `/acp-option [list\|<id> [value]]` | 按 `configId` 查看或切换任意 ACP `configOptions`（含厂商扩展选项）。 |
+| `/acp-orchestrator [id]` | 配置后端声明的 Orchestrator 规划/执行控制项，或切换 Antigravity Orchestrator 预设模型。 |
 | `/acp-pause` / `/acp-resume` | 暂停会话并保留排队项，或恢复派发。 |
 | `/acp-restart [--fresh]` | 重启 CLI 进程（`--fresh` 重置 ACP 上下文同时保留已选模型和权限模式）。 |
 | `/acp-doctor [refresh\|check]` | 输出后端就绪度、当前会话 FSM/worktree 状态、已选项与最近脱敏诊断。 |
-| `/acp-cmd [list\|<cmd>]` | 列出或转发后端通过 `available_commands_update` 声明的斜杠命令。 |
+| `/acp-cmd [list\|<cmd>]` | 列出当前后端已解析的斜杠命令快捷入口（含无冲突别名映射），或携带附件透传原始后端命令。 |
 | `/acp-interrupt <新消息>` | 取消当前回合并将新消息（含附件）优先安排到下一轮。 |
 
 ## 配置

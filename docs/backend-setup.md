@@ -176,7 +176,8 @@ On remote/SSH hosts without a browser, `agy acp --login` prints an authorization
 ### Troubleshooting
 
 - **`agy acp --help` missing:** Upgrade `agy` to a version that includes the `acp` subcommand.
-- **Orchestrator models and `/acp-effort`:** Antigravity Orchestrator models manage planner/executor models and thinking depth server-side in `agy acp`; switch to a standalone model with `/acp-model` to control thinking depth directly.
+- **Orchestrator models and `/acp-effort`:** Duplicate `Orchestrator` variants are disambiguated by option value (`Orchestrator (Neon)`, `Orchestrator (Argon)`, `Orchestrator (Pro)`). When `agy acp` manages planner/executor models and thinking depth server-side without exposing sub-model config options, switch to a standalone model with `/acp-model` to control thinking depth directly; whenever `agy acp` advertises custom `configOptions`, ACP Bridge surfaces them automatically in the header menu and via `/acp-orchestrator` / `/acp-option`.
+- **Antigravity slash commands:** ACP Bridge registers Antigravity commands directly in the ACP session autocomplete (for example `/grill-me`, `/boost`, `/teamwork`, and workspace skills). Commands that collide with DSH built-ins are automatically aliased with the `agy-` prefix (for example `/agy-plan`, `/agy-compact`, `/agy-goal`) while forwarding the exact wire command to `agy`.
 - **Enterprise / ADC auth:** Refer to Antigravity's authentication docs if your environment requires `AGY_ADC_AUTH=true` and Application Default Credentials.
 
 Official docs: <https://antigravity.google/docs/cli/acp> · <https://antigravity.google/docs/cli/install/>

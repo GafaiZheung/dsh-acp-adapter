@@ -47,10 +47,11 @@ import type {
 } from './acp/types'
 import { AcpEventQueue } from './acp/event-queue'
 import { resolveBackendDialect, shouldRecycleAfterCancel } from './backends/registry'
-import type { AssistantTextNormalizer, BackendDialect } from './backends/types'
+import type { AssistantTextNormalizer, BackendDialect, DialectBackgroundDirective } from './backends/types'
 import { SessionDiagnostics } from './bridge/diagnostics'
 import { SessionFsm } from './bridge/session-fsm'
 import type { SessionFsmSnapshot, SessionNotice } from './bridge/session-fsm'
+import { isAllowedTaskLogPath, TaskLogTailer } from './bridge/task-log-tailer'
 import { toBackendSpec } from './config'
 import type { ResolvedBackend } from './config'
 import { AcpBackgroundJobBridge } from './jobs'
@@ -61,6 +62,7 @@ import { askAcpQuestion } from './questions'
 import type { QuestionsFace } from './questions'
 import { BridgeError, toLlmFailure } from './errors'
 import { isAbsoluteLocalPath, parseFileUri } from './shared/file-links'
+import { normalizePlanEntries } from './shared/plan-model'
 import { formatPermissionSummary, safeParseJsonRecord } from './shared/tool-presentation'
 import type { AcpCacheStore, AcpSelectedOptions, AcpSessionRecord, AcpSessionStore } from './storage'
 import { resolveWorktreeAdditionalDirectories } from './worktree'
@@ -105,7 +107,11 @@ export interface BindingOptions {
   readonly onClientStateChange: () => void
   readonly onImageCapability?: (supported: boolean) => void
   readonly onPromptCapabilities?: (capabilities: NonNullable<AcpInitializeResult['promptCapabilities']>) => void
+  /** Pre-hydrated cached or static baseline slash commands available before the CLI spawns. */
+  readonly initialAvailableCommands?: readonly AcpAvailableCommand[]
   readonly onAvailableCommands?: (commands: readonly AcpAvailableCommand[]) => void
+  /** Optional extra allowed roots for ACP v1 background task log tailing (tests). */
+  readonly taskLogAllowedRoots?: readonly string[]
   /** Backend-pushed session title (already de-duplicated by the ACP client). */
   readonly onSessionTitle?: (title: string) => void
   /** Backend authentication state from initialize, auth/status, or updates. */
@@ -182,6 +188,7 @@ export class AcpSessionBinding {
   private lastResetReason: string | undefined
   private lastAgentInfo: { name: string; version: string } | undefined
   private lastAvailableCommands: readonly AcpAvailableCommand[] = []
+  private receivedLiveCommands = false
   private authStatusValue: AcpAuthStatus | undefined
   private pendingTitle: string | undefined
   private client: StdioAcpClient | undefined
@@ -202,8 +209,17 @@ export class AcpSessionBinding {
   private promptEndedNormally = false
   private readonly pendingTools = new Map<string, PendingTool>()
   private readonly activeToolTitles = new Map<string, string>()
+  private readonly toolStartMeta = new Map<string, { readonly title: string; readonly kind?: string; readonly rawInput?: unknown }>()
   private readonly toolResults = new Map<string, ToolResult>()
   private readonly observedToolPaths = new Set<string>()
+  private readonly taskLogAllowedRoots: readonly string[] | undefined
+  private readonly logTailer: TaskLogTailer
+  private readonly v1BackgroundTasks = new Map<string, {
+    readonly jobKey: string
+    readonly kind: 'terminal' | 'tool_call'
+    readonly isDaemon: boolean
+    readonly logFilePath?: string
+  }>()
   private readonly stateListeners = new Set<() => void>()
   private lastPlanEntries: readonly BindingPlanStep[] = []
   private idleTimer: ReturnType<typeof setTimeout> | undefined
@@ -251,6 +267,13 @@ export class AcpSessionBinding {
     this.onImageCapability = options.onImageCapability
     this.onPromptCapabilities = options.onPromptCapabilities
     this.onAvailableCommandsCallback = options.onAvailableCommands
+    if (options.initialAvailableCommands !== undefined && options.initialAvailableCommands.length > 0) {
+      this.lastAvailableCommands = options.initialAvailableCommands
+    }
+    this.taskLogAllowedRoots = options.taskLogAllowedRoots
+    this.logTailer = new TaskLogTailer({
+      ...(options.taskLogAllowedRoots === undefined ? {} : { allowedRoots: options.taskLogAllowedRoots }),
+    })
     this.onSessionTitle = options.onSessionTitle
     this.onAuthStatus = options.onAuthStatus
     this.resolveCurrentCwd = options.resolveCurrentCwd
@@ -314,7 +337,16 @@ export class AcpSessionBinding {
   }
 
   get availableCommands(): readonly AcpAvailableCommand[] {
-    return this.client?.connected === true ? this.client.availableCommands : this.lastAvailableCommands
+    return this.receivedLiveCommands && this.client?.connected === true
+      ? this.client.availableCommands
+      : this.lastAvailableCommands
+  }
+
+  /** Refresh pre-connect slash commands (e.g. after cwd change before CLI spawn). */
+  seedAvailableCommands(commands: readonly AcpAvailableCommand[]): void {
+    if (this.receivedLiveCommands) return
+    this.lastAvailableCommands = commands
+    this.notifyStateChange()
   }
 
   get notice(): SessionNotice | undefined {
@@ -478,6 +510,7 @@ export class AcpSessionBinding {
     this.clearRecycleTimer()
     this.toolResults.clear()
     this.activeToolTitles.clear()
+    this.toolStartMeta.clear()
     this.lastPlanEntries = []
     this.promptSettled = false
     this.promptEndedNormally = false
@@ -733,6 +766,7 @@ export class AcpSessionBinding {
     if (fresh) {
       this.acpSessionId = undefined
       this.observedToolPaths.clear()
+      this.lastPlanEntries = []
       this.lastResetReason = 'manual_fresh_restart'
       this.fsm.setNotice(
         'manual_restart',
@@ -780,6 +814,7 @@ export class AcpSessionBinding {
       } else if (nextSelected.thought_level !== undefined && !effort.options.some(c => c.value === nextSelected.thought_level)) {
         nextSelected.thought_level = effort.currentValue
       }
+      this.reconcileExtraConfigSelections(nextSelected, client.options)
     }
     this.selectedOptions = nextSelected
     await this.persistRecord({ lastUsedAt: Date.now() })
@@ -787,6 +822,62 @@ export class AcpSessionBinding {
     if (this.promptSettled) this.scheduleIdleRecycle()
     this.notifyStateChange()
     return updated
+  }
+
+  /** Apply one ACP config option by explicit `configId` and persist across restarts. */
+  async selectConfigOption(
+    configId: string,
+    value: string,
+    signal: AbortSignal,
+  ): Promise<AcpSessionOption> {
+    const client = await this.ensureClient(signal)
+    const option = client.options.find(candidate => candidate.id === configId)
+    if (option === undefined || option.mutable === false) {
+      throw new Error(`This backend does not advertise an editable ACP option "${configId}"`)
+    }
+    if (option.category === 'model' || option.category === 'mode' || option.category === 'thought_level') {
+      return this.selectOption(option.category, value, signal)
+    }
+    const updated = await client.selectOptionById(configId, value, signal)
+    const nextConfigOptions: Record<string, string> = {
+      ...(this.selectedOptions.configOptions ?? {}),
+      [configId]: updated.currentValue,
+    }
+    const nextSelected: AcpSelectedOptions = {
+      ...this.selectedOptions,
+      configOptions: nextConfigOptions,
+    }
+    this.reconcileExtraConfigSelections(nextSelected, client.options)
+    this.selectedOptions = nextSelected
+    await this.persistRecord({ lastUsedAt: Date.now() })
+    await this.cacheStore?.putPreference(this.backend.id, nextSelected)
+    if (this.promptSettled) this.scheduleIdleRecycle()
+    this.notifyStateChange()
+    return updated
+  }
+
+  private reconcileExtraConfigSelections(
+    selected: AcpSelectedOptions,
+    liveOptions: readonly AcpSessionOption[],
+  ): void {
+    const current = selected.configOptions
+    if (current === undefined) return
+    const next: Record<string, string> = {}
+    for (const [id, chosen] of Object.entries(current)) {
+      const live = liveOptions.find(opt => opt.id === id)
+      if (live === undefined) {
+        // Keep persisted value so switching back to a model that exposes this option can restore it.
+        next[id] = chosen
+        continue
+      }
+      if (live.options.some(choice => choice.value === chosen)) {
+        next[id] = chosen
+      } else {
+        next[id] = live.currentValue
+      }
+    }
+    if (Object.keys(next).length > 0) selected.configOptions = next
+    else delete selected.configOptions
   }
 
   /**
@@ -867,6 +958,7 @@ export class AcpSessionBinding {
     this.currentCwd = nextCwd
     this.acpSessionId = undefined
     this.observedToolPaths.clear()
+    this.lastPlanEntries = []
     if (hadHistory) {
       this.lastResetReason = 'cwd_changed'
       this.fsm.setNotice(
@@ -965,6 +1057,10 @@ export class AcpSessionBinding {
         this.logger.debug?.(`ACP: error closing client: ${errorMessage(error)}`)
       }
     }
+    this.receivedLiveCommands = false
+    this.toolStartMeta.clear()
+    this.logTailer.stopAll()
+    this.v1BackgroundTasks.clear()
     this.jobBridge.settleAll('killed', 'ACP process closed')
     await Promise.allSettled([opening, creating])
     this.markPromptSettled()
@@ -1114,6 +1210,7 @@ export class AcpSessionBinding {
         },
       },
       onAvailableCommands: commands => {
+        this.receivedLiveCommands = true
         this.lastAvailableCommands = commands
         this.onAvailableCommandsCallback?.(commands)
         this.notifyStateChange()
@@ -1247,14 +1344,23 @@ export class AcpSessionBinding {
   }
 
   private async restoreSelectedOptions(client: StdioAcpClient, signal: AbortSignal, isBrandNew: boolean): Promise<void> {
-    const desired: AcpSelectedOptions = { ...this.selectedOptions }
+    const desired: AcpSelectedOptions = {
+      ...this.selectedOptions,
+      ...(this.selectedOptions.configOptions === undefined ? {} : { configOptions: { ...this.selectedOptions.configOptions } }),
+    }
     if (isBrandNew) {
       const pref = this.cacheStore?.getPreference(this.backend.id)
       if (pref?.model !== undefined && desired.model === undefined) desired.model = pref.model
       if (pref?.thought_level !== undefined && desired.thought_level === undefined) desired.thought_level = pref.thought_level
       if (pref?.mode !== undefined && desired.mode === undefined) desired.mode = pref.mode
+      if (pref?.configOptions !== undefined && Object.keys(pref.configOptions).length > 0) {
+        desired.configOptions = { ...pref.configOptions, ...(desired.configOptions ?? {}) }
+      }
     }
-    const nextSelected: AcpSelectedOptions = { ...this.selectedOptions }
+    const nextSelected: AcpSelectedOptions = {
+      ...this.selectedOptions,
+      ...(this.selectedOptions.configOptions === undefined ? {} : { configOptions: { ...this.selectedOptions.configOptions } }),
+    }
     for (const category of ['model', 'thought_level', 'mode'] as const) {
       const target = desired[category]
       if (target === undefined) continue
@@ -1279,6 +1385,49 @@ export class AcpSessionBinding {
       } else {
         nextSelected[category] = target
       }
+    }
+
+    // Cascade restore extra `configOptions` by `configId` in up to two passes so
+    // dependent selectors unlocked by a parent choice (e.g. planner_model -> planner_effort)
+    // restore cleanly in order.
+    const desiredExtras = desired.configOptions
+    if (desiredExtras !== undefined && Object.keys(desiredExtras).length > 0) {
+      const restoredExtras: Record<string, string> = { ...(nextSelected.configOptions ?? {}) }
+      const applied = new Set<string>()
+      for (let pass = 0; pass < 2; pass += 1) {
+        let progressed = false
+        for (const [configId, target] of Object.entries(desiredExtras)) {
+          if (applied.has(configId)) continue
+          const option = client.options.find(candidate => candidate.id === configId)
+          if (option === undefined || option.mutable === false) continue
+          if (option.category === 'model' || option.category === 'mode' || option.category === 'thought_level') {
+            applied.add(configId)
+            continue
+          }
+          if (!option.options.some(choice => choice.value === target)) continue
+          applied.add(configId)
+          progressed = true
+          if (option.currentValue !== target) {
+            try {
+              const updated = await client.selectOptionById(configId, target, signal)
+              restoredExtras[configId] = updated.currentValue
+            } catch (error) {
+              this.logger.warn(`ACP: could not restore config option ${configId}="${target}" on ${this.backend.label}: ${errorMessage(error)}`)
+              this.diagnostics?.record({
+                backend: this.backend.id,
+                sessionId: String(this.sessionId),
+                kind: 'error',
+                phase: 'restore_options',
+                message: `Failed to restore ${configId}=${target}: ${errorMessage(error)}`,
+              })
+            }
+          } else {
+            restoredExtras[configId] = target
+          }
+        }
+        if (!progressed) break
+      }
+      if (Object.keys(restoredExtras).length > 0) nextSelected.configOptions = restoredExtras
     }
     this.selectedOptions = nextSelected
     await this.persistRecord({ lastUsedAt: Date.now() })
@@ -1351,18 +1500,49 @@ export class AcpSessionBinding {
               this.fsm.markStreaming()
             } else if (event.type === 'tool-start') {
               this.activeToolTitles.set(event.callId, event.title)
+              this.toolStartMeta.set(event.callId, {
+                title: event.title,
+                ...(event.kind === undefined ? {} : { kind: event.kind }),
+                ...(event.rawInput === undefined ? {} : { rawInput: event.rawInput }),
+              })
               this.recordObservedFromRawInput(typeof event.rawInput === 'string' ? event.rawInput : undefined)
+              const extractedPlan = this.resolvedDialect.extractPlanFromToolCall?.({
+                title: event.title,
+                ...(event.kind === undefined ? {} : { kind: event.kind }),
+                ...(event.rawInput === undefined ? {} : { rawInput: event.rawInput }),
+              })
+              if (extractedPlan !== undefined && extractedPlan.length > 0) {
+                this.lastPlanEntries = extractedPlan
+              }
+              const bgStart = client.protocolVersion === 2
+                ? undefined
+                : this.resolvedDialect.observeBackgroundTool?.({
+                  phase: 'start',
+                  callId: event.callId,
+                  title: event.title,
+                  ...(event.kind === undefined ? {} : { kind: event.kind }),
+                  ...(event.rawInput === undefined ? {} : { rawInput: event.rawInput }),
+                })
+              if (bgStart !== undefined && bgStart.length > 0) {
+                this.applyDialectBackgroundDirectives(bgStart)
+              }
               this.fsm.trackToolStart(event.callId)
               this.notifyStateChange()
             } else if (event.type === 'plan') {
-              this.lastPlanEntries = parsePlanEntries(event.entries)
+              this.lastPlanEntries = normalizePlanEntries(event.entries)
               this.notifyStateChange()
             } else if (event.type === 'usage') {
               this.notifyStateChange()
             }
+            if (event.type === 'done' && event.stopReason === 'end_turn') {
+              await this.flushAndSettleV1NonDaemonTasks()
+            }
             queue.push(event)
             if (event.type === 'done') {
-              if (event.stopReason === 'cancelled') this.scheduleCancelRecycle()
+              if (event.stopReason === 'cancelled') {
+                this.settleAllV1Tasks('killed', 'ACP turn cancelled')
+                this.scheduleCancelRecycle()
+              }
               this.markPromptSettled(event.stopReason === 'end_turn')
             } else if (event.type === 'error') {
               this.diagnostics?.record({
@@ -1379,6 +1559,7 @@ export class AcpSessionBinding {
       }
     } catch (error) {
       if (isAbortError(error) || signal.aborted) {
+        this.settleAllV1Tasks('killed', 'ACP turn cancelled')
         queue.close()
         this.markPromptSettled()
         this.scheduleCancelRecycle()
@@ -1402,14 +1583,47 @@ export class AcpSessionBinding {
 
   private handleToolUpdate(event: Extract<AcpEvent, { type: 'tool-update' }>): void {
     this.recordObservedFromToolDetails(event.details)
+    const startMeta = this.toolStartMeta.get(event.callId)
+    const effectiveTitle = event.details?.title ?? startMeta?.title ?? ''
+    const effectiveKind = event.details?.kind ?? startMeta?.kind
+    const effectiveRawInput = event.details?.rawInput ?? startMeta?.rawInput
+    const extractedPlan = effectiveTitle === ''
+      ? undefined
+      : this.resolvedDialect.extractPlanFromToolCall?.({
+        title: effectiveTitle,
+        ...(effectiveKind === undefined ? {} : { kind: effectiveKind }),
+        ...(effectiveRawInput === undefined ? {} : { rawInput: effectiveRawInput }),
+        ...(event.text === undefined ? {} : { text: event.text }),
+      })
+    if (extractedPlan !== undefined && extractedPlan.length > 0) {
+      this.lastPlanEntries = extractedPlan
+    }
     if (event.status !== 'completed' && event.status !== 'failed' && event.status !== 'cancelled') {
       if (event.details?.title !== undefined && event.details.title.trim() !== '') {
         this.activeToolTitles.set(event.callId, event.details.title)
+        this.notifyStateChange()
+      } else if (extractedPlan !== undefined && extractedPlan.length > 0) {
         this.notifyStateChange()
       }
       return
     }
     this.activeToolTitles.delete(event.callId)
+    this.toolStartMeta.delete(event.callId)
+    if (effectiveTitle !== '' && this.client?.protocolVersion !== 2) {
+      const bgDirectives = this.resolvedDialect.observeBackgroundTool?.({
+        phase: 'settled',
+        callId: event.callId,
+        title: effectiveTitle,
+        ...(effectiveKind === undefined ? {} : { kind: effectiveKind }),
+        ...(effectiveRawInput === undefined ? {} : { rawInput: effectiveRawInput }),
+        ...(event.text === undefined ? {} : { text: event.text }),
+        ...(event.rawOutput === undefined ? {} : { rawOutput: event.rawOutput }),
+        status: event.status,
+      })
+      if (bgDirectives !== undefined && bgDirectives.length > 0) {
+        this.applyDialectBackgroundDirectives(bgDirectives)
+      }
+    }
     this.fsm.trackToolEnd(event.callId)
     this.notifyStateChange()
     const result = { text: event.text ?? '', ...(event.details === undefined ? {} : { details: event.details }) }
@@ -1609,6 +1823,153 @@ export class AcpSessionBinding {
     })
   }
 
+  private applyDialectBackgroundDirectives(directives: readonly DialectBackgroundDirective[]): void {
+    for (const directive of directives) {
+      switch (directive.action) {
+        case 'started': {
+          const jobKey = `v1:${directive.taskId}`
+          const isDaemon = directive.isDaemon === true
+          const canTailLog = directive.logFilePath !== undefined
+            && isAllowedTaskLogPath(directive.logFilePath, this.taskLogAllowedRoots)
+          const hasTruncatedPreview = directive.initialOutput !== undefined
+            && /^<truncated \d+ lines>\r?\n/i.test(directive.initialOutput)
+          const initialOutput = canTailLog && hasTruncatedPreview
+            ? undefined
+            : directive.initialOutput
+          this.v1BackgroundTasks.set(directive.taskId, {
+            jobKey,
+            kind: directive.kind,
+            isDaemon,
+            ...(directive.logFilePath === undefined ? {} : { logFilePath: directive.logFilePath }),
+          })
+          this.jobBridge.syncEvent({
+            type: 'started',
+            key: jobKey,
+            kind: directive.kind,
+            id: directive.taskId,
+            label: directive.label,
+            ...(directive.cwd === undefined ? {} : { cwd: directive.cwd }),
+            cancellable: true,
+            ...(initialOutput === undefined ? {} : { initialOutput }),
+          }, () => this.cancelV1BackgroundTask(directive.taskId))
+          if (directive.logFilePath !== undefined) {
+            this.logTailer.start(
+              jobKey,
+              directive.logFilePath,
+              (chunk) => {
+                this.jobBridge.syncEvent({
+                  type: 'output',
+                  key: jobKey,
+                  text: chunk,
+                  channel: directive.kind === 'terminal' ? 'stdout' : 'log',
+                })
+              },
+              initialOutput === undefined ? 0 : { dedupePrefix: initialOutput },
+            )
+          }
+          break
+        }
+        case 'updated': {
+          const tracked = this.v1BackgroundTasks.get(directive.taskId)
+          if (tracked === undefined) break
+          if (directive.label !== undefined || directive.progress !== undefined) {
+            this.jobBridge.syncEvent({
+              type: 'updated',
+              key: tracked.jobKey,
+              ...(directive.label === undefined ? {} : { label: directive.label }),
+              ...(directive.progress === undefined ? {} : { progress: directive.progress }),
+            })
+          }
+          if (directive.output !== undefined && directive.output !== '') {
+            this.jobBridge.syncEvent({
+              type: 'output',
+              key: tracked.jobKey,
+              text: directive.output,
+              channel: tracked.kind === 'terminal' ? 'stdout' : 'log',
+            })
+          }
+          break
+        }
+        case 'settled': {
+          const tracked = this.v1BackgroundTasks.get(directive.taskId)
+          if (tracked === undefined) break
+          this.v1BackgroundTasks.delete(directive.taskId)
+          this.logTailer.stop(tracked.jobKey)
+          this.jobBridge.syncEvent({
+            type: 'settled',
+            key: tracked.jobKey,
+            status: directive.status,
+            ...(directive.detail === undefined ? {} : { detail: directive.detail }),
+          })
+          break
+        }
+        case 'reconcile_active': {
+          const active = new Set(directive.activeTaskIds)
+          for (const [taskId, tracked] of [...this.v1BackgroundTasks.entries()]) {
+            if (active.has(taskId)) continue
+            this.v1BackgroundTasks.delete(taskId)
+            this.logTailer.stop(tracked.jobKey)
+            this.jobBridge.syncEvent({
+              type: 'settled',
+              key: tracked.jobKey,
+              status: 'completed',
+              detail: 'finished',
+            })
+          }
+          break
+        }
+      }
+    }
+  }
+
+  private cancelV1BackgroundTask(taskId: string): Promise<void> | void {
+    const tracked = this.v1BackgroundTasks.get(taskId)
+    if (tracked === undefined) return
+    if (this.promptOpen && !this.cancelled && !this.disposed) {
+      throw new Error(
+        `${this.backend.label} (ACP v1) cannot stop an individual background task mid-turn without cancelling the turn. Stop the turn or ask the agent to cancel it via manage_task.`,
+      )
+    }
+    this.logTailer.stop(tracked.jobKey)
+    this.v1BackgroundTasks.delete(taskId)
+    // ACP v1 offers no per-task kill RPC: when idle between turns (e.g. a
+    // lingering IsDaemon dev server), shutting down the CLI process terminates
+    // the entire session's background process tree (settling all live v1 jobs)
+    // while preserving the persisted `acpSessionId` for transparent `session/load`.
+    return this.shutdownClient()
+  }
+
+  private async flushAndSettleV1NonDaemonTasks(): Promise<void> {
+    if (this.v1BackgroundTasks.size === 0 || this.client?.protocolVersion === 2) return
+    const nonDaemons = [...this.v1BackgroundTasks.entries()].filter(([, entry]) => !entry.isDaemon)
+    if (nonDaemons.length === 0) return
+    await Promise.allSettled(nonDaemons.map(([, entry]) => this.logTailer.flush(entry.jobKey)))
+    for (const [taskId, entry] of nonDaemons) {
+      if (!this.v1BackgroundTasks.has(taskId)) continue
+      this.v1BackgroundTasks.delete(taskId)
+      this.logTailer.stop(entry.jobKey)
+      this.jobBridge.syncEvent({
+        type: 'settled',
+        key: entry.jobKey,
+        status: 'completed',
+      })
+    }
+  }
+
+  private settleAllV1Tasks(status: 'killed' | 'failed', detail: string): void {
+    if (this.v1BackgroundTasks.size === 0) return
+    for (const [taskId, entry] of [...this.v1BackgroundTasks.entries()]) {
+      this.v1BackgroundTasks.delete(taskId)
+      this.logTailer.stop(entry.jobKey)
+      this.jobBridge.syncEvent({
+        type: 'settled',
+        key: entry.jobKey,
+        status,
+        detail,
+      })
+    }
+  }
+
   /**
    * Recycle the CLI shortly after a cancelled prompt ONLY when the resolved
    * dialect declares the post-cancel wedge quirk (e.g. `codex-acp`).
@@ -1696,29 +2057,6 @@ function toTokenUsage(event: Extract<AcpEvent, { type: 'usage' }>): TokenUsage |
     outputTokens,
     ...event.totalTokens === undefined ? {} : { totalTokens: event.totalTokens },
   }
-}
-
-function parsePlanEntries(raw: readonly unknown[]): readonly BindingPlanStep[] {
-  const steps: BindingPlanStep[] = []
-  for (const item of raw) {
-    if (typeof item !== 'object' || item === null) continue
-    const rec = item as Record<string, unknown>
-    const content = typeof rec['content'] === 'string'
-      ? rec['content'].trim()
-      : typeof rec['title'] === 'string'
-        ? rec['title'].trim()
-        : ''
-    if (content === '') continue
-    const status = typeof rec['status'] === 'string' ? rec['status'] : undefined
-    const priority = typeof rec['priority'] === 'string' ? rec['priority'] : undefined
-    steps.push({
-      content,
-      ...(status === undefined ? {} : { status }),
-      ...(priority === undefined ? {} : { priority }),
-    })
-    if (steps.length >= 24) break
-  }
-  return steps
 }
 
 function errorMessage(error: unknown): string {

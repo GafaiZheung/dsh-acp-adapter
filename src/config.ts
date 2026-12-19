@@ -77,6 +77,8 @@ export interface BridgeConfig {
   backends?: MaybeVolatile<Readonly<Record<string, BackendConfig>> | undefined>
   /** Register one agent preset per runnable backend (default true). */
   registerPresets?: MaybeVolatile<boolean | undefined>
+  /** Register active ACP backend slash commands (e.g. /grill-me) into that session's "/" menu without colliding with DSH built-ins (default true). */
+  registerBackendCommands?: MaybeVolatile<boolean | undefined>
   /** Sidebar icon placement: `leading` (before title when idle) or `trailing` (after timestamp). */
   sidebarIconPlacement?: MaybeVolatile<SidebarIconPlacement | 'auto' | undefined>
   /** Allow one-shot non-interactive login shell PATH probing if well-known directories miss the CLI. */
@@ -125,6 +127,8 @@ export const Config = z.object({
     docsUrl: z.string().description('Official backend documentation URL.'),
   })).default({}).volatile().description('ACP backend overrides (when includeBuiltins is true) or full backend definitions keyed by id.'),
   registerPresets: z.boolean().default(true).volatile().description('Register one ACP identity preset per enabled backend.'),
+  registerBackendCommands: z.boolean().default(true).volatile()
+    .description('Register active ACP backend slash commands (such as /grill-me) into that session\'s "/" menu without conflicting with DSH built-in commands.'),
   sidebarIconPlacement: z.union(['leading', 'trailing', 'auto'] as const).default('trailing').volatile()
     .description('Sidebar session row icon placement: leading (before title when idle) or trailing (after time).'),
   shellPathProbe: z.boolean().default(false).volatile()
@@ -170,6 +174,7 @@ export interface ResolvedConfig {
   readonly includeBuiltins: boolean
   readonly backends: readonly ResolvedBackend[]
   readonly registerPresets: boolean
+  readonly registerBackendCommands: boolean
   readonly sidebarIconPlacement: SidebarIconPlacement
   readonly shellPathProbe: boolean
   readonly systemProxyFallback: boolean
@@ -309,6 +314,7 @@ export function resolveConfig(config: BridgeConfig | undefined): ResolvedConfig 
     includeBuiltins,
     backends,
     registerPresets: unwrapVolatile(config?.registerPresets) !== false,
+    registerBackendCommands: unwrapVolatile(config?.registerBackendCommands) !== false,
     sidebarIconPlacement,
     shellPathProbe: unwrapVolatile(config?.shellPathProbe) === true,
     systemProxyFallback: unwrapVolatile(config?.systemProxyFallback) !== false,

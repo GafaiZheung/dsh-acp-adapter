@@ -7,7 +7,7 @@
  * to a token-styled native `<details>` popover in minimal environments without
  * host primitives. Completely hidden on non-ACP sessions.
  */
-import type { ComposerActionKind, ComposerSessionState, ComposerSettings } from '../../composer-contract'
+import type { ComposerActionKind, ComposerChange, ComposerSessionState, ComposerSettings } from '../../composer-contract'
 import type { DshMenuEntry, DshStateDotState, DshUiPrimitives } from '../host-compat/ui-primitives'
 import type { SlotProps } from '../index'
 import type { DockReactLike } from './status-dock'
@@ -21,6 +21,7 @@ export interface HeaderStoreLike {
     readonly sessionState?: ComposerSessionState
   }
   load(fresh?: boolean): Promise<unknown>
+  select?(change: ComposerChange): Promise<unknown>
   runAction(action: ComposerActionKind): Promise<unknown>
   copyDiagnostics(): Promise<string>
 }
@@ -88,7 +89,37 @@ export function createHeaderPill(
     ].filter(Boolean).join(' · ')
     const tooltipLabel = `${snap.route.label} · ${phaseLabel}`
 
+    const extraOptions = (snap.settings?.extraOptions ?? []).filter(opt => opt.options.length > 0 && opt.mutable !== false)
+    const optionLocked = paused || (session?.turnPhase !== undefined && session.turnPhase !== 'idle')
+    const extraActionMap = new Map<string, { readonly configId: string; readonly value: string }>()
+    let extraIdx = 0
+    const extraMenuEntries: DshMenuEntry[] = []
+    for (const opt of extraOptions) {
+      extraMenuEntries.push({ type: 'separator', id: `sep-extra-${opt.id}` })
+      const currentChoice = opt.options.find(c => c.value === opt.currentValue)
+      extraMenuEntries.push({
+        type: 'label',
+        id: `label-extra-${opt.id}`,
+        text: `${opt.name}: ${currentChoice?.name ?? opt.currentValue}`,
+      })
+      for (const choice of opt.options) {
+        const entryId = `extra-${String(extraIdx++)}`
+        extraActionMap.set(entryId, { configId: opt.id, value: choice.value })
+        const selected = choice.value === opt.currentValue
+        extraMenuEntries.push({
+          id: entryId,
+          label: selected ? `✓ ${choice.name}` : choice.name,
+          ...(optionLocked || selected ? { disabled: true } : {}),
+        })
+      }
+    }
+
     const runMenuAction = (id: string): void => {
+      const extraTarget = extraActionMap.get(id)
+      if (extraTarget !== undefined) {
+        void store.select?.({ category: 'extra', configId: extraTarget.configId, value: extraTarget.value })
+        return
+      }
       switch (id) {
         case 'resume':
         case 'pause':
@@ -116,6 +147,7 @@ export function createHeaderPill(
 
       const items: DshMenuEntry[] = [
         { type: 'label', id: 'status', text: statusMeta },
+        ...extraMenuEntries,
         { type: 'separator', id: 'sep-status' },
         paused
           ? { id: 'resume', label: tr('acpActionResume', 'Resume'), icon: iconOf(primitives.IconPlayOutlineRegular) }
@@ -186,6 +218,22 @@ export function createHeaderPill(
       ),
       h('div', { className: 'acp-header-menu', role: 'menu' },
         h('div', { className: 'acp-header-menu-meta' }, statusMeta),
+        ...extraOptions.flatMap(opt => [
+          h('div', { key: `meta-${opt.id}`, className: 'acp-header-menu-meta' }, opt.name),
+          ...opt.options.map(choice => {
+            const selected = choice.value === opt.currentValue
+            return h('button', {
+              key: `extra-${opt.id}-${choice.value}`,
+              type: 'button',
+              role: 'menuitem',
+              className: 'acp-header-menu-item',
+              disabled: optionLocked || selected,
+              onClick: closeOnClick(() => {
+                void store.select?.({ category: 'extra', configId: opt.id, value: choice.value })
+              }),
+            }, selected ? `✓ ${choice.name}` : choice.name)
+          }),
+        ]),
         paused
           ? h('button', { key: 'resume', type: 'button', role: 'menuitem', className: 'acp-header-menu-item', onClick: closeOnClick(() => runMenuAction('resume')) }, tr('acpActionResume', 'Resume'))
           : h('button', { key: 'pause', type: 'button', role: 'menuitem', className: 'acp-header-menu-item', onClick: closeOnClick(() => runMenuAction('pause')) }, tr('acpActionPause', 'Pause')),
