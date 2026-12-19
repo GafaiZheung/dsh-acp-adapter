@@ -88,6 +88,36 @@ describe('AcpEventQueue', () => {
     await expect(queue.next()).rejects.toMatchObject({ code: 'ACP_CLOSED' })
   })
 
+  it('rejects already-waiting readers with ACP_CLOSED and lowers high watermark when close() is called', async () => {
+    const emptyQueue = new AcpEventQueue()
+    const signal = new AbortController().signal
+    const waiting1 = emptyQueue.next(signal)
+    const waiting2 = emptyQueue.next()
+    emptyQueue.close()
+    await expect(waiting1).rejects.toMatchObject({ code: 'ACP_CLOSED' })
+    await expect(waiting2).rejects.toMatchObject({ code: 'ACP_CLOSED' })
+
+    // Partial buffered tail: first waiting reader gets buffered item, second gets ACP_CLOSED.
+    const partialQueue = new AcpEventQueue()
+    partialQueue.push({ type: 'text', text: 'tail' })
+    const r1 = partialQueue.next()
+    const r2 = partialQueue.next()
+    partialQueue.close()
+    await expect(r1).resolves.toEqual({ type: 'text', text: 'tail' })
+    await expect(r2).rejects.toMatchObject({ code: 'ACP_CLOSED' })
+
+    // High-watermark backpressure is always released on close() even if unread items remain.
+    const high = vi.fn()
+    const low = vi.fn()
+    const fullQueue = new AcpEventQueue({ maxItems: 2, lowWatermark: 0, onHighWatermark: high, onLowWatermark: low })
+    fullQueue.push({ type: 'text', text: 'a' })
+    fullQueue.push({ type: 'thought', text: 'b' })
+    expect(high).toHaveBeenCalledTimes(1)
+    expect(low).not.toHaveBeenCalled()
+    fullQueue.close()
+    expect(low).toHaveBeenCalledTimes(1)
+  })
+
   it('delivers an event pushed after a reader is already waiting', async () => {
     const queue = new AcpEventQueue()
     const pending = queue.next()

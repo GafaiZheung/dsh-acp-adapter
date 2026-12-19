@@ -465,9 +465,15 @@ export class AcpComposerService extends TypertRemoteService {
     const binding = await this.bridge.bindingForCommand(agent)
     switch (action) {
       case 'restart':
+        if (binding.promptOpen) {
+          agent.cancel({ kind: 'user' }, { keepInbox: true })
+        }
         await binding.restart(false)
         return { ok: true, message: `${binding.backend.label} restarted`, state: this.snapshotOf(agent, backend) }
       case 'restart_fresh':
+        if (binding.promptOpen) {
+          agent.cancel({ kind: 'user' }, { keepInbox: true })
+        }
         await binding.restart(true)
         return { ok: true, message: `${binding.backend.label} restarted with fresh context`, state: this.snapshotOf(agent, backend) }
       case 'pause':

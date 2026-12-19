@@ -589,6 +589,7 @@ export class AcpSessionBinding {
       yield { type: 'finish', reason: { kind: 'error', failure: { code: 'ACP_NO_BINDING', message: 'No active ACP prompt' } } }
       return
     }
+    const readSignal = this.pumpSignal === undefined ? signal : AbortSignal.any([signal, this.pumpSignal])
     let index = 0
     let open: {
       index: number
@@ -618,10 +619,10 @@ export class AcpSessionBinding {
       while (true) {
         let event: AcpEvent
         try {
-          event = await queue.next(signal)
+          event = await queue.next(readSignal)
         } catch (error) {
           for (const closed of closeOpen()) yield closed
-          if (signal.aborted || isAbortError(error)) {
+          if (readSignal.aborted || isAbortError(error)) {
             yield { type: 'finish', reason: { kind: 'aborted', failure: { code: 'ABORTED', message: 'ACP prompt cancelled' } } }
             return
           }
@@ -705,9 +706,19 @@ export class AcpSessionBinding {
                 },
               }
               emitted += 1
-              currentTool = emitted < 16 && queue.peekNextType() === 'tool-start'
-                ? await queue.next(signal) as Extract<AcpEvent, { type: 'tool-start' }>
-                : undefined
+              if (emitted < 16 && !readSignal.aborted && queue.peekNextType() === 'tool-start') {
+                try {
+                  currentTool = await queue.next(readSignal) as Extract<AcpEvent, { type: 'tool-start' }>
+                } catch {
+                  currentTool = undefined
+                }
+              } else {
+                currentTool = undefined
+              }
+            }
+            if (readSignal.aborted) {
+              yield { type: 'finish', reason: { kind: 'aborted', failure: { code: 'ABORTED', message: 'ACP prompt cancelled' } } }
+              return
             }
             yield { type: 'finish', reason: { kind: 'tool-calls' } }
             return
@@ -747,7 +758,7 @@ export class AcpSessionBinding {
     } finally {
       // A step that ended in `tool-calls` keeps the pump/queue alive; anything
       // else means this prompt is fully consumed.
-      if (signal.aborted) this.markPromptSettled()
+      if (readSignal.aborted) this.markPromptSettled()
     }
   }
 
@@ -1612,7 +1623,7 @@ export class AcpSessionBinding {
               this.notifyStateChange()
             }
             if (event.type === 'done' && event.stopReason === 'end_turn') {
-              await this.flushAndSettleV1NonDaemonTasks()
+              await this.flushAndSettleV1NonDaemonTasks(signal)
             }
             queue.push(event)
             if (event.type === 'done') {
@@ -1847,6 +1858,7 @@ export class AcpSessionBinding {
       this.cancelled = true
       this.fsm.markCancelling()
       this.promptAbort?.abort(new Error('ACP permission cancelled by the user'))
+      this.settlePendingTools(new BridgeError('ACP_TOOL_FAILED', 'ACP permission cancelled by the user'))
     }
   }
 
@@ -2020,7 +2032,7 @@ export class AcpSessionBinding {
   private cancelV1BackgroundTask(taskId: string): Promise<void> | void {
     const tracked = this.v1BackgroundTasks.get(taskId)
     if (tracked === undefined) return
-    if (this.promptOpen && !this.cancelled && !this.disposed) {
+    if (this.promptOpen && !this.cancelled && !this.disposed && this.closingClient === undefined) {
       throw new Error(
         `${this.backend.label} (ACP v1) cannot stop an individual background task mid-turn without cancelling the turn. Stop the turn or ask the agent to cancel it via manage_task.`,
       )
@@ -2034,11 +2046,13 @@ export class AcpSessionBinding {
     return this.shutdownClient()
   }
 
-  private async flushAndSettleV1NonDaemonTasks(): Promise<void> {
+  private async flushAndSettleV1NonDaemonTasks(signal?: AbortSignal): Promise<void> {
     if (this.v1BackgroundTasks.size === 0 || this.client?.protocolVersion === 2) return
     const nonDaemons = [...this.v1BackgroundTasks.entries()].filter(([, entry]) => !entry.isDaemon)
     if (nonDaemons.length === 0) return
-    await Promise.allSettled(nonDaemons.map(([, entry]) => this.logTailer.flush(entry.jobKey)))
+    await Promise.allSettled(
+      nonDaemons.map(([, entry]) => this.logTailer.flush(entry.jobKey, signal === undefined ? undefined : { signal })),
+    )
     for (const [taskId, entry] of nonDaemons) {
       if (!this.v1BackgroundTasks.has(taskId)) continue
       this.v1BackgroundTasks.delete(taskId)

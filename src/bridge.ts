@@ -1155,6 +1155,9 @@ export class AcpBridgeService implements AdapterBridge {
   async onSessionArchived(request: { sessionId: SessionId }): Promise<void> {
     const binding = this.bindings.get(String(request.sessionId))
     if (binding === undefined) return
+    if (binding.promptOpen) {
+      this.agentForSession(request.sessionId)?.cancel({ kind: 'user' }, { keepInbox: true })
+    }
     await binding.shutdownClient()
   }
 

@@ -78,7 +78,7 @@ Host 入口 [`src/index.ts`](../src/index.ts) 声明 `inject = ['llm', 'tools', 
 
 - **`bridge/session-fsm.ts`**：独立维护连接状态机（`idle`、`connecting`、`ready`、`closing`、`error`）与回合状态机（`idle`、`running`、`cancelling`、`paused`），通过代次守卫防止旧进程回收回调污染新回合。
 - **`bridge/diagnostics.ts`**：按会话记录有界脱敏诊断环，供 `/acp-doctor` 与 `AcpHeaderPill` 展示或复制。
-- **`bindings.ts`、`bridge.ts` 与 `jobs.ts`**：管理会话绑定、懒启动、并发上限（`maxConcurrentSessions`）、等待审批/提问或活跃进行中工具调用期间暂停计时的无更新超时、空闲静默回收（后台任务运行期间暂停）、会话作用域 `ctx.jobs` 镜像与有限时间取消兜底、归档清理、重启后选项重放与标题同步（`session_info_update.title` → `session/list` 回退 → `session/set_title` 回写）。
+- **`bindings.ts`、`bridge.ts` 与 `jobs.ts`**：管理会话绑定、懒启动、并发上限（`maxConcurrentSessions`）、等待审批/提问期间暂停计时且在活跃工具调用期间受 `openToolTimeoutMs` 兜底上限保护的无更新超时、空闲静默回收（后台任务运行期间暂停）、会话作用域 `ctx.jobs` 镜像与有限时间取消兜底、`end_turn` 时按文件大小快照有界冲刷 ACP v1 任务日志、归档清理、重启后选项重放与标题同步（`session_info_update.title` → `session/list` 回退 → `session/set_title` 回写）。
 - **`worktree.ts`**：纯文件系统检查 linked Git worktree，在不引入实验性 Forge 包的前提下只读解析 DSH/Forge worktree 投影；通过只读 `workingDirectory.get()` 挂载并在 `working-directory/access`（`ensure`）上保留缺失工作树目录，使 DSH Forge 能够展示恢复/继续卡片；在下一回合前同步 DSH Forge worktree 切换与恢复，并在后端声明 `additionalDirectories` 能力时传入共享 Git common dir。
 
 ### 4. 共享纯逻辑与 Web 客户端（`src/shared/`、`src/client/`）

@@ -125,6 +125,41 @@ describe('TaskLogTailer allowlist and symlink security', () => {
     expect(joined).not.toContain('\uFFFD')
     expect(joined).not.toContain('YOU MUST')
   })
+
+  it('bounds flush() to the file size snapshot at flush start even while a background writer keeps appending', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'acp-tailer-cont-'))
+    tempDirsToRemove.push(root)
+    const tasksDir = join(root, '.system_generated', 'tasks')
+    await mkdir(tasksDir, { recursive: true })
+    const logPath = join(tasksDir, 'task-cont.log')
+    await writeFile(logPath, 'snapshot-head\n', 'utf8')
+
+    const chunks: string[] = []
+    const tailer = new TaskLogTailer({ pollIntervalMs: 500, maxBytesPerTick: 64, maxTotalBytes: 2 * 1024 * 1024 })
+    expect(tailer.start('job-cont', logPath, c => chunks.push(c))).toBe(true)
+
+    let keepWriting = true
+    const writerTask = (async () => {
+      let idx = 0
+      while (keepWriting) {
+        await appendFile(logPath, `live-chunk-${String(idx++)}-${'x'.repeat(256)}\n`, 'utf8')
+        await new Promise(resolve => setTimeout(resolve, 4))
+      }
+    })()
+
+    try {
+      await new Promise(resolve => setTimeout(resolve, 30))
+      const flushStarted = Date.now()
+      await tailer.flush('job-cont')
+      const flushElapsed = Date.now() - flushStarted
+      expect(flushElapsed).toBeLessThan(600)
+      expect(chunks.join('')).toContain('snapshot-head\n')
+    } finally {
+      keepWriting = false
+      tailer.stopAll()
+      await writerTask.catch(() => {})
+    }
+  })
 })
 
 describe('Antigravity update_steps, ACP v1 background tasks, and extra configOptions', () => {
@@ -540,5 +575,214 @@ describe('Antigravity update_steps, ACP v1 background tasks, and extra configOpt
     expect(wtCached.paused).toBe(true)
     expect(wtCached.model?.currentValue).toBe('gemini-pro-orchestrator')
     expect(wtCached.mode?.currentValue).toBe('default')
+  })
+
+  it('unblocks consume() on mid-turn restart, cancels agent turn via composer/command, and allows host teardown job cancellation', async () => {
+    const spawner = createRecordingSpawner()
+    const jobs = createFakeJobsRegistry()
+    const fake = createFakeAgent({ sessionId: 'sess_midturn_restart', provider: 'acp', model: 'antigravity', cwd: '/tmp' })
+    const cancelSpy = vi.fn()
+    ;(fake.agent as unknown as { cancel: typeof cancelSpy }).cancel = cancelSpy
+
+    const acpBackend = makeBackend({
+      id: 'antigravity',
+      label: 'Antigravity',
+      command: process.execPath,
+      args: [FAKE_ACP_PATH],
+      cancelGraceMs: 120,
+      env: {
+        FAKE_ACP_MODE: 'default',
+        FAKE_AGY_DAEMON: '1',
+        FAKE_AGY_HOLD_MS: '800',
+      },
+    })
+
+    const binding = new AcpSessionBinding({
+      sessionId: fake.sessionId as never,
+      agent: fake.agent,
+      backend: acpBackend,
+      cwd: '/tmp',
+      spawner,
+      storage: memoryStore(),
+      approval: undefined,
+      jobs,
+      experimentalAcpV2: false,
+      logger: silentLogger,
+      liveClientCount: () => 0,
+      maxConcurrentSessions: 4,
+      onClientStateChange: () => {},
+    })
+    bindingsToDispose.push(binding)
+
+    // 1. Mid-turn host teardown (`owner disposed`) on ACP v1 background job settles cleanly without throwing.
+    const ac1 = new AbortController()
+    await binding.ensurePrompt('/scenario agy-steps-and-bg-task', ac1.signal)
+    for (let step = 0; step < 3; step += 1) {
+      for await (const chunk of binding.consume(ac1.signal)) {
+        if (chunk.type === 'finish') break
+      }
+      if (jobs.jobs.length > 0 && binding.promptOpen) {
+        expect(() => jobs.jobs[0]!.hooks.cancel('user stop')).toThrow(/cannot stop an individual background task mid-turn/i)
+        expect(() => jobs.jobs[0]!.hooks.cancel('owner disposed')).not.toThrow()
+        await expect(jobs.jobs[0]!.hooks.done).resolves.toEqual({ status: 'killed', detail: 'owner disposed' })
+        break
+      }
+    }
+    await binding.restart(false)
+
+    // 2. Mid-turn `acpComposer.action('restart')` while `binding.consume(outerSignal)` is blocked on a wedged turn
+    //    (even when outerSignal itself is NOT aborted by the test stub) cancels `agent` and unblocks `consume()`!
+    const outerAc = new AbortController()
+    await binding.ensurePrompt('/scenario cancel-hang-kill', outerAc.signal)
+    const consumedPromise = (async () => {
+      const chunks = []
+      for await (const chunk of binding.consume(outerAc.signal)) {
+        chunks.push(chunk)
+      }
+      return chunks
+    })()
+
+    // Wait briefly so `consume()` is parked inside `queue.next(...)`.
+    await new Promise(resolve => setTimeout(resolve, 60))
+    expect(binding.promptOpen).toBe(true)
+
+    const composer = new AcpComposerService(
+      new Context(),
+      {
+        bindingForCommand: async () => binding,
+        bindingFor: () => binding,
+        listBackends: () => [acpBackend],
+        backendForModel: () => acpBackend,
+        cacheStore: new AcpCacheStore(undefined, silentLogger),
+        catalogCacheTtlMs: 60_000,
+        readinessFingerprint: () => 'fp',
+      } as never,
+    )
+    const restartResult = await composer.action(fake.agent, 'antigravity', 'restart', new AbortController().signal)
+    expect(restartResult.ok).toBe(true)
+    expect(cancelSpy).toHaveBeenCalledWith({ kind: 'user' }, { keepInbox: true })
+
+    const consumedChunks = await consumedPromise
+    expect(consumedChunks.at(-1)).toMatchObject({
+      type: 'finish',
+      reason: { kind: 'aborted' },
+    })
+    expect(binding.promptOpen).toBe(false)
+
+    // 3. `/acp-restart --fresh` mid-turn also calls `agent.cancel({ kind: 'user' }, { keepInbox: true })` and unblocks `consume()`.
+    cancelSpy.mockClear()
+    const registeredCommands = new Map<string, (inv: unknown) => Promise<{ kind: string; text: string }>>()
+    const cmdCtx = {
+      get: (name: string) => {
+        if (name === 'commands') {
+          return {
+            register: (def: { name: string; handler: (inv: unknown) => Promise<{ kind: string; text: string }> }) => {
+              registeredCommands.set(def.name, def.handler)
+              return () => { registeredCommands.delete(def.name) }
+            },
+          }
+        }
+        return undefined
+      },
+      effect: (fn: () => () => void) => fn(),
+    }
+    registerAcpCommands(cmdCtx as never, {
+      bindingForCommand: async () => binding,
+      bindingFor: () => binding,
+    } as never)
+
+    const outerAc2 = new AbortController()
+    await binding.ensurePrompt('/scenario cancel-hang-kill', outerAc2.signal)
+    const consumedPromise2 = (async () => {
+      const chunks = []
+      for await (const chunk of binding.consume(outerAc2.signal)) {
+        chunks.push(chunk)
+      }
+      return chunks
+    })()
+    await new Promise(resolve => setTimeout(resolve, 60))
+    const cmdRes = await registeredCommands.get('acp-restart')!({
+      agent: fake.agent,
+      rawInput: '--fresh',
+      attachments: [],
+      signal: new AbortController().signal,
+    })
+    expect(cmdRes.kind).toBe('success')
+    expect(cancelSpy).toHaveBeenCalledWith({ kind: 'user' }, { keepInbox: true })
+    const consumedChunks2 = await consumedPromise2
+    expect(consumedChunks2.at(-1)).toMatchObject({
+      type: 'finish',
+      reason: { kind: 'aborted' },
+    })
+  })
+
+  it('unblocks consume() and rejects pending completeTool() immediately when a permission prompt is cancelled', async () => {
+    const spawner = createRecordingSpawner()
+    const fake = createFakeAgent({ sessionId: 'sess_perm_cancel', provider: 'acp', model: 'antigravity', cwd: '/tmp' })
+    const acpBackend = makeBackend({
+      id: 'antigravity',
+      label: 'Antigravity',
+      command: process.execPath,
+      args: [FAKE_ACP_PATH],
+      cancelGraceMs: 120,
+    })
+    const binding = new AcpSessionBinding({
+      sessionId: fake.sessionId as never,
+      agent: fake.agent,
+      backend: acpBackend,
+      cwd: '/tmp',
+      spawner,
+      storage: memoryStore(),
+      approval: {
+        request: async () => 'cancelled' as never,
+      },
+      experimentalAcpV2: false,
+      logger: silentLogger,
+      liveClientCount: () => 0,
+      maxConcurrentSessions: 4,
+      onClientStateChange: () => {},
+    })
+    bindingsToDispose.push(binding)
+
+    // 1. Permission arrives before any tool-start (`perm-before-tool`), while `consume()` is parked in `queue.next(outerSignal)`.
+    const outerAc1 = new AbortController()
+    await binding.ensurePrompt('/scenario perm-before-tool', outerAc1.signal)
+    const chunks1 = []
+    for await (const chunk of binding.consume(outerAc1.signal)) {
+      chunks1.push(chunk)
+    }
+    expect(chunks1.at(-1)).toMatchObject({
+      type: 'finish',
+      reason: { kind: 'aborted' },
+    })
+    expect(binding.promptOpen).toBe(false)
+
+    // 2. Permission arrives after `tool-start` while `completeTool()` is awaiting the tool outcome (`cancel-with-pending-perm`).
+    const outerAc2 = new AbortController()
+    await binding.ensurePrompt('/scenario cancel-with-pending-perm', outerAc2.signal)
+    let toolCallId: string | undefined
+    for await (const chunk of binding.consume(outerAc2.signal)) {
+      if (chunk.type === 'block-end' && chunk.block.type === 'tool-call') {
+        toolCallId = String(chunk.block.id)
+      }
+    }
+    expect(toolCallId).toBe('call_cancel')
+    await expect(
+      binding.completeTool({
+        agent: fake.agent,
+        callId: toolCallId!,
+        args: { title: 'Cancel me' },
+        exec: fakeToolExec(fake.agent, { callId: toolCallId! }) as never,
+      }),
+    ).rejects.toThrow(/cancelled|settled/i)
+    // Subsequent step `consume()` also yields finish(aborted) rather than hanging.
+    const chunks2 = []
+    for await (const chunk of binding.consume(outerAc2.signal)) {
+      chunks2.push(chunk)
+    }
+    expect(chunks2.at(-1)).toMatchObject({
+      type: 'finish',
+      reason: { kind: 'aborted' },
+    })
   })
 })

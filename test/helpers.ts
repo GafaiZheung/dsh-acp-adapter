@@ -64,6 +64,7 @@ export interface TestClientOptions {
   readonly spawner?: AcpProcessSpawner
   readonly startupTimeoutMs?: number
   readonly promptTimeoutMs?: number
+  readonly openToolTimeoutMs?: number
   readonly cancelGraceMs?: number
   readonly askQuestion?: import('../src/acp/client').CreateAcpClientOptions['askQuestion']
   readonly onSessionTitle?: import('../src/acp/client').CreateAcpClientOptions['onSessionTitle']
@@ -92,6 +93,7 @@ export function createTestClient(options: TestClientOptions = {}): TestClient {
       ...options.env === undefined ? {} : { env: options.env },
       startupTimeoutMs: options.startupTimeoutMs ?? 8_000,
       promptTimeoutMs: options.promptTimeoutMs ?? 8_000,
+      ...options.openToolTimeoutMs === undefined ? {} : { openToolTimeoutMs: options.openToolTimeoutMs },
       cancelGraceMs: options.cancelGraceMs ?? 1_000,
       eofExitGraceMs: 700,
       terminateWaitMs: 2_500,

@@ -792,6 +792,27 @@ const scenarios = {
     h.finish('end_turn')
   },
 
+  async 'wedged-open-tool'(h) {
+    h.toolCall('wedged_1', 'Hung tool', { kind: 'execute', rawInput: { command: 'sleep 9999' } })
+    for (let index = 0; index < 600; index += 1) {
+      if (isCancelled()) {
+        h.marker('wedged-tool-cancel-ignored')
+        await delay(60_000)
+        return
+      }
+      await delay(50)
+    }
+    h.finish('end_turn')
+  },
+
+  async 'open-tool-then-silence'(h) {
+    h.toolCall('ok_1', 'Bounded tool', { kind: 'execute', rawInput: { command: 'echo ok' } })
+    await h.delay(220)
+    h.toolUpdate('ok_1', 'completed', { content: toolContentText('ok') })
+    await h.waitCancelled()
+    h.finish('cancelled')
+  },
+
   async 'v2-bg-terminal'(h) {
     const tid = 'term_bg_1'
     state.bgTerminals.set(tid, { running: true })

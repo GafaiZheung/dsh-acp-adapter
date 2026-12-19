@@ -225,7 +225,7 @@ export class AcpBackgroundJobBridge {
   private requestCancel(record: LiveJobRecord, reason?: string): void {
     if (record.settled || record.cancelRequested) return
     if (!record.cancellable || record.onCancel === undefined) {
-      if (record.onCancel !== undefined) {
+      if (record.onCancel !== undefined && !isHostTeardownCancelReason(reason)) {
         // Allow a synchronous refusal (e.g. ACP v1 cannot kill a single
         // background task mid-turn) to propagate without mutating job state.
         record.onCancel()
@@ -240,6 +240,13 @@ export class AcpBackgroundJobBridge {
     try {
       pending = cancelTask()
     } catch (error) {
+      if (isHostTeardownCancelReason(reason)) {
+        this.logger.debug?.(`ACP: settling background job ${record.key} during host teardown (${String(reason)}): ${errorMessage(error)}`)
+        record.cancelRequested = true
+        record.cancelReason = reason
+        this.settleRecord(record, 'killed', reason)
+        return
+      }
       // Synchronous cancel refusal propagates per `@deepseek-ai/dsh-jobs` so
       // the row remains `running` instead of faking a killed outcome.
       throw error
@@ -296,6 +303,11 @@ function formatJobLabel(backendLabel: string, rawLabel: string): string {
   const singleLine = rawLabel.replace(/\s+/gu, ' ').trim()
   const base = singleLine === '' ? backendLabel : `${backendLabel}: ${singleLine}`
   return base.length <= MAX_LABEL_CHARS ? base : `${base.slice(0, MAX_LABEL_CHARS - 1)}…`
+}
+
+function isHostTeardownCancelReason(reason: string | undefined): boolean {
+  if (reason === undefined) return false
+  return /\b(?:dispos\w*|archiv\w*|unload\w*|shutdown|teardown|session\s+closed|controller\s+detach\w*)\b/iu.test(reason)
 }
 
 function errorMessage(error: unknown): string {

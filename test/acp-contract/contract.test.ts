@@ -164,6 +164,54 @@ describe('ACP prompt inactivity', () => {
     expect(closedQuestion).toBe(true)
     expect(events.at(-1)).toMatchObject({ type: 'error', code: 'ACP_TIMEOUT' })
   })
+
+  it('enforces openToolTimeoutMs ceiling when an open tool call wedges and never settles', async () => {
+    const { client, spawner, acpSessionId } = await open(undefined, {
+      promptTimeoutMs: 120,
+      openToolTimeoutMs: 260,
+      cancelGraceMs: 120,
+    })
+    const pid = client.processId!
+    const startedAt = Date.now()
+    const events = await consumePrompt(client, acpSessionId, { text: '/scenario wedged-open-tool' })
+    expect(Date.now() - startedAt).toBeGreaterThanOrEqual(220)
+    expect(events).toContainEqual(expect.objectContaining({
+      type: 'tool-update',
+      callId: 'wedged_1',
+      status: 'failed',
+    }))
+    expect(events.at(-1)).toMatchObject({
+      type: 'error',
+      code: 'ACP_TIMEOUT',
+      message: expect.stringContaining('no updates for 260ms'),
+    })
+    expect(spawner.messages.filter(({ raw }) => raw.method === 'session/cancel')).toHaveLength(1)
+    expect(client.connected).toBe(false)
+    expect(await waitForProcessExit(pid)).toBe(true)
+  })
+
+  it('restores promptTimeoutMs immediately after an open tool call completes', async () => {
+    const { client, acpSessionId } = await open(undefined, {
+      promptTimeoutMs: 120,
+      openToolTimeoutMs: 1_500,
+      cancelGraceMs: 120,
+    })
+    const startedAt = Date.now()
+    const events = await consumePrompt(client, acpSessionId, { text: '/scenario open-tool-then-silence' })
+    const elapsed = Date.now() - startedAt
+    expect(elapsed).toBeGreaterThanOrEqual(300)
+    expect(elapsed).toBeLessThan(1_100)
+    expect(events).toContainEqual(expect.objectContaining({
+      type: 'tool-update',
+      callId: 'ok_1',
+      status: 'completed',
+    }))
+    expect(events.at(-1)).toMatchObject({
+      type: 'error',
+      code: 'ACP_TIMEOUT',
+      message: expect.stringContaining('no updates for 120ms'),
+    })
+  })
 })
 
 describe('T1 text-and-thought', () => {
@@ -828,5 +876,57 @@ describe('Experimental ACP v2 protocol negotiation and background jobs', () => {
       window: 'PT5H',
     })
     expect(client.quotaStatus?.pools[0]?.meters[0]?.resetsAt).toBeUndefined()
+  })
+
+  it('propagates ACP_TIMEOUT, ACP_PROCESS_EXITED, and ACP_PROTOCOL_ERROR cleanly after ACP v2 prompt acceptance', async () => {
+    // 1. ACP v2 prompt timeout when CLI ignores session/cancel and is killed via close().
+    const timeoutSession = await open(
+      { FAKE_ACP_PROTOCOL: '2' },
+      { experimentalAcpV2: true, promptTimeoutMs: 180, cancelGraceMs: 120 },
+    )
+    expect(timeoutSession.client.protocolVersion).toBe(2)
+    const timeoutPid = timeoutSession.client.processId!
+    const timeoutEvents = await consumePrompt(timeoutSession.client, timeoutSession.acpSessionId, {
+      text: '/scenario cancel-hang-kill',
+    })
+    expect(timeoutEvents.at(-1)).toMatchObject({
+      type: 'error',
+      code: 'ACP_TIMEOUT',
+      message: expect.stringContaining('no updates for 180ms'),
+    })
+    expect(timeoutSession.client.connected).toBe(false)
+    expect(await waitForProcessExit(timeoutPid)).toBe(true)
+
+    // 2. ACP v2 unexpected CLI process exit mid-prompt after acceptPromptV2.
+    const crashSession = await open(
+      { FAKE_ACP_PROTOCOL: '2' },
+      { experimentalAcpV2: true },
+    )
+    const crashPid = crashSession.client.processId!
+    const crashEvents = await consumePrompt(crashSession.client, crashSession.acpSessionId, {
+      text: '/scenario crash-mid-prompt',
+    })
+    expect(crashEvents.at(-1)).toMatchObject({
+      type: 'error',
+      code: 'ACP_PROCESS_EXITED',
+    })
+    const crashErr = crashEvents.at(-1) as Extract<AcpEvent, { type: 'error' }>
+    expect(crashErr.message).not.toContain('sk-abcdefghijklmnopqrstuvwxyz012345')
+    expect(await waitForProcessExit(crashPid)).toBe(true)
+
+    // 3. ACP v2 NDJSON framing error mid-prompt after acceptPromptV2.
+    const badJsonSession = await open(
+      { FAKE_ACP_PROTOCOL: '2' },
+      { experimentalAcpV2: true },
+    )
+    const badJsonPid = badJsonSession.client.processId!
+    const badJsonEvents = await consumePrompt(badJsonSession.client, badJsonSession.acpSessionId, {
+      text: '/scenario bad-json',
+    })
+    expect(badJsonEvents.at(-1)).toMatchObject({
+      type: 'error',
+      code: 'ACP_PROTOCOL_ERROR',
+    })
+    expect(await waitForProcessExit(badJsonPid)).toBe(true)
   })
 })

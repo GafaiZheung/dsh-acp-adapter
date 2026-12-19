@@ -342,6 +342,8 @@ export interface BackendSpec {
   readonly sessionSetupTimeoutMs?: number
   /** Maximum time without a session update, excluding waits for user input. Zero disables it. */
   readonly promptTimeoutMs?: number
+  /** Upper inactivity ceiling while one or more mirrored tool calls remain open. Zero disables it. */
+  readonly openToolTimeoutMs?: number
   readonly cancelGraceMs?: number
   readonly resolveTimeoutMs?: number
   readonly closeRpcGraceMs?: number

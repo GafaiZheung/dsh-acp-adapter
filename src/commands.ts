@@ -294,6 +294,9 @@ export function registerAcpCommands(ctx: Context, bridge: AcpBridgeService): voi
   register('acp-restart', 'Restart the ACP CLI process (--fresh resets the ACP context)', control(async ({ agent, rawInput }) => {
     const fresh = rawInput.trim().split(/\s+/u).includes('--fresh')
     const binding = await bridge.bindingForCommand(agent)
+    if (binding.promptOpen) {
+      agent.cancel({ kind: 'user' }, { keepInbox: true })
+    }
     await binding.restart(fresh)
     return fresh
       ? `${binding.backend.label} restarted with a fresh ACP context (selected model and mode preserved)`

@@ -46,7 +46,7 @@ The default [`cordis.patch.yml`](../cordis.patch.yml) sets `includeBuiltins: tru
 | `dialect` | `auto` | Optional dialect override (`auto`, `codex`, `claude-code`, `antigravity`, `opencode`, `generic`). |
 | `startupTimeoutMs` | `20000` (`30000` for OpenCode) | Timeout for ACP `initialize` handshake. |
 | `sessionSetupTimeoutMs` | `20000` (`35000` for Antigravity) | Timeout for `session/new`, `session/resume`, or `session/load`. |
-| `promptTimeoutMs` | `600000` | Inactivity timeout with no session updates during a turn (`0` disables it). Automatically paused while awaiting approvals, questions, or open in-flight tool calls. |
+| `promptTimeoutMs` | `600000` | Inactivity timeout with no session updates during a turn (`0` disables it). Automatically paused while awaiting approvals or questions, and extended to an upper `openToolTimeoutMs` ceiling (default 60 minutes) while mirrored tool calls remain open. |
 | `cancelGraceMs` | `3000` | Grace period after `session/cancel` before recycling the CLI process. |
 | `idleTimeoutMs` | `600000` | Idle process recycle interval; keeps the persisted ACP session ID for later resume. |
 | `resume` | `auto` | `auto` resumes when supported; `never` always starts a new ACP context. |

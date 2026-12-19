@@ -46,7 +46,7 @@
 | `dialect` | `auto` | 可选方言覆盖（`auto`、`codex`、`claude-code`、`antigravity`、`opencode`、`generic`）。 |
 | `startupTimeoutMs` | `20000`（OpenCode 为 `30000`） | ACP `initialize` 握手超时（毫秒）。 |
 | `sessionSetupTimeoutMs` | `20000`（Antigravity 为 `35000`） | `session/new`、`session/resume` 或 `session/load` 超时（毫秒）。 |
-| `promptTimeoutMs` | `600000` | 回合内连续无会话更新的超时时限（`0` 关闭）；等待审批、提问或存在运行中的未结束工具调用期间自动暂停计时。 |
+| `promptTimeoutMs` | `600000` | 回合内连续无会话更新的超时时限（`0` 关闭）；等待审批与提问期间自动暂停计时，存在未结束的镜像工具调用期间自动放宽至兜底上限 `openToolTimeoutMs`（默认 60 分钟）。 |
 | `cancelGraceMs` | `3000` | 发送 `session/cancel` 后回收 CLI 进程前的宽限时间（毫秒）。 |
 | `idleTimeoutMs` | `600000` | 空闲 CLI 进程回收间隔；保留持久化 ACP session ID 以便后续恢复。 |
 | `resume` | `auto` | `auto` 按后端能力恢复；`never` 每次开启全新 ACP 上下文。 |

@@ -205,6 +205,12 @@ export class AcpEventQueue {
     if (this.ended) return
     this.ended = true
     this.flushWaiters()
+    if (this.waiters.length > 0) {
+      const closedError = new AcpError('ACP_CLOSED', `${this.label} event stream ended`)
+      const waiters = this.waiters.splice(0)
+      for (const waiter of waiters) waiter.reject(closedError)
+    }
+    this.lowerHigh()
   }
 
   /** Terminal failure: discard buffered data and reject waiting/future reads. */

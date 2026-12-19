@@ -71,6 +71,7 @@ export interface AcpTimeoutBudget {
   startupTimeoutMs: number
   sessionSetupTimeoutMs: number
   promptTimeoutMs: number
+  openToolTimeoutMs: number
   cancelGraceMs: number
   closeRpcGraceMs: number
   eofExitGraceMs: number
@@ -83,6 +84,7 @@ export const ACP_TIMEOUT_DEFAULTS: Readonly<AcpTimeoutBudget> = Object.freeze({
   startupTimeoutMs: 20_000,
   sessionSetupTimeoutMs: 20_000,
   promptTimeoutMs: 600_000,
+  openToolTimeoutMs: 3_600_000,
   cancelGraceMs: 3_000,
   closeRpcGraceMs: 1_500,
   eofExitGraceMs: 1_500,
@@ -135,6 +137,7 @@ interface PromptContext {
   cancelPromise: Promise<void> | undefined
   abortListener: (() => void) | undefined
   idleTimer: ReturnType<typeof setTimeout> | undefined
+  idleTimerMs: number | undefined
   timeoutError: AcpError | undefined
   lastTextChunk: string | undefined
   trailingText: string
@@ -236,6 +239,7 @@ export class StdioAcpClient implements AcpClient {
       startupTimeoutMs: options.backend.startupTimeoutMs ?? ACP_TIMEOUT_DEFAULTS.startupTimeoutMs,
       sessionSetupTimeoutMs: options.backend.sessionSetupTimeoutMs ?? ACP_TIMEOUT_DEFAULTS.sessionSetupTimeoutMs,
       promptTimeoutMs: options.backend.promptTimeoutMs ?? ACP_TIMEOUT_DEFAULTS.promptTimeoutMs,
+      openToolTimeoutMs: options.backend.openToolTimeoutMs ?? ACP_TIMEOUT_DEFAULTS.openToolTimeoutMs,
       cancelGraceMs: options.backend.cancelGraceMs ?? ACP_TIMEOUT_DEFAULTS.cancelGraceMs,
       closeRpcGraceMs: options.backend.closeRpcGraceMs ?? ACP_TIMEOUT_DEFAULTS.closeRpcGraceMs,
       eofExitGraceMs: options.backend.eofExitGraceMs ?? ACP_TIMEOUT_DEFAULTS.eofExitGraceMs,
@@ -794,6 +798,9 @@ export class StdioAcpClient implements AcpClient {
       onFramingError: error => {
         if (this.transport !== transport) return
         this.peer?.fail(error)
+        if (this.activePrompt !== undefined && !this.activePrompt.settled) {
+          this.failPrompt(this.activePrompt, error)
+        }
         void this.close()
       },
       onExit: outcome => this.handleExit(transport, outcome),
@@ -1141,6 +1148,7 @@ export class StdioAcpClient implements AcpClient {
       cancelPromise: undefined,
       abortListener: undefined,
       idleTimer: undefined,
+      idleTimerMs: undefined,
       waitingForInput: new Map(),
       timeoutError: undefined,
       lastTextChunk: undefined,
@@ -1156,23 +1164,31 @@ export class StdioAcpClient implements AcpClient {
   }
 
   private refreshPromptTimeout(ctx: PromptContext): void {
-    const ms = this.timeouts.promptTimeoutMs
-    if (
+    const baseMs = this.timeouts.promptTimeoutMs
+    const hasOpenTools = ctx.tracker.openCallIds().length > 0
+    const ms = (
       ctx.settled
       || ctx.cancelling
       || ctx.waitingForInput.size > 0
       || ctx.v2State === 'requires_action'
-      || ctx.tracker.openCallIds().length > 0
-      || ms === 0
-    ) {
+      || baseMs === 0
+    )
+      ? 0
+      : hasOpenTools
+        ? (this.backend.openToolTimeoutMs ?? Math.max(baseMs, this.timeouts.openToolTimeoutMs))
+        : baseMs
+    if (ms <= 0) {
       clearTimeout(ctx.idleTimer)
       ctx.idleTimer = undefined
+      ctx.idleTimerMs = undefined
       return
     }
-    if (ctx.idleTimer !== undefined) {
+    if (ctx.idleTimer !== undefined && ctx.idleTimerMs === ms) {
       ctx.idleTimer.refresh()
       return
     }
+    clearTimeout(ctx.idleTimer)
+    ctx.idleTimerMs = ms
     ctx.idleTimer = setTimeout(() => {
       ctx.timeoutError = new AcpError('ACP_TIMEOUT',
         `${this.label}: session/prompt received no updates for ${String(ms)}ms; the ACP turn was cancelled`,
@@ -1401,6 +1417,7 @@ export class StdioAcpClient implements AcpClient {
     this.permissionGate.cancelAll(ctx.sessionId)
     this.normalizer.setTracker(this.makeDetachedTracker())
     ctx.queue.close()
+    this.transport?.resumeStdout()
     ctx.markSettled()
   }
 
@@ -1456,11 +1473,14 @@ export class StdioAcpClient implements AcpClient {
         this.logger?.debug(`${this.label}: best-effort session/close failed: ${errorMessage(error)}`)
       }
     }
-    peer?.fail(new AcpError('ACP_CLOSED', `${this.label}: connection closed`))
+    const closeError = new AcpError('ACP_CLOSED', `${this.label}: connection closed`)
+    peer?.fail(closeError)
     await this.transport?.shutdown()
     this.backgroundTracker.settleAll('killed', `${this.label}: connection closed`)
     this.state = 'closed'
-    if (ctx !== undefined && !ctx.settled) this.finishPrompt(ctx)
+    if (ctx !== undefined && !ctx.settled) {
+      this.failPrompt(ctx, ctx.timeoutError ?? closeError)
+    }
     this.logger?.debug(`${this.label}: ACP connection closed`)
   }
 
@@ -1490,6 +1510,9 @@ export class StdioAcpClient implements AcpClient {
     this.activePrompt?.interactions.abort()
     this.activePrompt?.tracker.settleAll('failed', error.message)
     this.peer?.fail(error)
+    if (this.activePrompt !== undefined && !this.activePrompt.settled) {
+      this.failPrompt(this.activePrompt, error)
+    }
     if (this.state !== 'starting') this.state = 'closed'
   }
 

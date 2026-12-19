@@ -30,6 +30,7 @@ const MODEL_TRAILER_RE = /\r?\n?YOU MUST TAKE ONE OF THE FOLLOWING TWO ACTIONS[\
 const OPEN_READ_FLAGS = fsConstants.O_RDONLY | (typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants.O_NOFOLLOW : 0)
 
 const DEFAULT_POLL_INTERVAL_MS = 350
+const DEFAULT_FLUSH_TIMEOUT_MS = 1_500
 const MAX_READ_BYTES_PER_TICK = 32 * 1024
 const MAX_TOTAL_BYTES_PER_TASK = 2 * 1024 * 1024
 
@@ -115,6 +116,11 @@ export interface TaskLogTailerOptions {
   readonly allowedRoots?: readonly string[]
 }
 
+export interface TaskLogFlushOptions {
+  readonly signal?: AbortSignal
+  readonly timeoutMs?: number
+}
+
 export interface TaskLogStartOptions {
   readonly initialByteOffset?: number
   /** Optional initial output already appended to the job so byte-0 log reads do not duplicate it. */
@@ -196,19 +202,33 @@ export class TaskLogTailer {
     return true
   }
 
-  /** Perform one final read pass for a task and flush any buffered decoder/holdback bytes before settling. */
-  async flush(key: string): Promise<void> {
+  /**
+   * Perform a bounded final read pass up to the current on-disk file size
+   * snapshot and flush any buffered decoder/holdback bytes before settling, so
+   * a child process that keeps writing after `end_turn` never stalls turn delivery.
+   */
+  async flush(key: string, options?: TaskLogFlushOptions): Promise<void> {
     const entry = this.entries.get(key)
-    if (entry === undefined || entry.stopped) return
+    const signal = options?.signal
+    const isAborted = (): boolean => signal?.aborted === true
+    if (entry === undefined || entry.stopped || isAborted()) return
+    if (entry.timer !== undefined) {
+      clearInterval(entry.timer)
+      entry.timer = undefined
+    }
     if (entry.inFlight !== undefined) {
       await entry.inFlight
     }
-    while (!entry.stopped) {
+    if (entry.stopped || isAborted()) return
+    const targetOffset = await this.snapshotFileSize(entry.path)
+    const deadline = Date.now() + Math.max(1, options?.timeoutMs ?? DEFAULT_FLUSH_TIMEOUT_MS)
+    while (!entry.stopped && entry.offset < targetOffset && Date.now() < deadline) {
+      if (isAborted()) return
       const before = entry.offset
-      await this.pollEntry(entry)
-      if (entry.offset === before || entry.totalForwarded >= this.maxTotalBytes) break
+      await this.pollEntry(entry, targetOffset)
+      if (entry.offset <= before || entry.totalForwarded >= this.maxTotalBytes) break
     }
-    if (!entry.stopped) {
+    if (!entry.stopped && !isAborted()) {
       this.flushBufferedTail(entry)
     }
   }
@@ -232,20 +252,30 @@ export class TaskLogTailer {
     }
   }
 
-  private pollEntry(entry: TailEntry): Promise<void> {
+  private async snapshotFileSize(filePath: string): Promise<number> {
+    try {
+      const stats = await lstat(filePath)
+      if (!stats.isFile() || stats.isSymbolicLink()) return 0
+      return stats.size
+    } catch {
+      return 0
+    }
+  }
+
+  private pollEntry(entry: TailEntry, maxOffset?: number): Promise<void> {
     if (entry.stopped || entry.inFlight !== undefined) return entry.inFlight ?? Promise.resolve()
     if (entry.totalForwarded >= this.maxTotalBytes) {
       this.stop(entry.key)
       return Promise.resolve()
     }
-    const task = this.readOnce(entry).finally(() => {
+    const task = this.readOnce(entry, maxOffset).finally(() => {
       if (entry.inFlight === task) entry.inFlight = undefined
     })
     entry.inFlight = task
     return task
   }
 
-  private async readOnce(entry: TailEntry): Promise<void> {
+  private async readOnce(entry: TailEntry, maxOffset?: number): Promise<void> {
     try {
       const stats = await lstat(entry.path)
       if (!stats.isFile() || stats.isSymbolicLink()) {
@@ -257,9 +287,10 @@ export class TaskLogTailer {
         this.stop(entry.key)
         return
       }
-      if (stats.size <= entry.offset) return
+      const upperOffset = maxOffset === undefined ? stats.size : Math.min(stats.size, maxOffset)
+      if (upperOffset <= entry.offset) return
       const remainingBudget = this.maxTotalBytes - entry.totalForwarded
-      const toRead = Math.min(stats.size - entry.offset, this.maxBytesPerTick, remainingBudget)
+      const toRead = Math.min(upperOffset - entry.offset, this.maxBytesPerTick, remainingBudget)
       if (toRead <= 0) return
 
       const handle = await open(real, OPEN_READ_FLAGS)
