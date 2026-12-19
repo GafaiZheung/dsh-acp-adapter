@@ -2,23 +2,32 @@
  * Safe, bounded incremental file tailer for ACP v1 background task logs
  * (specifically Antigravity's `.system_generated/tasks/task-<N>.log` files).
  *
- * Security invariants:
+ * Security & streaming invariants:
  * - Strict path allowlist: only files named `task-<id>.log` inside a
  *   `.system_generated/tasks` directory under `~/.gemini` or OS temp roots
  *   (or explicitly passed test roots) are ever opened.
- * - Symlink defense: verifies `lstat` (`isFile() && !isSymbolicLink()`) AND
- *   re-checks `realpath` against the allowlist before reading bytes.
+ * - Symlink & TOCTOU defense: verifies `lstat` (`isFile() && !isSymbolicLink()`),
+ *   re-checks `realpath` against the allowlist, opens with `O_NOFOLLOW` where
+ *   supported, and verifies `handle.stat().isFile()` on the opened descriptor.
+ * - Multi-byte & boundary safety: decodes incremental chunks via per-task
+ *   `StringDecoder('utf8')`, deduplicates any already-emitted `initialOutput`
+ *   prefix, and holds back partial line-start prefixes of Antigravity's internal
+ *   `YOU MUST TAKE ONE OF THE FOLLOWING TWO ACTIONS` prompt trailer across ticks.
  * - Bounded I/O: caps per-tick reads to 32 KiB and cumulative forwarded output
  *   per task to 2 MiB; timers are unref'd and cleaned up on settle/dispose.
  */
 import { lstat, open, realpath } from 'node:fs/promises'
-import { realpathSync } from 'node:fs'
+import { constants as fsConstants, realpathSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { basename, dirname, resolve as resolvePath, sep } from 'node:path'
+import { StringDecoder } from 'node:string_decoder'
 
 const TASK_LOG_FILENAME_RE = /^task-[A-Za-z0-9_-]+\.log$/u
 const PARENT_TRAVERSAL_RE = /(?:^|[\\/])\.\.(?:[\\/]|$)/u
+const MODEL_TRAILER_MARKER = 'YOU MUST TAKE ONE OF THE FOLLOWING TWO ACTIONS'
 const MODEL_TRAILER_RE = /\r?\n?YOU MUST TAKE ONE OF THE FOLLOWING TWO ACTIONS[\s\S]*$/i
+
+const OPEN_READ_FLAGS = fsConstants.O_RDONLY | (typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants.O_NOFOLLOW : 0)
 
 const DEFAULT_POLL_INTERVAL_MS = 350
 const MAX_READ_BYTES_PER_TICK = 32 * 1024
@@ -71,6 +80,33 @@ export function isAllowedTaskLogPath(
   return roots.some(root => isWithinRoot(resolved, root))
 }
 
+/**
+ * Find the start index of a trailing partial prefix of `MODEL_TRAILER_MARKER`
+ * anchored at the beginning of a line, so split writes across poll ticks never
+ * leak the internal model instruction trailer.
+ */
+function findTrailingTrailerPrefixIndex(text: string, startsAtLineBoundary: boolean): number {
+  const maxWindow = Math.min(text.length, MODEL_TRAILER_MARKER.length + 2)
+  const searchFrom = text.length - maxWindow
+  for (let i = searchFrom; i < text.length; i += 1) {
+    let prefixStart = i
+    if (text[prefixStart] === '\r' && prefixStart + 1 < text.length && text[prefixStart + 1] === '\n') {
+      prefixStart += 2
+    } else if (text[prefixStart] === '\n') {
+      prefixStart += 1
+    } else if (!(i === 0 && startsAtLineBoundary)) {
+      const prev = i > 0 ? text[i - 1] : undefined
+      if (prev !== '\n') continue
+    }
+    if (prefixStart >= text.length) continue
+    const candidate = text.slice(prefixStart)
+    if (candidate.length < MODEL_TRAILER_MARKER.length && MODEL_TRAILER_MARKER.startsWith(candidate.toUpperCase())) {
+      return i
+    }
+  }
+  return -1
+}
+
 export interface TaskLogTailerOptions {
   readonly pollIntervalMs?: number
   readonly maxTotalBytes?: number
@@ -79,12 +115,23 @@ export interface TaskLogTailerOptions {
   readonly allowedRoots?: readonly string[]
 }
 
+export interface TaskLogStartOptions {
+  readonly initialByteOffset?: number
+  /** Optional initial output already appended to the job so byte-0 log reads do not duplicate it. */
+  readonly dedupePrefix?: string
+}
+
 interface TailEntry {
   readonly key: string
   readonly path: string
   readonly onChunk: (text: string) => void
+  readonly decoder: StringDecoder
   offset: number
   totalForwarded: number
+  remainingDedupePrefix: string
+  pendingText: string
+  atLineStart: boolean
+  trailerSuppressed: boolean
   inFlight: Promise<void> | undefined
   stopped: boolean
   timer: ReturnType<typeof setInterval> | undefined
@@ -117,16 +164,24 @@ export class TaskLogTailer {
     key: string,
     filePath: string,
     onChunk: (text: string) => void,
-    initialByteOffset = 0,
+    optionsOrOffset: number | TaskLogStartOptions = 0,
   ): boolean {
     if (!isAllowedTaskLogPath(filePath, this.allowedRoots)) return false
     this.stop(key)
+    const startOpts: TaskLogStartOptions = typeof optionsOrOffset === 'number'
+      ? { initialByteOffset: optionsOrOffset }
+      : optionsOrOffset
     const entry: TailEntry = {
       key,
       path: resolvePath(filePath.trim()),
       onChunk,
-      offset: Math.max(0, initialByteOffset),
+      decoder: new StringDecoder('utf8'),
+      offset: Math.max(0, startOpts.initialByteOffset ?? 0),
       totalForwarded: 0,
+      remainingDedupePrefix: startOpts.dedupePrefix ?? '',
+      pendingText: '',
+      atLineStart: true,
+      trailerSuppressed: false,
       inFlight: undefined,
       stopped: false,
       timer: undefined,
@@ -141,15 +196,20 @@ export class TaskLogTailer {
     return true
   }
 
-  /** Perform one final read pass for a task before settling it. */
+  /** Perform one final read pass for a task and flush any buffered decoder/holdback bytes before settling. */
   async flush(key: string): Promise<void> {
     const entry = this.entries.get(key)
     if (entry === undefined || entry.stopped) return
     if (entry.inFlight !== undefined) {
       await entry.inFlight
     }
-    if (!entry.stopped) {
+    while (!entry.stopped) {
+      const before = entry.offset
       await this.pollEntry(entry)
+      if (entry.offset === before || entry.totalForwarded >= this.maxTotalBytes) break
+    }
+    if (!entry.stopped) {
+      this.flushBufferedTail(entry)
     }
   }
 
@@ -202,20 +262,85 @@ export class TaskLogTailer {
       const toRead = Math.min(stats.size - entry.offset, this.maxBytesPerTick, remainingBudget)
       if (toRead <= 0) return
 
-      const handle = await open(real, 'r')
+      const handle = await open(real, OPEN_READ_FLAGS)
       try {
+        const openedStats = await handle.stat()
+        if (!openedStats.isFile()) {
+          this.stop(entry.key)
+          return
+        }
         const buffer = Buffer.allocUnsafe(toRead)
         const { bytesRead } = await handle.read(buffer, 0, toRead, entry.offset)
         if (bytesRead <= 0 || entry.stopped) return
         entry.offset += bytesRead
         entry.totalForwarded += bytesRead
-        const text = buffer.subarray(0, bytesRead).toString('utf8').replace(MODEL_TRAILER_RE, '')
-        if (text !== '') entry.onChunk(text)
+        const decoded = entry.decoder.write(buffer.subarray(0, bytesRead))
+        if (decoded !== '') {
+          this.processDecodedChunk(entry, decoded, false)
+        }
       } finally {
         await handle.close()
       }
     } catch {
       // File may not exist yet or may have rotated/closed; retry on next tick until stopped.
+    }
+  }
+
+  private flushBufferedTail(entry: TailEntry): void {
+    if (entry.trailerSuppressed) {
+      entry.pendingText = ''
+      return
+    }
+    const decoderTail = entry.decoder.end()
+    if (decoderTail !== '' || entry.pendingText !== '') {
+      this.processDecodedChunk(entry, decoderTail, true)
+    }
+  }
+
+  private processDecodedChunk(entry: TailEntry, decoded: string, isFinalFlush: boolean): void {
+    if (entry.trailerSuppressed) return
+    const combined = entry.pendingText + decoded
+    entry.pendingText = ''
+    if (combined === '') return
+
+    const trailerMatch = MODEL_TRAILER_RE.exec(combined)
+    if (trailerMatch !== null) {
+      entry.trailerSuppressed = true
+      const clean = combined.slice(0, trailerMatch.index)
+      this.emitDeduplicated(entry, clean)
+      return
+    }
+
+    if (!isFinalFlush) {
+      const holdIdx = findTrailingTrailerPrefixIndex(combined, entry.atLineStart)
+      if (holdIdx >= 0) {
+        const safePrefix = combined.slice(0, holdIdx)
+        entry.pendingText = combined.slice(holdIdx)
+        this.emitDeduplicated(entry, safePrefix)
+        return
+      }
+    }
+
+    this.emitDeduplicated(entry, combined)
+  }
+
+  private emitDeduplicated(entry: TailEntry, text: string): void {
+    if (text === '') return
+    entry.atLineStart = text.endsWith('\n')
+    let out = text
+    if (entry.remainingDedupePrefix !== '') {
+      if (out.startsWith(entry.remainingDedupePrefix)) {
+        out = out.slice(entry.remainingDedupePrefix.length)
+        entry.remainingDedupePrefix = ''
+      } else if (entry.remainingDedupePrefix.startsWith(out)) {
+        entry.remainingDedupePrefix = entry.remainingDedupePrefix.slice(out.length)
+        out = ''
+      } else {
+        entry.remainingDedupePrefix = ''
+      }
+    }
+    if (out !== '') {
+      entry.onChunk(out)
     }
   }
 }

@@ -193,9 +193,10 @@ export function registerAcpCommands(ctx: Context, bridge: AcpBridgeService): voi
           && opt.options.length > 0
           && (ORCHESTRATOR_OPTION_RE.test(opt.id) || ORCHESTRATOR_OPTION_RE.test(opt.category ?? '') || ORCHESTRATOR_OPTION_RE.test(opt.name)),
         )
+        const requested = rawInput.trim()
         if (dedicated.length > 0) {
           const service = ctx.get('userQuestions', false) as QuestionsFace | undefined
-          if (service === undefined) {
+          if (service === undefined || requested === 'list') {
             return dedicated.map(opt => {
               const active = opt.options.find(c => c.value === opt.currentValue)
               return `• ${opt.name} (${opt.id}): ${active?.name ?? opt.currentValue} [${opt.currentValue}]`
@@ -239,7 +240,12 @@ export function registerAcpCommands(ctx: Context, bridge: AcpBridgeService): voi
         if (modelOption === undefined || orchestratorChoices.length === 0) {
           return `${binding.backend.label} does not advertise Orchestrator models or planner/executor configOptions for this session.`
         }
-        const requested = rawInput.trim()
+        if (requested === 'list') {
+          const choices = orchestratorChoices.map(choice =>
+            `${choice.name} [${choice.value}]${choice.value === modelOption.currentValue ? ' ✓' : ''}`,
+          )
+          return `${choices.join('\n')}\n\n${ANTIGRAVITY_ORCHESTRATOR_EFFORT_UNAVAILABLE}`
+        }
         let target = requested
         if (target === '') {
           const service = ctx.get('userQuestions', false) as QuestionsFace | undefined
@@ -273,7 +279,7 @@ export function registerAcpCommands(ctx: Context, bridge: AcpBridgeService): voi
     } finally {
       activeSettings.delete(key)
     }
-  }, { hint: 'Optional Orchestrator model ID' })
+  }, { hint: 'Optional: list or Orchestrator model ID' })
   const control = (run: (input: Invocation) => Promise<string>) => async (input: Invocation): Promise<string> => {
     const id = String(input.agent.session.id)
     if (activeControls.has(id)) throw new Error('An ACP session action is still in progress')
@@ -358,6 +364,9 @@ export function registerAcpCommands(ctx: Context, bridge: AcpBridgeService): voi
         .join('\n')
     }
     if (binding.paused) throw new Error('ACP session is paused. Run /acp-resume before sending commands.')
+    if (attachments.some(block => block.type === 'image') && bridge.supportsImages?.(binding.backend.id) === false) {
+      throw new Error(`${binding.backend.label} does not support image attachments.`)
+    }
     signal.throwIfAborted()
     const outgoing = trimmed.startsWith('/') ? trimmed : `/${trimmed}`
     const content: ContentBlock[] = [{ type: 'text', text: outgoing }, ...attachments]

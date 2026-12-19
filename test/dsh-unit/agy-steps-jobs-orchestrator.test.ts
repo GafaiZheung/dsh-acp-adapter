@@ -100,6 +100,31 @@ describe('TaskLogTailer allowlist and symlink security', () => {
     expect(chunks.join('')).toBe('line 1\nline 2')
     expect(secretChunks).toEqual([])
   })
+
+  it('preserves multi-byte UTF-8 across chunk boundaries, strips split model trailers, and deduplicates initialOutput prefixes', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'acp-tailer-utf8-'))
+    tempDirsToRemove.push(root)
+    const tasksDir = join(root, '.system_generated', 'tasks')
+    await mkdir(tasksDir, { recursive: true })
+    const logPath = join(tasksDir, 'task-utf8.log')
+    // Disk file already starts with the exact `initialOutput` prefix plus multi-byte UTF-8 characters.
+    await writeFile(logPath, 'booting...\n服务已启动 🚀 端口 3000\nYOU MUST ', 'utf8')
+
+    const chunks: string[] = []
+    // Tiny 7-byte reads force mid-character UTF-8 splits and cross-tick trailer holdback.
+    const tailer = new TaskLogTailer({ pollIntervalMs: 15, maxBytesPerTick: 7 })
+    expect(tailer.start('job-utf8', logPath, c => chunks.push(c), { dedupePrefix: 'booting...' })).toBe(true)
+
+    await new Promise(resolve => setTimeout(resolve, 120))
+    await appendFile(logPath, 'TAKE ONE OF THE FOLLOWING TWO ACTIONS:\n1. Wait quietly', 'utf8')
+    await tailer.flush('job-utf8')
+    tailer.stopAll()
+
+    const joined = chunks.join('')
+    expect(joined).toBe('\n服务已启动 🚀 端口 3000')
+    expect(joined).not.toContain('\uFFFD')
+    expect(joined).not.toContain('YOU MUST')
+  })
 })
 
 describe('Antigravity update_steps, ACP v1 background tasks, and extra configOptions', () => {
@@ -109,7 +134,8 @@ describe('Antigravity update_steps, ACP v1 background tasks, and extra configOpt
     const tasksDir = join(root, '.system_generated', 'tasks')
     await mkdir(tasksDir, { recursive: true })
     const logPath = join(tasksDir, 'task-42.log')
-    await writeFile(logPath, 'server listening on :3000\n', 'utf8')
+    // Real `agy` writes initial output to task-42.log AND echoes it under `Log output:`.
+    await writeFile(logPath, 'booting...\nserver listening on :3000\n', 'utf8')
 
     const spawner = createRecordingSpawner()
     const jobs = createFakeJobsRegistry()
@@ -189,13 +215,62 @@ describe('Antigravity update_steps, ACP v1 background tasks, and extra configOpt
     const job = jobs.jobs[0]!
     expect(job.spec.kind).toBe('acp-terminal')
     expect(job.spec.label).toContain('pnpm test')
-    const combinedOutput = job.output.map(o => o.text).join('\n')
+    const combinedOutput = job.output.map(o => o.text).join('')
     expect(combinedOutput).toContain('booting...')
+    expect(combinedOutput.match(/booting\.\.\./g)).toHaveLength(1)
     expect(combinedOutput).toContain('server listening on :3000')
     expect(combinedOutput).not.toContain('YOU MUST TAKE ONE OF THE FOLLOWING TWO ACTIONS')
     expect(job.progress).toContain('listening on :3000')
     await new Promise(resolve => setTimeout(resolve, 20))
     expect(job.outcome?.status).toBe('completed')
+
+    // 3. `--fresh` restart clears stale unfinished plan steps from the session snapshot.
+    await binding.restart(true)
+    expect(binding.sessionSnapshot().plan).toBeUndefined()
+  })
+
+  it('skips dialect v1 background task observation on ACP v2 connections so phantom v1 jobs never block idle recycle', async () => {
+    const spawner = createRecordingSpawner()
+    const jobs = createFakeJobsRegistry()
+    const fake = createFakeAgent({ sessionId: 'sess_claude_v2', provider: 'acp', model: 'claude-code', cwd: '/tmp' })
+    const claudeBackend = makeBackend({
+      id: 'claude-code',
+      label: 'Claude Code',
+      command: process.execPath,
+      args: [FAKE_ACP_PATH],
+      env: {
+        FAKE_ACP_PROTOCOL: '2',
+      },
+    })
+    const binding = new AcpSessionBinding({
+      sessionId: fake.sessionId as never,
+      agent: fake.agent,
+      backend: claudeBackend,
+      cwd: '/tmp',
+      spawner,
+      storage: memoryStore(),
+      approval: undefined,
+      jobs,
+      experimentalAcpV2: true,
+      logger: silentLogger,
+      liveClientCount: () => 0,
+      maxConcurrentSessions: 4,
+      onClientStateChange: () => {},
+    })
+    bindingsToDispose.push(binding)
+
+    const ac = new AbortController()
+    await binding.ensurePrompt('/scenario v2-claude-bg-bash', ac.signal)
+    for (let step = 0; step < 4; step += 1) {
+      let ended = false
+      for await (const chunk of binding.consume(ac.signal)) {
+        if (chunk.type === 'finish' && chunk.reason.kind !== 'tool-calls') ended = true
+      }
+      if (ended) break
+    }
+    expect(binding.sessionSnapshot().protocolVersion).toBe(2)
+    expect(jobs.jobs).toHaveLength(0)
+    expect(binding.sessionSnapshot().activeBackgroundJobs).toBeUndefined()
   })
 
   it('keeps IsDaemon tasks alive after end_turn to pause idle recycle, rejects mid-turn kill honestly, and stops idle daemons cleanly', async () => {
@@ -359,9 +434,11 @@ describe('Antigravity update_steps, ACP v1 background tasks, and extra configOpt
       },
       effect: (fn: () => () => void) => fn(),
     }
+    let supportsImages = true
     registerAcpCommands(cmdCtx as never, {
       bindingForCommand: async () => binding1,
       bindingFor: () => binding1,
+      supportsImages: () => supportsImages,
       formatStatus: () => '',
       refreshReadiness: async () => {},
       checkBackends: async () => {},
@@ -377,6 +454,28 @@ describe('Antigravity update_steps, ACP v1 background tasks, and extra configOpt
     })
     expect(optionList.kind).toBe('success')
     expect(optionList.text).toContain('orchestrator_planner_model')
+
+    const orchList = await registeredCommands.get('acp-orchestrator')!({
+      agent: fake1.agent,
+      rawInput: 'list',
+      attachments: [],
+      signal,
+    })
+    expect(orchList.kind).toBe('success')
+    expect(orchList.text).toContain('orchestrator_planner_model')
+    expect(askMock).not.toHaveBeenCalled()
+
+    supportsImages = false
+    const cmdUnsupportedImg = await registeredCommands.get('acp-cmd')!({
+      agent: fake1.agent,
+      rawInput: 'grill-me',
+      attachments: [{ type: 'image', attachment: { id: 'img_bad' } }],
+      signal,
+    })
+    expect(cmdUnsupportedImg).toMatchObject({
+      kind: 'error',
+      text: expect.stringContaining('does not support image attachments'),
+    })
 
     const orchForm = await registeredCommands.get('acp-orchestrator')!({
       agent: fake1.agent,
@@ -397,5 +496,49 @@ describe('Antigravity update_steps, ACP v1 background tasks, and extra configOpt
     expect(restoredClient.options.find(o => o.id === 'orchestrator_planner_effort')?.currentValue).toBe('max')
     expect(restoredClient.options.find(o => o.id === 'orchestrator_executor_model')?.currentValue).toBe('gemini-4-neon')
     expect(restoredClient.options.find(o => o.id === 'orchestrator_executor_effort')?.currentValue).toBe('xhigh')
+
+    // Command-only catalog entry in a linked worktree must NOT shadow parent repoRoot's cached model/mode catalog.
+    await cacheStore.putCatalog({
+      key: JSON.stringify(['antigravity', 'fp', '/repo']),
+      backend: 'antigravity',
+      executableFingerprint: 'fp',
+      cwd: '/repo',
+      model: { currentValue: 'gemini-pro-orchestrator', options: [{ value: 'gemini-pro-orchestrator', name: 'Orchestrator' }] },
+      mode: { currentValue: 'default', options: [{ value: 'default', name: 'Default' }] },
+      updatedAt: Date.now(),
+    })
+    await cacheStore.updateCatalogCommands({
+      key: JSON.stringify(['antigravity', 'fp', '/repo/.agents/worktrees/wt-1']),
+      backend: 'antigravity',
+      executableFingerprint: 'fp',
+      cwd: '/repo/.agents/worktrees/wt-1',
+      commands: [{ name: 'grill-me', description: 'Grill plan' }],
+    })
+    const fakeWt = createFakeAgent({
+      sessionId: 'sess_wt_paused',
+      provider: 'acp',
+      model: 'antigravity',
+      cwd: '/repo/.agents/worktrees/wt-1',
+    })
+    const pausedWtBinding = {
+      cwd: '/repo/.agents/worktrees/wt-1',
+      paused: true,
+      confirmedOptions: undefined,
+    }
+    const wtComposer = new AcpComposerService(
+      new Context(),
+      {
+        bindingForCommand: async () => pausedWtBinding,
+        bindingFor: () => pausedWtBinding,
+        cacheStore,
+        catalogCacheTtlMs: 60_000,
+        readinessFingerprint: () => 'fp',
+        worktreeRepositoryRoot: () => '/repo',
+      } as never,
+    )
+    const wtCached = await wtComposer.list(fakeWt.agent, 'antigravity', false, signal)
+    expect(wtCached.paused).toBe(true)
+    expect(wtCached.model?.currentValue).toBe('gemini-pro-orchestrator')
+    expect(wtCached.mode?.currentValue).toBe('default')
   })
 })

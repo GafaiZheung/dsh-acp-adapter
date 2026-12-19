@@ -861,6 +861,19 @@ const scenarios = {
     h.text('indexing in background')
     h.finish('end_turn', undefined, [{ type: 'tool_call', toolCallId: tcid }])
   },
+
+  async 'v2-claude-bg-bash'(h) {
+    h.toolCall('bash_v2_1', 'Bash', {
+      kind: 'execute',
+      rawInput: { command: 'npm run build', description: 'Build project', run_in_background: true },
+    })
+    h.toolUpdate('bash_v2_1', 'completed', {
+      content: toolContentText('Command running in background with ID: bg_99'),
+      rawOutput: { backgroundTaskId: 'bg_99' },
+    })
+    h.text('started in v2')
+    h.finish('end_turn')
+  },
 }
 
 async function runPrompt(promptId, textValue, prompt) {

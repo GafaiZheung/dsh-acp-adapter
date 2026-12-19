@@ -180,7 +180,9 @@ describe('AcpStatusDock, AcpHeaderPill, and simultaneous model+effort selection'
     expect(planDock.props['data-acp-has-plan']).toBe('true')
     const serialized = JSON.stringify(planDock)
     expect(serialized).not.toContain('Read file, Search repo')
-    expect(serialized).toContain('Plan 1/2 · Patch adapter')
+    expect(serialized).toContain('"acp-dock-plan-title"},"children":["Plan"]')
+    expect(serialized).toContain('1/2 · Patch adapter')
+    expect(serialized).not.toContain('Plan 1/2')
 
     // 5-state plan with parallel in_progress steps and skipped/failed counts.
     stateful.reset()
@@ -204,7 +206,7 @@ describe('AcpStatusDock, AcpHeaderPill, and simultaneous model+effort selection'
     }
     const multiDock = Dock({ sessionId: 's1', store }) as FakeElement
     const multiText = JSON.stringify(multiDock)
-    expect(multiText).toContain('Plan 1/5 (1 failed, 1 skipped) · Worker A (+1)')
+    expect(multiText).toContain('1/5 (1 failed, 1 skipped) · Worker A (+1)')
 
     // Auto-hides once all steps are completed/skipped (no failed steps).
     stateful.reset()
@@ -308,6 +310,15 @@ describe('AcpStatusDock, AcpHeaderPill, and simultaneous model+effort selection'
       configId: 'orchestrator_planner_model',
       value: 'model:gemini-4-carbon',
     })
+
+    // Paused state locks extraOptions menu items so clicking cannot trigger ACP_PAUSED errors.
+    snapshot = {
+      ...snapshot,
+      sessionState: { connectionPhase: 'detached', turnPhase: 'idle', activeTools: 0, paused: true },
+    }
+    const pausedMenu = NativePill({ sessionId: 's1', store }) as FakeElement
+    const pausedCarbon = (pausedMenu.props['items'] as Array<Record<string, unknown>>).find(item => item['label'] === 'Gemini 4 Carbon')
+    expect(pausedCarbon?.['disabled']).toBe(true)
 
     // Connecting state maps to StateDot ongoing spinner.
     snapshot = {

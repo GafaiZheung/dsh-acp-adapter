@@ -178,7 +178,7 @@ export class AcpComposerService extends TypertRemoteService {
     }
     const l2Ttl = this.bridge.catalogCacheTtlMs ?? DEFAULT_L2_TTL_MS
     const l2 = this.bridge.cacheStore?.getCatalog(key, l2Ttl)
-    if (l2 === undefined) return undefined
+    if (l2 === undefined || (l2.model === undefined && l2.mode === undefined)) return undefined
     const restored: ComposerSettings = {
       ...(l2.model === undefined ? {} : { model: l2.model }),
       ...(l2.mode === undefined ? {} : { mode: l2.mode }),

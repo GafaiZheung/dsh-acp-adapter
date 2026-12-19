@@ -151,7 +151,7 @@ export function createStatusDock(
       summaryText = tr('acpDockCancelling', 'Cancelling {label} turn…').replace('{label}', snap.route.label)
     }
 
-    let planLine: string | undefined
+    let planProgressText: string | undefined
     if (showPlan) {
       const activeSteps = plan.filter(step => step.status === 'in_progress')
       const current = activeSteps[0]
@@ -161,14 +161,15 @@ export function createStatusDock(
       const extraCounts: string[] = []
       if (planSummary.failed > 0) extraCounts.push(`${String(planSummary.failed)} ${tr('acpDockPlanFailed', 'failed')}`)
       if (planSummary.skipped > 0) extraCounts.push(`${String(planSummary.skipped)} ${tr('acpDockPlanSkipped', 'skipped')}`)
-      const baseProgress = `${tr('acpDockPlan', 'Plan')} ${String(planSummary.completed)}/${String(planSummary.total)}`
-      const progress = extraCounts.length > 0 ? `${baseProgress} (${extraCounts.join(', ')})` : baseProgress
+      const baseCounts = `${String(planSummary.completed)}/${String(planSummary.total)}`
+      const countsWithExtras = extraCounts.length > 0 ? `${baseCounts} (${extraCounts.join(', ')})` : baseCounts
       const currentLabel = current === undefined
         ? undefined
         : activeSteps.length > 1
           ? `${current.content} (+${String(activeSteps.length - 1)})`
           : current.content
-      planLine = currentLabel === undefined ? progress : `${progress} · ${currentLabel}`
+      planProgressText = currentLabel === undefined ? countsWithExtras : `${countsWithExtras} · ${currentLabel}`
+      const planLine = `${tr('acpDockPlan', 'Plan')} ${planProgressText}`
       if (summaryText === '') summaryText = planLine
       else detailText = detailText === undefined ? planLine : `${detailText} · ${planLine}`
     }
@@ -195,7 +196,7 @@ export function createStatusDock(
           },
             ChecklistIcon !== undefined ? h('span', { className: 'acp-dock-lead', 'aria-hidden': true }, h(ChecklistIcon, { size: 15 })) : null,
             h('span', { className: 'acp-dock-plan-title' }, tr('acpDockPlan', 'Plan')),
-            h('span', { className: 'acp-dock-plan-progress' }, summaryText),
+            h('span', { className: 'acp-dock-plan-progress' }, planProgressText ?? summaryText),
             (ChevronUp !== undefined && ChevronDown !== undefined)
               ? h('span', { className: 'acp-dock-chevron', 'aria-hidden': true }, h(collapsed ? ChevronUp : ChevronDown, { size: 14 }))
               : null,

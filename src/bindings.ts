@@ -51,7 +51,7 @@ import type { AssistantTextNormalizer, BackendDialect, DialectBackgroundDirectiv
 import { SessionDiagnostics } from './bridge/diagnostics'
 import { SessionFsm } from './bridge/session-fsm'
 import type { SessionFsmSnapshot, SessionNotice } from './bridge/session-fsm'
-import { TaskLogTailer } from './bridge/task-log-tailer'
+import { isAllowedTaskLogPath, TaskLogTailer } from './bridge/task-log-tailer'
 import { toBackendSpec } from './config'
 import type { ResolvedBackend } from './config'
 import { AcpBackgroundJobBridge } from './jobs'
@@ -212,6 +212,7 @@ export class AcpSessionBinding {
   private readonly toolStartMeta = new Map<string, { readonly title: string; readonly kind?: string; readonly rawInput?: unknown }>()
   private readonly toolResults = new Map<string, ToolResult>()
   private readonly observedToolPaths = new Set<string>()
+  private readonly taskLogAllowedRoots: readonly string[] | undefined
   private readonly logTailer: TaskLogTailer
   private readonly v1BackgroundTasks = new Map<string, {
     readonly jobKey: string
@@ -269,6 +270,7 @@ export class AcpSessionBinding {
     if (options.initialAvailableCommands !== undefined && options.initialAvailableCommands.length > 0) {
       this.lastAvailableCommands = options.initialAvailableCommands
     }
+    this.taskLogAllowedRoots = options.taskLogAllowedRoots
     this.logTailer = new TaskLogTailer({
       ...(options.taskLogAllowedRoots === undefined ? {} : { allowedRoots: options.taskLogAllowedRoots }),
     })
@@ -764,6 +766,7 @@ export class AcpSessionBinding {
     if (fresh) {
       this.acpSessionId = undefined
       this.observedToolPaths.clear()
+      this.lastPlanEntries = []
       this.lastResetReason = 'manual_fresh_restart'
       this.fsm.setNotice(
         'manual_restart',
@@ -955,6 +958,7 @@ export class AcpSessionBinding {
     this.currentCwd = nextCwd
     this.acpSessionId = undefined
     this.observedToolPaths.clear()
+    this.lastPlanEntries = []
     if (hadHistory) {
       this.lastResetReason = 'cwd_changed'
       this.fsm.setNotice(
@@ -1510,13 +1514,15 @@ export class AcpSessionBinding {
               if (extractedPlan !== undefined && extractedPlan.length > 0) {
                 this.lastPlanEntries = extractedPlan
               }
-              const bgStart = this.resolvedDialect.observeBackgroundTool?.({
-                phase: 'start',
-                callId: event.callId,
-                title: event.title,
-                ...(event.kind === undefined ? {} : { kind: event.kind }),
-                ...(event.rawInput === undefined ? {} : { rawInput: event.rawInput }),
-              })
+              const bgStart = client.protocolVersion === 2
+                ? undefined
+                : this.resolvedDialect.observeBackgroundTool?.({
+                  phase: 'start',
+                  callId: event.callId,
+                  title: event.title,
+                  ...(event.kind === undefined ? {} : { kind: event.kind }),
+                  ...(event.rawInput === undefined ? {} : { rawInput: event.rawInput }),
+                })
               if (bgStart !== undefined && bgStart.length > 0) {
                 this.applyDialectBackgroundDirectives(bgStart)
               }
@@ -1603,7 +1609,7 @@ export class AcpSessionBinding {
     }
     this.activeToolTitles.delete(event.callId)
     this.toolStartMeta.delete(event.callId)
-    if (effectiveTitle !== '') {
+    if (effectiveTitle !== '' && this.client?.protocolVersion !== 2) {
       const bgDirectives = this.resolvedDialect.observeBackgroundTool?.({
         phase: 'settled',
         callId: event.callId,
@@ -1823,6 +1829,13 @@ export class AcpSessionBinding {
         case 'started': {
           const jobKey = `v1:${directive.taskId}`
           const isDaemon = directive.isDaemon === true
+          const canTailLog = directive.logFilePath !== undefined
+            && isAllowedTaskLogPath(directive.logFilePath, this.taskLogAllowedRoots)
+          const hasTruncatedPreview = directive.initialOutput !== undefined
+            && /^<truncated \d+ lines>\r?\n/i.test(directive.initialOutput)
+          const initialOutput = canTailLog && hasTruncatedPreview
+            ? undefined
+            : directive.initialOutput
           this.v1BackgroundTasks.set(directive.taskId, {
             jobKey,
             kind: directive.kind,
@@ -1837,17 +1850,22 @@ export class AcpSessionBinding {
             label: directive.label,
             ...(directive.cwd === undefined ? {} : { cwd: directive.cwd }),
             cancellable: true,
-            ...(directive.initialOutput === undefined ? {} : { initialOutput: directive.initialOutput }),
+            ...(initialOutput === undefined ? {} : { initialOutput }),
           }, () => this.cancelV1BackgroundTask(directive.taskId))
           if (directive.logFilePath !== undefined) {
-            this.logTailer.start(jobKey, directive.logFilePath, (chunk) => {
-              this.jobBridge.syncEvent({
-                type: 'output',
-                key: jobKey,
-                text: chunk,
-                channel: directive.kind === 'terminal' ? 'stdout' : 'log',
-              })
-            })
+            this.logTailer.start(
+              jobKey,
+              directive.logFilePath,
+              (chunk) => {
+                this.jobBridge.syncEvent({
+                  type: 'output',
+                  key: jobKey,
+                  text: chunk,
+                  channel: directive.kind === 'terminal' ? 'stdout' : 'log',
+                })
+              },
+              initialOutput === undefined ? 0 : { dedupePrefix: initialOutput },
+            )
           }
           break
         }
@@ -1914,9 +1932,10 @@ export class AcpSessionBinding {
     }
     this.logTailer.stop(tracked.jobKey)
     this.v1BackgroundTasks.delete(taskId)
-    // When idle between turns (e.g. a lingering IsDaemon dev server), shutting
-    // down the CLI process genuinely terminates the daemon process tree while
-    // preserving the persisted `acpSessionId` for transparent `session/load`.
+    // ACP v1 offers no per-task kill RPC: when idle between turns (e.g. a
+    // lingering IsDaemon dev server), shutting down the CLI process terminates
+    // the entire session's background process tree (settling all live v1 jobs)
+    // while preserving the persisted `acpSessionId` for transparent `session/load`.
     return this.shutdownClient()
   }
 

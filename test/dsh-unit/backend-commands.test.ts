@@ -329,6 +329,21 @@ describe('conflict-free ACP backend slash command registration', () => {
     expect(registry.effectiveNames(agy2.agent)).toContain('commit-commands-commit')
     expect(registry.effectiveNames(agy2.agent)).toContain('grill-me')
 
+    // Missing worktree session under `<cwd>/.agents/worktrees/<name>` also inherits parent repo cached commands without spawning!
+    const agyMissingWt = createFakeAgent({
+      sessionId: 'sess_agy_missing_wt',
+      agentPreset: 'acp-antigravity',
+      cwd: '/tmp/.agents/worktrees/dsh-deleted-wt',
+    })
+    ;(agyMissingWt.agent.ctx as unknown as { get: (name: string) => unknown }).get = (name: string) => (
+      name === 'commands' ? registry.faceForAgent(agyMissingWt.agent) : undefined
+    )
+    agentsMap.set(agyMissingWt.sessionId, agyMissingWt.agent)
+    bridge.onAgentCreated({ agent: agyMissingWt.agent })
+    await new Promise(resolve => setTimeout(resolve, 20))
+    expect(spawner.pids).toHaveLength(spawnsBefore)
+    expect(registry.effectiveNames(agyMissingWt.agent)).toContain('commit-commands-commit')
+
     // Disabling registerBackendCommands live via reconfigure unregisters from all active sessions.
     await bridge.reconfigure({ ...config, registerBackendCommands: false })
     expect(registry.effectiveNames(agy1.agent)).not.toContain('grill-me')

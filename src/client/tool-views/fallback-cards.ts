@@ -225,10 +225,17 @@ export function renderPlanFallback(
   const active = plan.steps.find(step => step.status === 'in_progress')
     ?? plan.steps.find(step => step.status === 'failed')
     ?? plan.steps.find(step => step.status === 'pending')
-  const count = `Steps ${String(plan.completed)}/${String(plan.total)}`
+  const skipped = plan.skipped ?? plan.steps.filter(step => step.status === 'skipped').length
+  const failed = plan.failed ?? plan.steps.filter(step => step.status === 'failed').length
+  const extraCounts: string[] = []
+  if (failed > 0) extraCounts.push(`${String(failed)} failed`)
+  if (skipped > 0) extraCounts.push(`${String(skipped)} skipped`)
+  const baseCount = `Steps ${String(plan.completed)}/${String(plan.total)}`
+  const count = extraCounts.length > 0 ? `${baseCount} (${extraCounts.join(', ')})` : baseCount
+  const allFinished = plan.total > 0 && failed === 0 && (plan.completed + skipped) === plan.total
   const summaryText = active !== undefined
     ? `${count} · ${active.content}`
-    : plan.completed === plan.total
+    : allFinished
       ? `${count} · done`
       : count
   return h('details', { style: bodyStyle, 'data-acp-tool-fallback': 'plan' },

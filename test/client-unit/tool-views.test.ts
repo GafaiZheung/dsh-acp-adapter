@@ -290,7 +290,31 @@ describe('kind-aware client tool-view router & ErrorBoundary', () => {
       },
     }) as { type: unknown; props: Record<string, unknown> }
     expect(fiveStateSteps.props['data-acp-tool-fallback']).toBe('plan')
-    expect(JSON.stringify(fiveStateSteps)).toContain('Steps 1/3 · Build')
+    expect(JSON.stringify(fiveStateSteps)).toContain('Steps 1/3 (1 failed, 1 skipped) · Build')
+
+    const finishedWithSkip = card({
+      sessionId: 's1',
+      callId: 'c_steps_skip_done',
+      block: {
+        kind: 'tool-result',
+        call: {
+          name: 'acp_tool',
+          argsRaw: JSON.stringify({
+            title: 'update_steps',
+            kind: 'other',
+            input: JSON.stringify({
+              steps: [
+                { title: 'Inspect', status: 'done' },
+                { title: 'Optional check', status: 'skipped' },
+              ],
+            }),
+          }),
+        },
+        content: [{ type: 'text', text: '- [x] Inspect\n- [-] Optional check' }],
+      },
+    }) as { type: unknown; props: Record<string, unknown> }
+    expect(finishedWithSkip.props['data-acp-tool-fallback']).toBe('plan')
+    expect(JSON.stringify(finishedWithSkip)).toContain('Steps 1/2 (1 skipped) · done')
 
     const manageCard = card({
       sessionId: 's1',

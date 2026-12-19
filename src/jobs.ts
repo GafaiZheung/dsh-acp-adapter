@@ -1,5 +1,5 @@
 /**
- * DSH `ctx.jobs` bridge for ACP v2 background work.
+ * DSH `ctx.jobs` bridge for ACP v2 and dialect-observed ACP v1 background work.
  *
  * Uses structural interfaces matching `@deepseek-ai/dsh-jobs` so this plugin
  * stays decoupled from optional Host packages while integrating directly with
@@ -11,9 +11,12 @@
  *   `agent.ctx.get('jobs', false)?.attachController('acp-bridge')` so global
  *   presets (such as `minimal`) are never polluted and `dsh-tool-jobs` is never
  *   required.
- * - **Bounded cancellation**: `hooks.cancel()` is synchronous, idempotent,
- *   never throws, and starts a finite fallback timer so owner disposal or
- *   session archive can never hang waiting for an unresponsive external CLI.
+ * - **Bounded & honest cancellation**: when cancellation is accepted,
+ *   `hooks.cancel()` is synchronous, idempotent, and starts a finite fallback
+ *   timer so owner disposal or session archive can never hang waiting for an
+ *   unresponsive external CLI; when an ACP v1 task cannot be stopped
+ *   individually mid-turn, synchronous refusal propagates so `@deepseek-ai/dsh-jobs`
+ *   keeps the row `running` instead of faking a `killed` outcome.
  * - **Graceful degradation**: if `ctx.jobs` is unavailable or rejects with
  *   `JOB_LIMIT_REACHED`, active background tasks remain tracked locally (to
  *   pause idle process reclamation) without failing the active turn.

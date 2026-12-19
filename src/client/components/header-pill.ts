@@ -90,7 +90,7 @@ export function createHeaderPill(
     const tooltipLabel = `${snap.route.label} · ${phaseLabel}`
 
     const extraOptions = (snap.settings?.extraOptions ?? []).filter(opt => opt.options.length > 0 && opt.mutable !== false)
-    const turnBusy = session?.turnPhase !== undefined && session.turnPhase !== 'idle'
+    const optionLocked = paused || (session?.turnPhase !== undefined && session.turnPhase !== 'idle')
     const extraActionMap = new Map<string, { readonly configId: string; readonly value: string }>()
     let extraIdx = 0
     const extraMenuEntries: DshMenuEntry[] = []
@@ -109,7 +109,7 @@ export function createHeaderPill(
         extraMenuEntries.push({
           id: entryId,
           label: selected ? `✓ ${choice.name}` : choice.name,
-          ...(turnBusy || selected ? { disabled: true } : {}),
+          ...(optionLocked || selected ? { disabled: true } : {}),
         })
       }
     }
@@ -227,7 +227,7 @@ export function createHeaderPill(
               type: 'button',
               role: 'menuitem',
               className: 'acp-header-menu-item',
-              disabled: turnBusy || selected,
+              disabled: optionLocked || selected,
               onClick: closeOnClick(() => {
                 void store.select?.({ category: 'extra', configId: opt.id, value: choice.value })
               }),
