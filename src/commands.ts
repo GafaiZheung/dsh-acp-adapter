@@ -4,6 +4,7 @@ import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { ContentBlock, FileBlock, ImageBlock } from '@deepseek-ai/dsh-llm'
 import type { AcpBridgeService } from './bridge'
 import { acpPromptBlocks } from './attachments'
+import { ANTIGRAVITY_ORCHESTRATOR_EFFORT_UNAVAILABLE, isAntigravityOrchestratorModel } from './backends/builtins/antigravity'
 import type { QuestionsFace } from './questions'
 import { formatQuotaMeterLine, formatSessionCost } from './shared/quota-model'
 import { inspectLinkedWorktree } from './worktree'
@@ -120,6 +121,169 @@ export function registerAcpCommands(ctx: Context, bridge: AcpBridgeService): voi
   register('acp-model', 'Choose the model for this ACP session', setting('model'), { hint: 'Optional model ID' })
   register('acp-permissions', 'Choose the ACP backend permission mode', setting('mode'), { hint: 'Optional mode ID' })
   register('acp-effort', 'Choose the reasoning effort level for this ACP session', setting('thought_level'), { hint: 'Optional effort level ID' })
+  register('acp-option', 'Inspect or change any ACP session config option by id', async ({ agent, rawInput, signal }) => {
+    const key = String(agent.session.id)
+    if (activeSettings.has(key)) throw new Error('ACP settings are already open')
+    activeSettings.add(key)
+    try {
+      const binding = await bridge.bindingForCommand(agent)
+      if (agent.status === 'running' || binding.promptOpen) throw new Error('Stop or wait for the current ACP turn before changing settings')
+      return await agent.runMaintenance(async maintenanceSignal => {
+        const lifetime = AbortSignal.any([signal, maintenanceSignal])
+        const client = await binding.ensureClient(lifetime)
+        const allOptions = client.options
+        if (allOptions.length === 0) {
+          return `${binding.backend.label} did not advertise any ACP configOptions for this session.`
+        }
+        const trimmed = rawInput.trim()
+        if (trimmed === '' || trimmed === 'list') {
+          return allOptions.map(opt => {
+            const active = opt.options.find(c => c.value === opt.currentValue)
+            const state = opt.mutable === false ? ' (read-only)' : ''
+            return `• ${opt.id} (${opt.name}${state}): ${active?.name ?? opt.currentValue} [${opt.currentValue}]`
+          }).join('\n')
+        }
+        const spaceIdx = trimmed.search(/\s/u)
+        const configId = spaceIdx === -1 ? trimmed : trimmed.slice(0, spaceIdx)
+        const requestedValue = spaceIdx === -1 ? '' : trimmed.slice(spaceIdx + 1).trim()
+        const option = allOptions.find(opt => opt.id === configId)
+        if (option === undefined || option.mutable === false) {
+          throw new Error(`ACP option "${configId}" is unavailable or read-only. Run /acp-option list to inspect available ids.`)
+        }
+        let value = requestedValue
+        if (value === '') {
+          const service = ctx.get('userQuestions', false) as QuestionsFace | undefined
+          const choices = option.options.map(choice => ({
+            label: `${choice.name} [${choice.value}]${choice.value === option.currentValue ? ' ✓' : ''}`,
+            value: choice.value,
+            ...(choice.description == null ? {} : { description: choice.description }),
+          }))
+          if (service === undefined || choices.length === 0) {
+            return `${option.name} (${option.id}) · ${option.currentValue}\n${choices.map(choice => choice.label).join('\n')}`
+          }
+          const answer = await service.ask({
+            agent, signal: lifetime,
+            questions: [{ id: option.id, header: binding.backend.label, question: `${option.name} (${option.id})`, options: choices }],
+          })
+          const selected = answer.answers.find(item => item.id === option.id)?.selected[0]
+          if (selected === undefined) return `${option.name} · ${option.currentValue}`
+          value = choices.find(choice => choice.label === selected)?.value ?? ''
+        }
+        lifetime.throwIfAborted()
+        const updated = await binding.selectConfigOption(configId, value, lifetime)
+        const label = updated.options.find(choice => choice.value === updated.currentValue)?.name
+        return `${updated.name} · ${label ?? updated.currentValue}`
+      })
+    } finally {
+      activeSettings.delete(key)
+    }
+  }, { hint: 'Optional: list, <configId>, or <configId> <value>' })
+  register('acp-orchestrator', 'Configure ACP Orchestrator planner/executor controls or select an Orchestrator preset', async ({ agent, rawInput, signal }) => {
+    const key = String(agent.session.id)
+    if (activeSettings.has(key)) throw new Error('ACP settings are already open')
+    activeSettings.add(key)
+    try {
+      const binding = await bridge.bindingForCommand(agent)
+      if (agent.status === 'running' || binding.promptOpen) throw new Error('Stop or wait for the current ACP turn before changing settings')
+      return await agent.runMaintenance(async maintenanceSignal => {
+        const lifetime = AbortSignal.any([signal, maintenanceSignal])
+        const client = await binding.ensureClient(lifetime)
+        const ORCHESTRATOR_OPTION_RE = /(?:orchestrator|planner|executor|execution)/i
+        const dedicated = client.options.filter(opt =>
+          opt.category !== 'model'
+          && opt.category !== 'mode'
+          && opt.category !== 'thought_level'
+          && opt.mutable !== false
+          && opt.options.length > 0
+          && (ORCHESTRATOR_OPTION_RE.test(opt.id) || ORCHESTRATOR_OPTION_RE.test(opt.category ?? '') || ORCHESTRATOR_OPTION_RE.test(opt.name)),
+        )
+        const requested = rawInput.trim()
+        if (dedicated.length > 0) {
+          const service = ctx.get('userQuestions', false) as QuestionsFace | undefined
+          if (service === undefined || requested === 'list') {
+            return dedicated.map(opt => {
+              const active = opt.options.find(c => c.value === opt.currentValue)
+              return `• ${opt.name} (${opt.id}): ${active?.name ?? opt.currentValue} [${opt.currentValue}]`
+            }).join('\n')
+          }
+          const choiceMap = new Map<string, readonly { label: string; value: string; description?: string }[]>()
+          const questions = dedicated.map(opt => {
+            const choices = opt.options.map(choice => ({
+              label: `${choice.name} [${choice.value}]${choice.value === opt.currentValue ? ' ✓' : ''}`,
+              value: choice.value,
+              ...(choice.description == null ? {} : { description: choice.description }),
+            }))
+            choiceMap.set(opt.id, choices)
+            return {
+              id: opt.id,
+              header: binding.backend.label,
+              question: opt.name,
+              options: choices,
+            }
+          })
+          const answer = await service.ask({ agent, signal: lifetime, questions })
+          const results: string[] = []
+          for (const opt of dedicated) {
+            const selected = answer.answers.find(item => item.id === opt.id)?.selected[0]
+            if (selected === undefined) continue
+            const targetValue = choiceMap.get(opt.id)?.find(c => c.label === selected)?.value
+            if (targetValue === undefined) continue
+            const liveOpt = client.options.find(c => c.id === opt.id)
+            if (liveOpt === undefined || !liveOpt.options.some(c => c.value === targetValue)) continue
+            const updated = liveOpt.currentValue === targetValue
+              ? liveOpt
+              : await binding.selectConfigOption(opt.id, targetValue, lifetime)
+            const label = updated.options.find(c => c.value === updated.currentValue)?.name
+            results.push(`${updated.name} · ${label ?? updated.currentValue}`)
+          }
+          return results.length > 0 ? results.join('\n') : 'Orchestrator settings unchanged.'
+        }
+
+        const modelOption = client.options.find(opt => opt.category === 'model')
+        const orchestratorChoices = modelOption?.options.filter(choice => isAntigravityOrchestratorModel(choice.value, choice.name)) ?? []
+        if (modelOption === undefined || orchestratorChoices.length === 0) {
+          return `${binding.backend.label} does not advertise Orchestrator models or planner/executor configOptions for this session.`
+        }
+        if (requested === 'list') {
+          const choices = orchestratorChoices.map(choice =>
+            `${choice.name} [${choice.value}]${choice.value === modelOption.currentValue ? ' ✓' : ''}`,
+          )
+          return `${choices.join('\n')}\n\n${ANTIGRAVITY_ORCHESTRATOR_EFFORT_UNAVAILABLE}`
+        }
+        let target = requested
+        if (target === '') {
+          const service = ctx.get('userQuestions', false) as QuestionsFace | undefined
+          const choices = orchestratorChoices.map(choice => ({
+            label: `${choice.name} [${choice.value}]${choice.value === modelOption.currentValue ? ' ✓' : ''}`,
+            value: choice.value,
+            ...(choice.description == null ? {} : { description: choice.description }),
+          }))
+          if (service === undefined) {
+            return `${choices.map(c => c.label).join('\n')}\n\n${ANTIGRAVITY_ORCHESTRATOR_EFFORT_UNAVAILABLE}`
+          }
+          const answer = await service.ask({
+            agent, signal: lifetime,
+            questions: [{
+              id: modelOption.id,
+              header: `${binding.backend.label} Orchestrator`,
+              question: 'Choose an Orchestrator preset model (planner/executor sub-models are server-managed in current agy acp)',
+              options: choices,
+            }],
+          })
+          const selected = answer.answers.find(item => item.id === modelOption.id)?.selected[0]
+          if (selected === undefined) return `${modelOption.name} · ${modelOption.currentValue}`
+          target = choices.find(choice => choice.label === selected)?.value ?? ''
+        }
+        if (target === '') return `${modelOption.name} · ${modelOption.currentValue}`
+        lifetime.throwIfAborted()
+        const updated = await binding.selectOption('model', target, lifetime)
+        const label = updated.options.find(choice => choice.value === updated.currentValue)?.name
+        return `${updated.name} · ${label ?? updated.currentValue}\n${ANTIGRAVITY_ORCHESTRATOR_EFFORT_UNAVAILABLE}`
+      })
+    } finally {
+      activeSettings.delete(key)
+    }
+  }, { hint: 'Optional: list or Orchestrator model ID' })
   const control = (run: (input: Invocation) => Promise<string>) => async (input: Invocation): Promise<string> => {
     const id = String(input.agent.session.id)
     if (activeControls.has(id)) throw new Error('An ACP session action is still in progress')
@@ -195,10 +359,17 @@ export function registerAcpCommands(ctx: Context, bridge: AcpBridgeService): voi
     }
     return lines.join('\n')
   }, { hint: 'Optional: refresh or check' })
-  register('acp-cmd', 'List or invoke an ACP backend-advertised slash command', control(async ({ agent, rawInput, signal }) => {
+  register('acp-cmd', 'List or invoke an ACP backend-advertised slash command', control(async ({ agent, rawInput, attachments, signal }) => {
     const binding = await bridge.bindingForCommand(agent)
     const trimmed = rawInput.trim()
     if (trimmed === '' || trimmed === 'list') {
+      const resolved = bridge.resolvedBackendCommands?.(agent.session.id) ?? []
+      if (resolved.length > 0) {
+        return resolved.map(cmd => {
+          const aliasNote = cmd.aliased ? ` (→ /${cmd.wireName})` : ''
+          return `/${cmd.dshName}${aliasNote} — ${cmd.description}`
+        }).join('\n')
+      }
       const commands = binding.availableCommands
       if (commands.length === 0) {
         return `${binding.backend.label} has not advertised any ACP slash commands yet.`
@@ -207,12 +378,19 @@ export function registerAcpCommands(ctx: Context, bridge: AcpBridgeService): voi
         .map(cmd => `/${cmd.name}${cmd.description ? ` — ${cmd.description}` : ''}${cmd.inputHint ? ` (${cmd.inputHint})` : ''}`)
         .join('\n')
     }
-    const outgoing = trimmed.startsWith('/') ? trimmed : `/${trimmed}`
-    await agent.whenIdle()
+    if (binding.paused) throw new Error('ACP session is paused. Run /acp-resume before sending commands.')
+    if (attachments.some(block => block.type === 'image') && bridge.supportsImages?.(binding.backend.id) === false) {
+      throw new Error(`${binding.backend.label} does not support image attachments.`)
+    }
     signal.throwIfAborted()
-    agent.followup(createUserMessage({ content: [{ type: 'text', text: outgoing }], source: { kind: 'user' } }))
-    return `Sent ACP command ${outgoing}`
-  }), { hint: 'Command name and arguments, or "list"' })
+    const outgoing = trimmed.startsWith('/') ? trimmed : `/${trimmed}`
+    const content: ContentBlock[] = [{ type: 'text', text: outgoing }, ...attachments]
+    const queued = agent.status === 'running' || binding.promptOpen
+    agent.followup(createUserMessage({ content, source: { kind: 'user' } }))
+    return queued
+      ? `Queued ACP command ${outgoing} for the next turn`
+      : `Sent ACP command ${outgoing}`
+  }), { hint: 'Command name and arguments, or "list"', attachments: true })
   register('acp-pause', 'Pause the ACP session and preserve queued messages', control(async ({ agent }) => {
     const binding = await bridge.bindingForCommand(agent)
     await binding.setPaused(true)

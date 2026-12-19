@@ -6,6 +6,7 @@
  */
 import { BUILTIN_DESCRIPTORS, BUILTIN_DESCRIPTOR_MAP, BUILTIN_DIALECTS } from './builtins/index'
 import type { BackendDescriptor, BackendDialect, DialectMatchContext } from './types'
+import { extractPlanStepsFromTool } from '../shared/plan-model'
 import { BUILTIN_COMPANION_RULES } from '../shared/question-model'
 import type { CompanionFieldRule } from '../shared/question-model'
 
@@ -15,6 +16,9 @@ const GENERIC_DIALECT: BackendDialect = {
   quirks: {
     recycleAfterCancel: false,
     stderrNoisePatterns: [/UNDICI-EHPA|--trace-warnings/u],
+  },
+  extractPlanFromToolCall(input) {
+    return extractPlanStepsFromTool(input)
   },
 }
 

@@ -10,7 +10,7 @@
  * a token-styled native `<details>` popover in minimal environments without
  * host primitives. Completely hidden on non-ACP sessions.
  */
-import type { ComposerActionKind, ComposerSessionState, ComposerSettings } from '../../composer-contract'
+import type { ComposerActionKind, ComposerChange, ComposerSessionState, ComposerSettings } from '../../composer-contract'
 import {
   QUOTA_PILL_WARN_PERCENT,
   formatSessionCost,
@@ -30,6 +30,7 @@ export interface HeaderStoreLike {
     readonly sessionState?: ComposerSessionState
   }
   load(fresh?: boolean): Promise<unknown>
+  select?(change: ComposerChange): Promise<unknown>
   runAction(action: ComposerActionKind): Promise<unknown>
   copyDiagnostics(): Promise<string>
 }
@@ -162,7 +163,37 @@ export function createHeaderPill(
       )
       : null
 
+    const extraOptions = (snap.settings?.extraOptions ?? []).filter(opt => opt.options.length > 0 && opt.mutable !== false)
+    const optionLocked = paused || (session?.turnPhase !== undefined && session.turnPhase !== 'idle')
+    const extraActionMap = new Map<string, { readonly configId: string; readonly value: string }>()
+    let extraIdx = 0
+    const extraMenuEntries: DshMenuEntry[] = []
+    for (const opt of extraOptions) {
+      extraMenuEntries.push({ type: 'separator', id: `sep-extra-${opt.id}` })
+      const currentChoice = opt.options.find(c => c.value === opt.currentValue)
+      extraMenuEntries.push({
+        type: 'label',
+        id: `label-extra-${opt.id}`,
+        text: `${opt.name}: ${currentChoice?.name ?? opt.currentValue}`,
+      })
+      for (const choice of opt.options) {
+        const entryId = `extra-${String(extraIdx++)}`
+        extraActionMap.set(entryId, { configId: opt.id, value: choice.value })
+        const selected = choice.value === opt.currentValue
+        extraMenuEntries.push({
+          id: entryId,
+          label: selected ? `✓ ${choice.name}` : choice.name,
+          ...(optionLocked || selected ? { disabled: true } : {}),
+        })
+      }
+    }
+
     const runMenuAction = (id: string): void => {
+      const extraTarget = extraActionMap.get(id)
+      if (extraTarget !== undefined) {
+        void store.select?.({ category: 'extra', configId: extraTarget.configId, value: extraTarget.value })
+        return
+      }
       switch (id) {
         case 'resume':
         case 'pause':
@@ -257,6 +288,33 @@ export function createHeaderPill(
           anchor,
         },
           h('div', { className: 'acp-header-menu-status' }, statusMeta),
+          ...extraOptions.flatMap((opt) => {
+            const currentChoice = opt.options.find(c => c.value === opt.currentValue)
+            return [
+              h('div', { key: `sep-extra-${opt.id}`, className: 'acp-header-menu-sep', role: 'separator' }),
+              h('div', { key: `label-extra-${opt.id}`, className: 'acp-header-menu-status' }, `${opt.name}: ${currentChoice?.name ?? opt.currentValue}`),
+              h('div', { key: `group-extra-${opt.id}`, className: 'acp-header-menu-actions' },
+                ...opt.options.map((choice) => {
+                  const selected = choice.value === opt.currentValue
+                  return h(Button, {
+                    key: `extra-${opt.id}-${choice.value}`,
+                    size: 'sm',
+                    variant: 'ghost',
+                    role: 'menuitem',
+                    disabled: optionLocked || selected,
+                    className: 'acp-header-menu-action',
+                    'data-acp-extra-option': `${opt.id}:${choice.value}`,
+                    onClick: () => {
+                      setOpen(false)
+                      void store.select?.({ category: 'extra', configId: opt.id, value: choice.value })
+                    },
+                  },
+                    h('span', { className: 'acp-header-menu-action-label' }, selected ? `✓ ${choice.name}` : choice.name),
+                  )
+                }),
+              ),
+            ]
+          }),
           h('div', { className: 'acp-header-menu-sep', role: 'separator' }),
           quotaPanel,
           h('div', { className: 'acp-header-menu-sep', role: 'separator' }),
@@ -277,6 +335,7 @@ export function createHeaderPill(
 
       const items: DshMenuEntry[] = [
         { type: 'label', id: 'status', text: statusMeta },
+        ...extraMenuEntries,
         { type: 'separator', id: 'sep-status' },
         paused
           ? { id: 'resume', label: tr('acpActionResume', 'Resume'), icon: iconOf(primitives.IconPlayOutlineRegular) }
@@ -328,6 +387,22 @@ export function createHeaderPill(
         quotaPanel === null ? null : h('div', { className: 'acp-header-menu-sep', role: 'separator' }),
         quotaPanel,
         quotaPanel === null ? null : h('div', { className: 'acp-header-menu-sep', role: 'separator' }),
+        ...extraOptions.flatMap(opt => [
+          h('div', { key: `meta-${opt.id}`, className: 'acp-header-menu-meta' }, opt.name),
+          ...opt.options.map(choice => {
+            const selected = choice.value === opt.currentValue
+            return h('button', {
+              key: `extra-${opt.id}-${choice.value}`,
+              type: 'button',
+              role: 'menuitem',
+              className: 'acp-header-menu-item',
+              disabled: optionLocked || selected,
+              onClick: closeOnClick(() => {
+                void store.select?.({ category: 'extra', configId: opt.id, value: choice.value })
+              }),
+            }, selected ? `✓ ${choice.name}` : choice.name)
+          }),
+        ]),
         paused
           ? h('button', { key: 'resume', type: 'button', role: 'menuitem', className: 'acp-header-menu-item', onClick: closeOnClick(() => runMenuAction('resume')) }, tr('acpActionResume', 'Resume'))
           : h('button', { key: 'pause', type: 'button', role: 'menuitem', className: 'acp-header-menu-item', onClick: closeOnClick(() => runMenuAction('pause')) }, tr('acpActionPause', 'Pause')),

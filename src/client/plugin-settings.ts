@@ -19,6 +19,7 @@ const DEFAULTS: Readonly<Record<string, unknown>> = {
   catalogCacheTtlMs: 24 * 60 * 60 * 1000,
   includeBuiltins: true,
   registerPresets: true,
+  registerBackendCommands: true,
   experimentalAcpV2: true,
   sidebarIconPlacement: 'trailing',
   shellPathProbe: false,
@@ -108,6 +109,8 @@ export interface AcpSettingsState {
   readonly includeBuiltinsOverridden: boolean
   readonly registerPresets: boolean
   readonly registerPresetsOverridden: boolean
+  readonly registerBackendCommands: boolean
+  readonly registerBackendCommandsOverridden: boolean
   readonly experimentalAcpV2: boolean
   readonly experimentalAcpV2Overridden: boolean
   readonly sidebarIconPlacement: 'leading' | 'trailing'
@@ -157,7 +160,7 @@ function parseField(path: readonly string[], text: string): ParsedField | undefi
   if (k === 'catalogCacheTtlMs') return parseIntRange(text, 0, MAX_TTL_MS)
   if (k === 'sidebarIconPlacement') return text === 'leading' || text === 'trailing' ? { kind: 'set', value: text } : undefined
   if (k === 'b.command') { const s = text.trim(); return s === '' ? { kind: 'unset' } : { kind: 'set', value: s } }
-  if (k === 'includeBuiltins' || k === 'registerPresets' || k === 'experimentalAcpV2' || k === 'shellPathProbe' || k === 'debug' || k === 'b.enabled') {
+  if (k === 'includeBuiltins' || k === 'registerPresets' || k === 'registerBackendCommands' || k === 'experimentalAcpV2' || k === 'shellPathProbe' || k === 'debug' || k === 'b.enabled') {
     return text === 'true' ? { kind: 'set', value: true } : text === 'false' ? { kind: 'set', value: false } : undefined
   }
   return undefined
@@ -247,7 +250,7 @@ export class AcpSettingsController {
       const k = path[0]!
       if (k === 'sidebarIconPlacement') return raw === 'leading' ? 'leading' : 'trailing'
       if (k === 'maxConcurrentSessions' || k === 'catalogCacheTtlMs') return typeof raw === 'number' ? raw : DEFAULTS[k]
-      if (k === 'includeBuiltins' || k === 'registerPresets' || k === 'experimentalAcpV2') return raw !== false
+      if (k === 'includeBuiltins' || k === 'registerPresets' || k === 'registerBackendCommands' || k === 'experimentalAcpV2') return raw !== false
       if (k === 'shellPathProbe' || k === 'debug') return raw === true
     }
     if (path.length === 3 && path[0] === 'backends') {
@@ -310,6 +313,7 @@ export class AcpSettingsController {
     const catalogCacheTtlMs = this.field(snap, ['catalogCacheTtlMs'], num)
     const [includeBuiltins, includeBuiltinsOverridden] = this.toggle(snap, ['includeBuiltins'])
     const [registerPresets, registerPresetsOverridden] = this.toggle(snap, ['registerPresets'])
+    const [registerBackendCommands, registerBackendCommandsOverridden] = this.toggle(snap, ['registerBackendCommands'])
     const [experimentalAcpV2, experimentalAcpV2Overridden] = this.toggle(snap, ['experimentalAcpV2'])
     const [shellPathProbe, shellPathProbeOverridden] = this.toggle(snap, ['shellPathProbe'])
     const [debug, debugOverridden] = this.toggle(snap, ['debug'])
@@ -365,6 +369,8 @@ export class AcpSettingsController {
       includeBuiltinsOverridden,
       registerPresets,
       registerPresetsOverridden,
+      registerBackendCommands,
+      registerBackendCommandsOverridden,
       experimentalAcpV2,
       experimentalAcpV2Overridden,
       sidebarIconPlacement,
@@ -395,6 +401,7 @@ function tr(t: TranslateSeat | undefined, key: string, params?: Record<string, s
 const TOGGLE_ROWS = [
   { key: 'includeBuiltins', id: 'include-builtins', label: 'acpSettingsIncludeBuiltinsLabel', hint: 'acpSettingsIncludeBuiltinsHint' },
   { key: 'registerPresets', id: 'register-presets', label: 'acpSettingsRegisterPresetsLabel', hint: 'acpSettingsRegisterPresetsHint' },
+  { key: 'registerBackendCommands', id: 'register-backend-commands', label: 'acpSettingsRegisterBackendCommandsLabel', hint: 'acpSettingsRegisterBackendCommandsHint' },
   { key: 'experimentalAcpV2', id: 'experimental-v2', label: 'acpSettingsExperimentalV2Label', hint: 'acpSettingsExperimentalV2Hint' },
   { key: 'shellPathProbe', id: 'shell-path-probe', label: 'acpSettingsShellPathProbeLabel', hint: 'acpSettingsShellPathProbeHint' },
   { key: 'debug', id: 'debug', label: 'acpSettingsDebugLabel', hint: 'acpSettingsDebugHint' },

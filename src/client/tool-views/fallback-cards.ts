@@ -31,6 +31,23 @@ const pillStyle = {
   marginInlineStart: 8,
 }
 
+function shortTaskId(taskId: string | undefined): string | undefined {
+  if (taskId === undefined || taskId.trim() === '') return undefined
+  const trimmed = taskId.trim()
+  const slash = trimmed.lastIndexOf('/')
+  return slash >= 0 && slash < trimmed.length - 1 ? trimmed.slice(slash + 1) : trimmed
+}
+
+function stepGlyph(status: string): string {
+  switch (status) {
+    case 'completed': return '✓'
+    case 'in_progress': return '◐'
+    case 'skipped': return '⊘'
+    case 'failed': return '✗'
+    default: return '○'
+  }
+}
+
 export function renderTerminalFallback(
   React: FallbackReactLike,
   input: {
@@ -45,6 +62,9 @@ export function renderTerminalFallback(
   const cwd = input.details?.terminal?.cwd
   const exit = input.details?.terminal?.exitCode
   const signal = input.details?.terminal?.signal
+  const bgTag = input.details?.task?.isBackgroundLaunch === true
+    ? `bg: ${shortTaskId(input.details.task.taskId) ?? 'task'}`
+    : undefined
   const statusLabel = signal !== undefined ? `signal ${signal}`
     : exit !== undefined ? `exit ${String(exit)}`
       : input.isError ? 'failed' : undefined
@@ -54,6 +74,7 @@ export function renderTerminalFallback(
     { style: { fontWeight: 500, fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace', fontSize: 12 } },
     `$ ${cmd}`,
     cwd ? h('span', { style: { opacity: 0.7, marginInlineStart: 8 } }, cwd) : null,
+    bgTag ? h('span', { style: pillStyle }, bgTag) : null,
     statusLabel ? h('span', { style: pillStyle }, statusLabel) : null,
   )
 
@@ -182,6 +203,77 @@ export function renderQuestionFallback(
           field.detail ? ` · ${field.detail}` : '',
           field.options?.length ? ` · ${field.options.map(choice => choice.label).join(' / ')}` : ''))),
     h('small', { role: 'status' }, input.status),
+  )
+}
+
+export function renderPlanFallback(
+  React: FallbackReactLike,
+  input: {
+    readonly title: string
+    readonly details?: AcpToolDetails
+    readonly output: string
+  },
+): unknown {
+  const h = React.createElement
+  const plan = input.details?.plan
+  if (plan === undefined || plan.steps.length === 0) {
+    return renderGenericFallback(React, {
+      title: input.title,
+      output: input.output,
+    })
+  }
+  const active = plan.steps.find(step => step.status === 'in_progress')
+    ?? plan.steps.find(step => step.status === 'failed')
+    ?? plan.steps.find(step => step.status === 'pending')
+  const skipped = plan.skipped ?? plan.steps.filter(step => step.status === 'skipped').length
+  const failed = plan.failed ?? plan.steps.filter(step => step.status === 'failed').length
+  const extraCounts: string[] = []
+  if (failed > 0) extraCounts.push(`${String(failed)} failed`)
+  if (skipped > 0) extraCounts.push(`${String(skipped)} skipped`)
+  const baseCount = `Steps ${String(plan.completed)}/${String(plan.total)}`
+  const count = extraCounts.length > 0 ? `${baseCount} (${extraCounts.join(', ')})` : baseCount
+  const allFinished = plan.total > 0 && failed === 0 && (plan.completed + skipped) === plan.total
+  const summaryText = active !== undefined
+    ? `${count} · ${active.content}`
+    : allFinished
+      ? `${count} · done`
+      : count
+  return h('details', { style: bodyStyle, 'data-acp-tool-fallback': 'plan' },
+    h('summary', { style: { cursor: 'pointer', fontWeight: 500 } }, summaryText),
+    h('ul', { style: { margin: '6px 0 0', paddingInlineStart: 18, listStyle: 'none' } },
+      ...plan.steps.map((step, index) => h('li', {
+        key: `${step.content}-${String(index)}`,
+        'data-status': step.status,
+        style: {
+          margin: '2px 0',
+          opacity: step.status === 'skipped' ? 0.6 : step.status === 'completed' ? 0.8 : 1,
+          textDecoration: step.status === 'skipped' ? 'line-through' : undefined,
+        },
+      }, `${stepGlyph(step.status)} ${step.content}`))),
+  )
+}
+
+export function renderTaskFallback(
+  React: FallbackReactLike,
+  input: {
+    readonly title: string
+    readonly details?: AcpToolDetails
+    readonly output: string
+  },
+): unknown {
+  const h = React.createElement
+  const task = input.details?.task
+  const shortId = shortTaskId(task?.taskId)
+  const label = task === undefined
+    ? input.title
+    : `Manage task · ${task.action}${shortId === undefined ? '' : ` ${shortId}`}`
+  if (input.output === '') {
+    return h('div', { style: bodyStyle, 'data-acp-tool-fallback': 'task' },
+      h('span', { style: { fontWeight: 500 } }, label))
+  }
+  return h('details', { style: bodyStyle, 'data-acp-tool-fallback': 'task' },
+    h('summary', { style: { cursor: 'pointer', fontWeight: 500 } }, label),
+    h('pre', { style: codeStyle }, input.output),
   )
 }
 

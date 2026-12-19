@@ -1584,6 +1584,10 @@ export class StdioAcpClient implements AcpClient {
     return this.optionManager.selectOption(this.requirePeer(), this.sessionId, option, value, signal)
   }
 
+  async selectOptionById(configId: string, value: string, signal: AbortSignal): Promise<AcpSessionOption> {
+    return this.optionManager.selectOptionById(this.requirePeer(), this.sessionId, configId, value, signal)
+  }
+
   async setOption(id: string, value: string, signal: AbortSignal): Promise<void> {
     await this.optionManager.setOption(this.requirePeer(), this.sessionId, id, value, signal)
   }

@@ -8,11 +8,14 @@
 import type { BackendSetup } from '../backend-guidance'
 import type { AcpSessionOption } from '../acp/interaction'
 import type {
+  AcpAvailableCommand,
   AcpLogger,
   AcpProcessSpawner,
   AcpQuotaSnapshot,
+  AcpToolUpdateStatus,
   ResumeStrategy,
 } from '../acp/types'
+import type { CanonicalPlanStep } from '../shared/plan-model'
 import type { CompanionFieldRule } from '../shared/question-model'
 import type { AcpToolDetails } from '../shared/tool-presentation'
 
@@ -61,8 +64,42 @@ export interface QuotaProbeContext {
   readonly logger?: AcpLogger
 }
 
+/** Pure background-task lifecycle directive emitted by a dialect for ACP v1 tool calls. */
+export type DialectBackgroundDirective =
+  | {
+      readonly action: 'started'
+      readonly taskId: string
+      readonly kind: 'terminal' | 'tool_call'
+      readonly label: string
+      readonly cwd?: string
+      readonly isDaemon?: boolean
+      readonly logFilePath?: string
+      readonly initialOutput?: string
+    }
+  | {
+      readonly action: 'updated'
+      readonly taskId: string
+      readonly label?: string
+      readonly progress?: string
+      readonly output?: string
+    }
+  | {
+      readonly action: 'settled'
+      readonly taskId: string
+      readonly status: 'completed' | 'killed' | 'failed'
+      readonly detail?: string
+    }
+  | {
+      readonly action: 'reconcile_active'
+      readonly activeTaskIds: readonly string[]
+    }
+
 export interface BackendDialect {
   readonly id: string
+  /** Short command prefix used for conflict-free slash-command aliases (e.g. `agy`, `claude`). */
+  readonly slashPrefix?: string
+  /** Static baseline slash commands seeded before the first CLI spawn (replaced once cached/live commands arrive). */
+  readonly staticCommands?: readonly AcpAvailableCommand[]
   /** Match by configured backend id or negotiated `initialize.agentInfo`. */
   matches(context: DialectMatchContext): boolean
   readonly quirks?: BackendQuirks
@@ -70,6 +107,31 @@ export interface BackendDialect {
   readonly companionFieldRule?: CompanionFieldRule
   /** Optional vendor-specific tool-call normalization hook. */
   normalizeToolCall?(raw: Record<string, unknown>, base: AcpToolDetails): AcpToolDetails
+  /**
+   * Optional vendor-specific step/checklist extractor for backends that emit
+   * checklists through tool calls (`update_steps`, `TodoWrite`, `todowrite`,
+   * `update_plan`) instead of native ACP `plan` session updates.
+   */
+  extractPlanFromToolCall?(input: {
+    readonly title: string
+    readonly kind?: string
+    readonly rawInput?: unknown
+    readonly text?: string
+  }): readonly CanonicalPlanStep[] | undefined
+  /**
+   * Optional pure observer mapping ACP v1 background tool calls (`run_command`,
+   * `schedule`, `manage_task`, `Bash`, `TaskStop`, …) into `ctx.jobs` directives.
+   */
+  observeBackgroundTool?(input: {
+    readonly phase: 'start' | 'settled'
+    readonly callId: string
+    readonly title: string
+    readonly kind?: string
+    readonly rawInput?: unknown
+    readonly text?: string
+    readonly rawOutput?: unknown
+    readonly status?: AcpToolUpdateStatus
+  }): readonly DialectBackgroundDirective[] | undefined
   /**
    * Optional vendor-specific session option normalization hook.
    * Runs after generic ACP `configOptions`/`modes`/`models` parsing so a dialect

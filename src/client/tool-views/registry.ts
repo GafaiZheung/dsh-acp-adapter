@@ -24,9 +24,11 @@ import type { AcpToolDetails, AcpToolFileDiff, NormalizedAcpToolKind } from '../
 import {
   renderDiffFallback,
   renderGenericFallback,
+  renderPlanFallback,
   renderQuestionFallback,
   renderReadFallback,
   renderSearchFallback,
+  renderTaskFallback,
   renderTerminalFallback,
   renderWebFallback,
 } from './fallback-cards'
@@ -179,12 +181,14 @@ function extractDetails(
   title: string,
   kind: NormalizedAcpToolKind,
   rawInput: unknown,
+  visibleOutput: string,
   existing?: AcpToolDetails,
 ): AcpToolDetails {
   const extracted = extractKindMetadata({
     kind,
     title,
     rawInput,
+    ...(visibleOutput === '' ? {} : { text: visibleOutput }),
     diffs: existing?.diffs,
     locations: existing?.locations,
   })
@@ -198,6 +202,8 @@ function extractDetails(
     ...(existing?.read !== undefined ? { read: existing.read } : extracted.read !== undefined ? { read: extracted.read } : {}),
     ...(existing?.search !== undefined ? { search: existing.search } : extracted.search !== undefined ? { search: extracted.search } : {}),
     ...(existing?.web !== undefined ? { web: existing.web } : extracted.web !== undefined ? { web: extracted.web } : {}),
+    ...(existing?.plan !== undefined ? { plan: existing.plan } : extracted.plan !== undefined ? { plan: extracted.plan } : {}),
+    ...(existing?.task !== undefined ? { task: existing.task } : extracted.task !== undefined ? { task: extracted.task } : {}),
   }
 }
 
@@ -425,6 +431,36 @@ function resolveNativeRoute(
     return resolveGenericRoute(ctx, block, input)
   }
 
+  if (kind === 'plan') {
+    const plan = details.plan
+    if (plan !== undefined && plan.steps.length > 0) {
+      const fitsNativeTodo = plan.steps.every(
+        step => step.status === 'pending' || step.status === 'in_progress' || step.status === 'completed',
+      )
+      if (fitsNativeTodo) {
+        const todoEntry = nativeEntry(ctx, 'todo_write')
+        if (todoEntry !== undefined) {
+          const argsObj = {
+            todos: plan.steps.map(step => ({ content: step.content, status: step.status })),
+          }
+          return {
+            key: 'todo_write',
+            entry: todoEntry,
+            toolName: 'todo_write',
+            viewBlock: adaptBlock(block, 'todo_write', argsObj),
+          }
+        }
+      }
+      // Render our compact 5-state checklist card instead of dumping raw JSON into DetailsRow.
+      return undefined
+    }
+    return resolveGenericRoute(ctx, block, input)
+  }
+
+  if (details.task !== undefined && details.task.isBackgroundLaunch !== true) {
+    return undefined
+  }
+
   if (kind === 'question') {
     const askEntry = nativeEntry(ctx, 'ask_user_question')
     const questionEntry = askEntry ?? findFirstNativeEntry(ctx, GENERIC_PROBE_KEYS)
@@ -481,10 +517,16 @@ export function createKindAwareToolCard(React: ReactToolViewRuntime, ctx: Client
       rawInput: input,
       hasDiffs: (rawMetaDetails?.diffs?.length ?? 0) > 0,
     })
-    const details = extractDetails(name, kind, input, rawMetaDetails)
+    const details = extractDetails(name, kind, input, visibleOutput, rawMetaDetails)
     const parsedQuestion = kind === 'question' ? parseDisplayQuestions(input) : undefined
 
     const renderFallback = (): unknown => {
+      if (kind === 'plan') {
+        return renderPlanFallback(React, { title: name, details, output: visibleOutput })
+      }
+      if (details.task !== undefined && details.task.isBackgroundLaunch !== true) {
+        return renderTaskFallback(React, { title: name, details, output: visibleOutput })
+      }
       switch (kind) {
         case 'execute':
           return renderTerminalFallback(React, { title: name, details, output: visibleOutput, isError: block.isError })

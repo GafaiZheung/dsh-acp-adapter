@@ -232,6 +232,130 @@ describe('kind-aware client tool-view router & ErrorBoundary', () => {
     expect(scheduleCard.type).toBe('native-generic')
   })
 
+  it('routes 3-state update_steps to native todo_write and renders 5-state steps and manage_task with compact fallback cards', () => {
+    const { card } = makeHarness({
+      todo_write: { component: 'native-todo' },
+      get_goal: { component: 'native-generic' },
+    })
+
+    const nativeSteps = card({
+      sessionId: 's1',
+      callId: 'c_steps_3',
+      block: {
+        kind: 'tool-result',
+        call: {
+          name: 'acp_tool',
+          argsRaw: JSON.stringify({
+            title: 'update_steps',
+            kind: 'other',
+            input: JSON.stringify({
+              steps: [
+                { title: 'Inspect', status: 'done' },
+                { title: 'Edit', status: 'in_progress' },
+              ],
+            }),
+          }),
+        },
+        content: [{ type: 'text', text: '- [x] Inspect\n- [/] Edit' }],
+      },
+    }) as { type: unknown; props: Record<string, unknown> }
+    expect(nativeSteps.type).toBe('native-todo')
+    const todoBlock = nativeSteps.props['block'] as { call: { name: string }; args: FakeToolArgs }
+    expect(todoBlock.call.name).toBe('todo_write')
+    expect(todoBlock.args.value('todos')).toEqual([
+      { content: 'Inspect', status: 'completed' },
+      { content: 'Edit', status: 'in_progress' },
+    ])
+
+    const fiveStateSteps = card({
+      sessionId: 's1',
+      callId: 'c_steps_5',
+      block: {
+        kind: 'tool-result',
+        call: {
+          name: 'acp_tool',
+          argsRaw: JSON.stringify({
+            title: 'update_steps',
+            kind: 'other',
+            input: JSON.stringify({
+              steps: [
+                { title: 'Inspect', status: 'done' },
+                { title: 'Skip', status: 'skipped' },
+                { title: 'Build', status: 'failed' },
+              ],
+            }),
+          }),
+        },
+        content: [{ type: 'text', text: '- [x] Inspect\n- [-] Skip\n- [!] Build' }],
+      },
+    }) as { type: unknown; props: Record<string, unknown> }
+    expect(fiveStateSteps.props['data-acp-tool-fallback']).toBe('plan')
+    expect(JSON.stringify(fiveStateSteps)).toContain('Steps 1/3 (1 failed, 1 skipped) · Build')
+
+    const finishedWithSkip = card({
+      sessionId: 's1',
+      callId: 'c_steps_skip_done',
+      block: {
+        kind: 'tool-result',
+        call: {
+          name: 'acp_tool',
+          argsRaw: JSON.stringify({
+            title: 'update_steps',
+            kind: 'other',
+            input: JSON.stringify({
+              steps: [
+                { title: 'Inspect', status: 'done' },
+                { title: 'Optional check', status: 'skipped' },
+              ],
+            }),
+          }),
+        },
+        content: [{ type: 'text', text: '- [x] Inspect\n- [-] Optional check' }],
+      },
+    }) as { type: unknown; props: Record<string, unknown> }
+    expect(finishedWithSkip.props['data-acp-tool-fallback']).toBe('plan')
+    expect(JSON.stringify(finishedWithSkip)).toContain('Steps 1/2 (1 skipped) · done')
+
+    const manageCard = card({
+      sessionId: 's1',
+      callId: 'c_manage',
+      block: {
+        kind: 'tool-result',
+        call: {
+          name: 'acp_tool',
+          argsRaw: JSON.stringify({
+            title: 'manage_task',
+            kind: 'other',
+            input: JSON.stringify({ Action: 'kill', TaskId: 'conv/task-42' }),
+          }),
+        },
+        content: [{ type: 'text', text: 'Task "conv/task-42" cancelled.' }],
+      },
+    }) as { type: unknown; props: Record<string, unknown> }
+    expect(manageCard.props['data-acp-tool-fallback']).toBe('task')
+    expect(JSON.stringify(manageCard)).toContain('Manage task · kill task-42')
+
+    const { card: fallbackOnlyCard } = makeHarness({})
+    const bgTerm = fallbackOnlyCard({
+      sessionId: 's1',
+      callId: 'c_bg',
+      block: {
+        kind: 'tool-result',
+        call: {
+          name: 'acp_tool',
+          argsRaw: JSON.stringify({
+            title: 'run_command',
+            kind: 'execute',
+            input: JSON.stringify({ CommandLine: 'npm run dev', toolSummary: 'Dev server' }),
+          }),
+        },
+        content: [{ type: 'text', text: 'Tool is running as a background task with task id: conv/task-42' }],
+      },
+    }) as { type: unknown; props: Record<string, unknown> }
+    expect(bgTerm.props['data-acp-tool-fallback']).toBe('terminal')
+    expect(JSON.stringify(bgTerm)).toContain('bg: task-42')
+  })
+
   it('wraps React.memo components inside ErrorBoundary and falls back cleanly on missing slots or errors', () => {
     const { card } = makeHarness()
     const fallback = card({

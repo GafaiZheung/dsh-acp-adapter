@@ -17,8 +17,10 @@ import type { ApprovalOutcome } from '@deepseek-ai/dsh-user-approval/types'
 import type {} from '@deepseek-ai/dsh-workspace'
 import { createDshProcessSpawner } from './acp/dsh-spawner'
 import { createAcpClient } from './acp/client'
-import type { AcpLogger, AcpProcessSpawner, AcpProtocolVersion, AcpQuotaSnapshot } from './acp/types'
+import type { AcpAvailableCommand, AcpLogger, AcpProcessSpawner, AcpProtocolVersion, AcpQuotaSnapshot } from './acp/types'
 import { normalizeIconKey } from './acp/presets'
+import { BackendCommandRegistrar } from './backend-commands'
+import type { ResolvedBackendCommand } from './backend-commands'
 import { ExecutableResolver } from './backends/executable-resolver'
 import { resolveBackendDialect } from './backends/registry'
 import type { PlatformProbeCandidates } from './backends/types'
@@ -119,6 +121,7 @@ export class AcpBridgeService implements AdapterBridge {
   private readonly imageCapabilities = new Map<string, boolean>()
   private readonly promptCapabilities = new Map<string, { image: boolean; embeddedContext: boolean }>()
   private readonly bindings = new Map<string, AcpSessionBinding>()
+  private readonly backendCommands = new Map<string, BackendCommandRegistrar>()
   private readonly restrictions = new Map<string, () => void>()
   private readonly attaching = new Map<string, Promise<void>>()
   private readonly interrupting = new Set<string>()
@@ -229,6 +232,11 @@ export class AcpBridgeService implements AdapterBridge {
 
   get sidebarIconPlacement(): SidebarIconPlacement {
     return this.config.sidebarIconPlacement
+  }
+
+  /** Effective agent-scoped backend slash command mappings for one session. */
+  resolvedBackendCommands(sessionId: SessionId): readonly ResolvedBackendCommand[] {
+    return this.backendCommands.get(String(sessionId))?.resolvedCommands ?? []
   }
 
   get diagnosticsLog(): SessionDiagnostics {
@@ -810,6 +818,12 @@ export class AcpBridgeService implements AdapterBridge {
         await this.refreshReadiness()
       }
 
+      if (previous.registerBackendCommands !== nextConfig.registerBackendCommands) {
+        for (const registrar of this.backendCommands.values()) {
+          registrar.setEnabled(nextConfig.registerBackendCommands)
+        }
+      }
+
       if (this.started && (
         prevBackendsKey !== nextBackendsKey
         || previous.registerPresets !== nextConfig.registerPresets
@@ -1178,6 +1192,8 @@ export class AcpBridgeService implements AdapterBridge {
     this.landingClient.abort(new Error('acp-bridge disposed'))
     const bindings = [...this.bindings.values()]
     this.bindings.clear()
+    for (const registrar of this.backendCommands.values()) registrar.dispose()
+    this.backendCommands.clear()
     for (const release of this.restrictions.values()) release()
     this.restrictions.clear()
     await Promise.allSettled(bindings.map(binding => binding.dispose()))
@@ -1316,6 +1332,29 @@ export class AcpBridgeService implements AdapterBridge {
       }
       return
     }
+    const dialect = resolveBackendDialect({
+      backendId: backend.id,
+      explicitDialect: backend.dialect,
+    })
+    const initialCommands = this.initialCommandsFor(backend, cwd, agent)
+    this.backendCommands.get(id)?.dispose()
+    this.backendCommands.delete(id)
+    const commandRegistrar = new BackendCommandRegistrar({
+      agent,
+      backendId: backend.id,
+      backendLabel: backend.label,
+      ...(dialect.slashPrefix === undefined ? {} : { slashPrefix: dialect.slashPrefix }),
+      enabled: this.config.registerBackendCommands,
+      logger: this.logger,
+      getBinding: () => this.bindings.get(id),
+      supportsImages: () => this.imageCapabilities.get(backend.id),
+    })
+    this.backendCommands.set(id, commandRegistrar)
+    releases.push(() => {
+      if (this.backendCommands.get(id) === commandRegistrar) this.backendCommands.delete(id)
+      commandRegistrar.dispose()
+    })
+
     const binding = new Binding({
       sessionId,
       agent,
@@ -1340,6 +1379,11 @@ export class AcpBridgeService implements AdapterBridge {
         this.promptCapabilities.set(backend.id, caps)
         this.imageCapabilities.set(backend.id, caps.image)
       },
+      initialAvailableCommands: initialCommands,
+      onAvailableCommands: commands => {
+        this.persistBackendCommands(backend.id, binding.cwd, commands)
+        commandRegistrar.sync(commands)
+      },
       onSessionTitle: title => { this.applyBackendTitle(agent, title) },
       onAuthStatus: status => {
         this.authStatuses.set(backend.id, { ...status, checkedAt: Date.now(), source: 'update' })
@@ -1363,6 +1407,7 @@ export class AcpBridgeService implements AdapterBridge {
       missingWorktree: currentCwd => this.missingWorktreeFor(agent, currentCwd),
     })
     this.bindings.set(String(sessionId), binding)
+    commandRegistrar.sync(initialCommands)
     this.logger.debug(`acp-bridge: attached ${String(sessionId)} to backend ${backend.id} (cwd ${cwd}); CLI starts lazily`)
   }
 
@@ -1377,7 +1422,14 @@ export class AcpBridgeService implements AdapterBridge {
       if (this.disposed) return
       const binding = this.bindings.get(String(sessionId))
       if (binding === undefined) return
-      void binding.syncWorkingDirectory(nextCwd).catch((error) => {
+      void binding.syncWorkingDirectory(nextCwd).then(() => {
+        if (this.disposed || binding.hasLiveClient) return
+        const registrar = this.backendCommands.get(String(sessionId))
+        if (registrar === undefined) return
+        const refreshed = this.initialCommandsFor(binding.backend, binding.cwd, binding.agent)
+        binding.seedAvailableCommands(refreshed)
+        registrar.sync(refreshed)
+      }).catch((error) => {
         this.logger.warn(`acp-bridge: could not sync working directory for ${String(sessionId)}: ${message(error)}`)
       })
     })
@@ -1536,6 +1588,8 @@ export class AcpBridgeService implements AdapterBridge {
   }
 
   private async detach(sessionId: SessionId): Promise<void> {
+    this.backendCommands.get(String(sessionId))?.dispose()
+    this.backendCommands.delete(String(sessionId))
     this.restrictions.get(String(sessionId))?.()
     this.restrictions.delete(String(sessionId))
     this.appliedTitles.delete(String(sessionId))
@@ -1543,6 +1597,42 @@ export class AcpBridgeService implements AdapterBridge {
     if (binding === undefined) return
     this.bindings.delete(String(sessionId))
     await binding.dispose()
+  }
+
+  private cachedCommandsForCwd(backendId: string, cwd: string, agent?: Agent): readonly AcpAvailableCommand[] | undefined {
+    const ttl = this.config.catalogCacheTtlMs
+    if (ttl <= 0) return undefined
+    const fingerprint = this.readinessFingerprint(backendId)
+    const direct = this.cache.getCatalog(JSON.stringify([backendId, fingerprint, cwd]), ttl)?.commands
+    if (direct !== undefined && direct.length > 0) return direct
+    const repoRoot = agent !== undefined
+      ? this.worktreeRepositoryRoot(agent, cwd)
+      : (inspectLinkedWorktree(cwd)?.repositoryRoot ?? parseAgentsWorktreePath(cwd)?.repositoryRoot)
+    if (repoRoot === undefined || repoRoot === cwd) return undefined
+    const inherited = this.cache.getCatalog(JSON.stringify([backendId, fingerprint, repoRoot]), ttl)?.commands
+    return inherited !== undefined && inherited.length > 0 ? inherited : undefined
+  }
+
+  private initialCommandsFor(backend: ResolvedBackend, cwd: string, agent?: Agent): readonly AcpAvailableCommand[] {
+    const cached = this.cachedCommandsForCwd(backend.id, cwd, agent)
+    if (cached !== undefined) return cached
+    const dialect = resolveBackendDialect({
+      backendId: backend.id,
+      explicitDialect: backend.dialect,
+    })
+    return dialect.staticCommands ?? []
+  }
+
+  private persistBackendCommands(backendId: string, cwd: string, commands: readonly AcpAvailableCommand[]): void {
+    if (this.config.catalogCacheTtlMs <= 0) return
+    const fingerprint = this.readinessFingerprint(backendId)
+    void this.cache.updateCatalogCommands({
+      key: JSON.stringify([backendId, fingerprint, cwd]),
+      backend: backendId,
+      executableFingerprint: fingerprint,
+      cwd,
+      commands,
+    })
   }
 
   private titleService(): SessionTitleService | undefined {

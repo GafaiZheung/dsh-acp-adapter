@@ -142,6 +142,12 @@ describe('Backend dialects & Antigravity error classification', () => {
       'gemini-pro-orchestrator-neon',
       'gemini-pro-orchestrator-argon',
     ])
+    expect(model.options.map(choice => choice.name)).toEqual([
+      'Gemini 4 Neon',
+      'Orchestrator',
+      'Orchestrator (Neon)',
+      'Orchestrator (Argon)',
+    ])
     expect(model.options[0]?.description).toBeUndefined()
     expect(model.options[1]?.description).toContain('Server-managed Plan & Execute (Orchestrator)')
     expect(model.options[1]?.description).toContain('agy acp')

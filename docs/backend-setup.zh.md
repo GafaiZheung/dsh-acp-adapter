@@ -177,7 +177,8 @@ agy
 ### 常见问题
 
 - **没有 `agy acp --help`**：当前版本过旧，请升级至支持 ACP 的版本。
-- **Orchestrator 模型与 `/acp-effort`**：Antigravity Orchestrator 模型的规划/执行模型与思考深度由 `agy acp` 服务端托管；如需自行控制思考深度，请通过 `/acp-model` 切换到独立模型。
+- **Orchestrator 模型与 `/acp-effort`**：重名的 `Orchestrator` 变体会按选项值自动消歧为 `Orchestrator (Neon)`、`Orchestrator (Argon)`、`Orchestrator (Pro)`。当 `agy acp` 在服务端托管规划/执行模型与思考深度且未下发子模型配置项时，可通过 `/acp-model` 切换到独立模型来直接控制思考深度；当 `agy acp` 下发额外自定义 `configOptions` 时，ACP Bridge 会自动将其暴露到顶部栏菜单以及 `/acp-orchestrator`、`/acp-option` 命令中。
+- **Antigravity 斜杠命令透传**：ACP Bridge 会在 Antigravity 会话的 `/` 补全中直接注册其专属命令（如 `/grill-me`、`/boost`、`/teamwork` 及工作区 skills）。与 DSH 内置命令重名的命令会自动加上 `agy-` 前缀别名（如 `/agy-plan`、`/agy-compact`、`/agy-goal`），并按原始线缆命令名原样转发给 `agy`。
 - **企业账号 / ADC**：如环境要求 Application Default Credentials 与 `AGY_ADC_AUTH=true`，请参考 Antigravity 官方认证文档。
 
 官方文档：<https://antigravity.google/docs/cli/acp> · <https://antigravity.google/docs/cli/install/>

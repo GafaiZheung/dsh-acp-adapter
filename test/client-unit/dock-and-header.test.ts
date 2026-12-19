@@ -181,18 +181,76 @@ describe('AcpStatusDock, AcpHeaderPill, and simultaneous model+effort selection'
     expect(planDock.props['data-acp-has-plan']).toBe('true')
     const serialized = JSON.stringify(planDock)
     expect(serialized).not.toContain('Read file, Search repo')
-    expect(serialized).toContain('Plan 1/2 · Patch adapter')
+    expect(serialized).toContain('"acp-dock-plan-title"},"children":["Plan"]')
+    expect(serialized).toContain('1/2 · Patch adapter')
+    expect(serialized).not.toContain('Plan 1/2')
+
+    // 5-state plan with parallel in_progress steps and skipped/failed counts.
+    stateful.reset()
+    snapshot = {
+      route: { backend: 'antigravity', label: 'Antigravity' },
+      settings: {},
+      model: { status: 'ready', error: null },
+      sessionState: {
+        connectionPhase: 'session_ready',
+        turnPhase: 'waiting_tools',
+        activeTools: 0,
+        plan: [
+          { content: 'Done task', status: 'done' },
+          { content: 'Worker A', status: 'in_progress' },
+          { content: 'Worker B', status: 'in_progress' },
+          { content: 'Skip task', status: 'skipped' },
+          { content: 'Fail task', status: 'failed' },
+        ],
+        paused: false,
+      },
+    }
+    const multiDock = Dock({ sessionId: 's1', store }) as FakeElement
+    const multiText = JSON.stringify(multiDock)
+    expect(multiText).toContain('1/5 (1 failed, 1 skipped) · Worker A (+1)')
+
+    // Auto-hides once all steps are completed/skipped (no failed steps).
+    stateful.reset()
+    snapshot = {
+      route: { backend: 'antigravity', label: 'Antigravity' },
+      settings: {},
+      model: { status: 'ready', error: null },
+      sessionState: {
+        connectionPhase: 'session_ready',
+        turnPhase: 'waiting_tools',
+        activeTools: 0,
+        plan: [
+          { content: 'Step 1', status: 'done' },
+          { content: 'Step 2', status: 'skipped' },
+        ],
+        paused: false,
+      },
+    }
+    expect(Dock({ sessionId: 's1', store })).toBeNull()
   })
 
   it('renders AcpHeaderPill using DSH Menu, Button, StateDot, and Tooltip primitives when available', () => {
     const stateful = createStatefulReact()
     const load = vi.fn(async () => ({ ok: true }))
+    const select = vi.fn(async () => ({ ok: true }))
     const runAction = vi.fn(async () => ({ ok: true }))
     const copyDiagnostics = vi.fn(async () => '{"ok":true}')
 
     let snapshot: Record<string, unknown> = {
       route: { backend: 'antigravity', label: 'Antigravity' },
-      settings: {},
+      settings: {
+        extraOptions: [
+          {
+            id: 'orchestrator_planner_model',
+            name: 'Planner Model',
+            currentValue: 'model:gemini-4-neon',
+            options: [
+              { value: 'model:gemini-4-neon', name: 'Gemini 4 Neon' },
+              { value: 'model:gemini-4-carbon', name: 'Gemini 4 Carbon' },
+            ],
+          },
+        ],
+      },
       model: { status: 'ready', error: null },
       sessionState: {
         connectionPhase: 'session_ready',
@@ -207,6 +265,7 @@ describe('AcpStatusDock, AcpHeaderPill, and simultaneous model+effort selection'
       subscribe: () => () => {},
       getSnapshot: () => snapshot as never,
       load,
+      select,
       runAction,
       copyDiagnostics,
     }
@@ -244,6 +303,23 @@ describe('AcpStatusDock, AcpHeaderPill, and simultaneous model+effort selection'
     expect(load).toHaveBeenCalledWith(true)
     ;(opened.props['onSelect'] as (id: string) => void)('diagnostics')
     expect(copyDiagnostics).toHaveBeenCalledTimes(1)
+    const carbonEntry = items.find(item => item['label'] === 'Gemini 4 Carbon')
+    expect(carbonEntry).toBeDefined()
+    ;(opened.props['onSelect'] as (id: string) => void)(String(carbonEntry!['id']))
+    expect(select).toHaveBeenCalledWith({
+      category: 'extra',
+      configId: 'orchestrator_planner_model',
+      value: 'model:gemini-4-carbon',
+    })
+
+    // Paused state locks extraOptions menu items so clicking cannot trigger ACP_PAUSED errors.
+    snapshot = {
+      ...snapshot,
+      sessionState: { connectionPhase: 'detached', turnPhase: 'idle', activeTools: 0, paused: true },
+    }
+    const pausedMenu = NativePill({ sessionId: 's1', store }) as FakeElement
+    const pausedCarbon = (pausedMenu.props['items'] as Array<Record<string, unknown>>).find(item => item['label'] === 'Gemini 4 Carbon')
+    expect(pausedCarbon?.['disabled']).toBe(true)
 
     // Connecting state maps to StateDot ongoing spinner.
     snapshot = {
@@ -689,5 +765,57 @@ describe('AcpStatusDock, AcpHeaderPill, and simultaneous model+effort selection'
     const ZhPill = createHeaderPill(stateful.react, zhTranslator, fakePrimitives)
     const zhPillTrigger = ((ZhPill({ sessionId: 's1', store: makeStore('warning') }) as FakeElement).props['anchor'] as FakeElement).children[0] as FakeElement
     expect(JSON.stringify(zhPillTrigger)).toContain('接近上限')
+
+    // Rich quota menu also preserves extraOptions controls (e.g. Antigravity Orchestrator planner) simultaneously.
+    const selectExtra = vi.fn(async () => ({}))
+    const combinedPill = ZhPill({
+      sessionId: 's1',
+      store: {
+        ...makeStore('warning'),
+        select: selectExtra,
+        getSnapshot: () => ({
+          route: { backend: 'antigravity', label: 'Antigravity' },
+          settings: {
+            extraOptions: [{
+              id: 'orchestrator_planner',
+              name: 'Planner',
+              currentValue: 'neon',
+              options: [
+                { value: 'neon', name: 'Neon' },
+                { value: 'argon', name: 'Argon' },
+              ],
+            }],
+          },
+          model: { status: 'ready', error: null },
+          sessionState: {
+            connectionPhase: 'session_ready',
+            turnPhase: 'idle',
+            activeTools: 0,
+            paused: false,
+            quota: {
+              updatedAt: Date.now(),
+              pools: [{ poolId: 'gemini', label: 'Gemini', meters: [{ meterId: 'g-5h', usedPercent: 30, window: 'PT5H' }] }],
+            },
+          },
+        }) as never,
+      },
+    }) as FakeElement
+    const findNode = (node: unknown, predicate: (el: FakeElement) => boolean): FakeElement | undefined => {
+      if (node === null || node === undefined || typeof node !== 'object') return undefined
+      if (Array.isArray(node)) {
+        for (const item of node) {
+          const found = findNode(item, predicate)
+          if (found !== undefined) return found
+        }
+        return undefined
+      }
+      const el = node as FakeElement
+      if (predicate(el)) return el
+      return findNode(el.children, predicate)
+    }
+    const argonBtn = findNode(combinedPill.children, el => el.props?.['data-acp-extra-option'] === 'orchestrator_planner:argon')
+    expect(argonBtn?.type).toBe('DshButton')
+    ;(argonBtn?.props['onClick'] as () => void)()
+    expect(selectExtra).toHaveBeenCalledWith({ category: 'extra', configId: 'orchestrator_planner', value: 'argon' })
   })
 })

@@ -1,5 +1,6 @@
 import { defaultAuthHint } from '../../backend-guidance'
 import type { BackendSetup } from '../../backend-guidance'
+import { extractTodoWriteSteps } from '../../shared/plan-model'
 import type { AcpQuotaMeter, AcpQuotaPool, AcpQuotaSnapshot } from '../../shared/quota-model'
 import { normalizeQuotaPercent, normalizeResetTimestamp } from '../../shared/quota-model'
 import { opencodeCompanionRule } from '../../shared/question-model'
@@ -105,6 +106,7 @@ const OPENCODE_SETUP: BackendSetup = {
 
 export const opencodeDialect: BackendDialect = {
   id: 'opencode',
+  slashPrefix: 'opencode',
   matches({ backendId, agentInfo }) {
     return backendId === 'opencode'
       || (agentInfo?.name?.toLowerCase().includes('opencode') ?? false)
@@ -113,6 +115,9 @@ export const opencodeDialect: BackendDialect = {
     recycleAfterCancel: false,
   },
   companionFieldRule: opencodeCompanionRule,
+  extractPlanFromToolCall(input) {
+    return extractTodoWriteSteps(input)
+  },
   extractQuotaFromUsageMeta(meta) {
     return extractOpencodeUsageMeta(meta)
   },

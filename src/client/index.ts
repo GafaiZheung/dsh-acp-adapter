@@ -125,6 +125,9 @@ const ICON_THEME_STYLES = `
   .acp-dock-chevron { display: grid; flex: none; place-items: center; color: var(--dsw-alias-label-tertiary); }
   .acp-dock-plan-list { display: flex; flex-direction: column; gap: 8px; margin: 0; padding: 0; list-style: none; max-height: 180px; overflow-y: auto; }
   .acp-dock-plan-item { display: flex; align-items: center; gap: 10px; min-width: 0; font-size: 13px; line-height: 20px; color: var(--dsw-alias-label-secondary); }
+  .acp-dock-plan-item[data-status="completed"] .acp-dock-plan-content { opacity: 0.72; }
+  .acp-dock-plan-item[data-status="skipped"] .acp-dock-plan-content { opacity: 0.55; text-decoration: line-through; }
+  .acp-dock-plan-item[data-status="failed"] .acp-dock-plan-content { color: var(--dsw-alias-state-error-primary, #ef4444); }
   .acp-dock-plan-glyph { display: grid; flex: none; place-items: center; width: 16px; height: 16px; }
   .acp-dock-plan-content { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .acp-settings-section { display: flex; flex-direction: column; gap: 12px; padding: 12px 0; border-top: 0.5px solid var(--dsw-alias-border-l2); }

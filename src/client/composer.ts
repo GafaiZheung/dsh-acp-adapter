@@ -376,10 +376,16 @@ export class ComposerState {
         } else if (!this.changing && nextState.connectionPhase === 'session_ready') {
           const settings = this.snapshot.settings
           const selected = nextState.selectedOptions
+          const extraDrifted = selected?.configOptions !== undefined
+            && Object.entries(selected.configOptions).some(([id, value]) => {
+              const live = settings?.extraOptions?.find(opt => opt.id === id)
+              return live !== undefined && live.currentValue !== value
+            })
           const drifted = settings?.source !== 'session'
             || (selected?.model !== undefined && settings?.model !== undefined && selected.model !== settings.model.currentValue)
             || (selected?.thought_level !== undefined && settings?.thought_level !== undefined && selected.thought_level !== settings.thought_level.currentValue)
             || (selected?.mode !== undefined && settings?.mode !== undefined && selected.mode !== settings.mode.currentValue)
+            || extraDrifted
           if (drifted) void this.load()
         }
       }

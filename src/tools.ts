@@ -174,6 +174,42 @@ export function createAcpTool(bridge: AcpToolBridge): ToolDefinition {
                 },
                 additionalProperties: false,
               },
+              plan: {
+                type: 'object',
+                properties: {
+                  completed: { type: 'number', required: true },
+                  total: { type: 'number', required: true },
+                  skipped: { type: 'number' },
+                  failed: { type: 'number' },
+                  steps: {
+                    type: 'array',
+                    required: true,
+                    items: {
+                      type: 'object',
+                      properties: {
+                        content: { type: 'string', required: true },
+                        status: {
+                          type: 'string',
+                          enum: ['pending', 'in_progress', 'completed', 'skipped', 'failed'],
+                          required: true,
+                        },
+                        priority: { type: 'string' },
+                      },
+                      additionalProperties: false,
+                    },
+                  },
+                },
+                additionalProperties: false,
+              },
+              task: {
+                type: 'object',
+                properties: {
+                  action: { type: 'string', required: true },
+                  taskId: { type: 'string' },
+                  isBackgroundLaunch: { type: 'boolean' },
+                },
+                additionalProperties: false,
+              },
             },
             additionalProperties: false,
           },
@@ -218,6 +254,20 @@ export function createAcpTool(bridge: AcpToolBridge): ToolDefinition {
             },
           }),
           ...(d.web === undefined ? {} : { web: { ...d.web } }),
+          ...(d.plan === undefined ? {} : {
+            plan: {
+              completed: d.plan.completed,
+              total: d.plan.total,
+              ...(d.plan.skipped === undefined ? {} : { skipped: d.plan.skipped }),
+              ...(d.plan.failed === undefined ? {} : { failed: d.plan.failed }),
+              steps: d.plan.steps.map(step => ({
+                content: step.content,
+                status: step.status,
+                ...(step.priority === undefined ? {} : { priority: step.priority }),
+              })),
+            },
+          }),
+          ...(d.task === undefined ? {} : { task: { ...d.task } }),
         },
       }
     },

@@ -20,10 +20,16 @@ export interface ComposerOption {
   mutable?: false
   options: { value: string; name: string; description?: string | null }[]
 }
+export interface ComposerExtraOption extends ComposerOption {
+  id: string
+  name: string
+  category?: string
+}
 export interface ComposerSettings {
   model?: ComposerOption
   mode?: ComposerOption
   thought_level?: ComposerOption
+  extraOptions?: ComposerExtraOption[]
   modelStatus?: OptionCatalogStatus
   modeStatus?: OptionCatalogStatus
   source?: 'cache' | 'discovery' | 'session'
@@ -31,10 +37,16 @@ export interface ComposerSettings {
   worktreeMissing?: true
   problem?: StructuredProblem
 }
-export interface ComposerChange {
-  category: 'model' | 'mode' | 'thought_level'
-  value: string
-}
+export type ComposerChange =
+  | {
+      category: 'model' | 'mode' | 'thought_level'
+      value: string
+    }
+  | {
+      category: 'extra'
+      configId: string
+      value: string
+    }
 export interface ComposerSessionState {
   sessionId: string
   backend: string
@@ -48,7 +60,12 @@ export interface ComposerSessionState {
   acpSessionId?: string
   agentInfo?: { name: string; version: string }
   notice?: { reason: string; message: string; at: number }
-  selectedOptions?: { model?: string; mode?: string; thought_level?: string }
+  selectedOptions?: {
+    model?: string
+    mode?: string
+    thought_level?: string
+    configOptions?: Readonly<Record<string, string>>
+  }
   availableCommands?: readonly { name: string; description?: string; inputHint?: string }[]
   activeToolTitles?: readonly string[]
   plan?: readonly { content: string; status?: string; priority?: string }[]
