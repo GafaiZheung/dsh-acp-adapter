@@ -98,7 +98,13 @@ export function parseAntigravityUsageJson(rawOutput: string, updatedAt = Date.no
   try {
     root = asRecord(JSON.parse(trimmed.slice(startIdx)))
   } catch {
-    return undefined
+    const endIdx = trimmed.lastIndexOf('}')
+    if (endIdx <= startIdx) return undefined
+    try {
+      root = asRecord(JSON.parse(trimmed.slice(startIdx, endIdx + 1)))
+    } catch {
+      return undefined
+    }
   }
   if (root === undefined) return undefined
 

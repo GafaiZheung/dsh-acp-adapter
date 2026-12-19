@@ -312,7 +312,7 @@ describe('T9 perm-only-allow-always', () => {
       },
     })
     expect(promptText(events)).toContain('permission:cancelled')
-    expect(client.stderrTail()).toContain('perm-option:cancelled')
+    await vi.waitFor(() => expect(client.stderrTail()).toContain('perm-option:cancelled'))
     assertOutboundParamsValid(spawner.messages, ['initialize', 'session/new', 'session/prompt'])
     const responses = spawner.messages.filter(message => message.raw['result'] !== undefined)
     for (const response of responses) {
@@ -488,7 +488,7 @@ describe('T16 unadvertised-rpc-and-flood', () => {
     const events = await consumePrompt(client, acpSessionId, { text: '/scenario unadvertised-rpc-and-flood' })
     const elapsed = Date.now() - start
     expect(elapsed).toBeLessThan(10_000)
-    expect(client.stderrTail()).toContain('fs-response:-32601')
+    await vi.waitFor(() => expect(client.stderrTail()).toContain('fs-response:-32601'))
     const toolUpdate = events.find(event => event.type === 'tool-update')
     expect(toolUpdate).toMatchObject({ callId: 'call_flood', status: 'completed' })
     const textEvents = events.filter(event => event.type === 'text')
@@ -527,7 +527,7 @@ describe('lifecycle', () => {
     // The fake server's T16 scenario already proves the -32601 path end to end.
     const events = await consumePrompt(client, acpSessionId, { text: '/scenario unadvertised-rpc-and-flood' })
     expect(events.at(-1)).toMatchObject({ type: 'done' })
-    expect(client.stderrTail()).toContain('fs-response:-32601')
+    await vi.waitFor(() => expect(client.stderrTail()).toContain('fs-response:-32601'))
   })
 
   it('rejects spawn of a missing executable with ACP_BINARY_NOT_FOUND', async () => {
@@ -755,7 +755,7 @@ describe('Experimental ACP v2 protocol negotiation and background jobs', () => {
     )
     expect(client.protocolVersion).toBe(1)
     expect(initialize.protocolVersion).toBe('1')
-    expect(client.stderrTail()).toContain('FAKE_ACP:EVENT:v1-init-elicitation:true')
+    await vi.waitFor(() => expect(client.stderrTail()).toContain('FAKE_ACP:EVENT:v1-init-elicitation:true'))
     const events = await consumePrompt(client, acpSessionId, { text: '/scenario question' })
     expect(promptText(events)).toContain('answer=accept:review')
   })
@@ -781,6 +781,7 @@ describe('Experimental ACP v2 protocol negotiation and background jobs', () => {
     expect(client.sessionCost).toEqual({ amount: 0.32, currency: 'USD' })
     expect(costUpdates).toEqual([{ amount: 0.32, currency: 'USD' }])
     expect(client.quotaStatus?.pools[0]?.meters[0]?.usedPercent).toBe(67)
+    expect(client.quotaStatus?.pools[0]?.meters[0]?.resetsAt).toBe(new Date(1797271200 * 1000).toISOString())
     expect(quotaUpdates.at(-1)?.pools[0]?.meters[0]?.usedPercent).toBe(67)
 
     assertOutboundParamsValid(spawner.messages, [

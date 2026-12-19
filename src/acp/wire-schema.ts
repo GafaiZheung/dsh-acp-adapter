@@ -250,7 +250,7 @@ export const quotaMeterSchema = z.looseObject({
   remaining: z.number().finite().nullish(),
   unit: z.string().nullish(),
   window: z.string().nullish(),
-  resetsAt: z.string().nullish(),
+  resetsAt: z.union([z.string(), z.number().finite()]).nullish(),
   status: z.string().nullish(),
 })
 

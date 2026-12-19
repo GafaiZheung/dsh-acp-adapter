@@ -244,11 +244,31 @@ describe('shared quota model and ACP protocol usage/quota extensions', () => {
     }
     const probeMerged = mergeQuotaSnapshots(fullProbe, partialMeta)
     expect(probeMerged.source).toBe('probe')
+    expect(probeMerged.updatedAt).toBe(450)
     expect(probeMerged.pools[0]?.meters).toEqual([
       { meterId: 'primary', usedPercent: 55, window: 'PT5H' },
       { meterId: 'secondary', usedPercent: 12, window: 'P7D' },
       { meterId: 'credits', label: 'Credits', remaining: 25, unit: 'credits' },
     ])
+
+    // Fallback probe snapshots never clobber an authoritative protocol snapshot,
+    // never regress updatedAt backwards over fresher _meta telemetry, and never
+    // wipe out populated _meta pools with an empty-pool upgrade note.
+    expect(mergeQuotaSnapshots(fullProtocol, { ...fullProbe, updatedAt: 999 })).toBe(fullProtocol)
+    const olderDiskProbe: AcpQuotaSnapshot = {
+      pools: [{ poolId: 'codex', meters: [{ meterId: 'primary', usedPercent: 5, window: 'PT5H' }] }],
+      updatedAt: 200,
+      source: 'probe',
+    }
+    expect(mergeQuotaSnapshots(partialMeta, olderDiskProbe)).toBe(partialMeta)
+    expect(mergeQuotaSnapshots(probeMerged, olderDiskProbe)).toBe(probeMerged)
+    const emptyNoteProbe: AcpQuotaSnapshot = {
+      pools: [],
+      updatedAt: 900,
+      source: 'probe',
+      note: 'Upgrade CLI to view quota pools.',
+    }
+    expect(mergeQuotaSnapshots(partialMeta, emptyNoteProbe)).toBe(partialMeta)
   })
 
   it('extracts context usage, cumulative session cost, and _meta from ACP usage_update', () => {
@@ -314,5 +334,15 @@ describe('shared quota model and ACP protocol usage/quota extensions', () => {
     expect(err.hint).toContain('/acp-model')
     expect(categorizeErrorCode(err.code)).toBe('quota_exceeded')
     expect(isRetryableProblemCode(err.code)).toBe(true)
+
+    const numericResetErr = mapJsonRpcError(
+      {
+        code: -32003,
+        message: 'allowance exhausted',
+        data: { poolId: 'codex', meterId: 'primary', resets_at: 1790640000 },
+      },
+      { phase: 'prompt', label: 'Codex CLI' },
+    )
+    expect(numericResetErr.hint).toContain(new Date(1790640000 * 1000).toISOString())
   })
 })

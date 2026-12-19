@@ -1,7 +1,7 @@
 import { defaultAuthHint } from '../../backend-guidance'
 import type { BackendSetup } from '../../backend-guidance'
 import type { AcpQuotaMeter, AcpQuotaPool, AcpQuotaSnapshot } from '../../shared/quota-model'
-import { normalizeResetTimestamp } from '../../shared/quota-model'
+import { normalizeQuotaPercent, normalizeResetTimestamp } from '../../shared/quota-model'
 import { opencodeCompanionRule } from '../../shared/question-model'
 import type { BackendDescriptor, BackendDialect } from '../types'
 
@@ -32,7 +32,7 @@ export function extractOpencodeUsageMeta(
         if (m === undefined || meterId === '') continue
         const rawPct = m['usedPercent'] ?? m['used_percent']
         const pct = typeof rawPct === 'number' && Number.isFinite(rawPct)
-          ? Math.max(0, Math.min(1000, rawPct))
+          ? normalizeQuotaPercent(rawPct, 1000)
           : undefined
         const used = typeof m['used'] === 'number' && Number.isFinite(m['used']) ? m['used'] : undefined
         const limit = typeof m['limit'] === 'number' && Number.isFinite(m['limit']) ? m['limit'] : undefined
@@ -74,7 +74,7 @@ export function extractOpencodeUsageMeta(
     if (entry === undefined) continue
     const rawPct = entry['usedPercent'] ?? entry['used_percent']
     const usedPercent = typeof rawPct === 'number' && Number.isFinite(rawPct)
-      ? Math.max(0, Math.min(1000, rawPct))
+      ? normalizeQuotaPercent(rawPct, 1000)
       : undefined
     const resetsAt = normalizeResetTimestamp(entry['resetsAt'] ?? entry['resets_at'])
     if (usedPercent !== undefined || resetsAt !== undefined) {

@@ -26,7 +26,7 @@ import { boundedRawInput, ToolCallTracker, truncateUtf8 } from './tool-tracker'
 import { AcpTransport } from './transport'
 import { resolveBackendDialect } from '../backends/registry'
 import type { BackendDialect } from '../backends/types'
-import { mergeQuotaSnapshots } from '../shared/quota-model'
+import { mergeQuotaSnapshots, normalizeQuotaPercent, normalizeResetTimestamp } from '../shared/quota-model'
 import type {
   AcpAuthStatus,
   AcpAvailableCommand,
@@ -1037,24 +1037,38 @@ export class StdioAcpClient implements AcpClient {
       : value
     const parsed = quotaStatusResponseSchema.safeParse(candidate)
     if (!parsed.success) return
+    const trimOpt = (s: string | null | undefined): string | undefined => {
+      const trimmed = s?.trim()
+      return trimmed === undefined || trimmed === '' ? undefined : trimmed
+    }
     const pools: AcpQuotaPool[] = parsed.data.pools.map((pool) => {
-      const meters: AcpQuotaMeter[] = pool.meters.map(meter => ({
-        meterId: meter.meterId,
-        ...(meter.label == null ? {} : { label: meter.label }),
-        ...(meter.usedPercent == null ? {} : { usedPercent: meter.usedPercent }),
-        ...(meter.used == null ? {} : { used: meter.used }),
-        ...(meter.limit == null ? {} : { limit: meter.limit }),
-        ...(meter.remaining == null ? {} : { remaining: meter.remaining }),
-        ...(meter.unit == null ? {} : { unit: meter.unit }),
-        ...(meter.window == null ? {} : { window: meter.window }),
-        ...(meter.resetsAt == null ? {} : { resetsAt: meter.resetsAt }),
-        ...(meter.status == null ? {} : { status: meter.status }),
-      }))
+      const meters: AcpQuotaMeter[] = pool.meters.map((meter) => {
+        const label = trimOpt(meter.label)
+        const unit = trimOpt(meter.unit)
+        const window = trimOpt(meter.window)
+        const resetsAt = meter.resetsAt == null ? undefined : normalizeResetTimestamp(meter.resetsAt)
+        const status = trimOpt(meter.status)
+        return {
+          meterId: meter.meterId.trim(),
+          ...(label === undefined ? {} : { label }),
+          ...(meter.usedPercent == null ? {} : { usedPercent: normalizeQuotaPercent(meter.usedPercent, 1000) }),
+          ...(meter.used == null ? {} : { used: meter.used }),
+          ...(meter.limit == null ? {} : { limit: meter.limit }),
+          ...(meter.remaining == null ? {} : { remaining: meter.remaining }),
+          ...(unit === undefined ? {} : { unit }),
+          ...(window === undefined ? {} : { window }),
+          ...(resetsAt === undefined ? {} : { resetsAt }),
+          ...(status === undefined ? {} : { status }),
+        }
+      })
+      const poolLabel = trimOpt(pool.label)
+      const description = trimOpt(pool.description)
+      const state = trimOpt(pool.state)
       return {
-        poolId: pool.poolId,
-        ...(pool.label == null ? {} : { label: pool.label }),
-        ...(pool.description == null ? {} : { description: pool.description }),
-        ...(pool.state == null ? {} : { state: pool.state }),
+        poolId: pool.poolId.trim(),
+        ...(poolLabel === undefined ? {} : { label: poolLabel }),
+        ...(description === undefined ? {} : { description }),
+        ...(state === undefined ? {} : { state }),
         meters,
       }
     })

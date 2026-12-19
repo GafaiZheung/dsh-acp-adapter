@@ -9,7 +9,7 @@ import { open, readdir, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import type { AcpQuotaMeter, AcpQuotaSnapshot, AcpQuotaSource } from '../../shared/quota-model'
-import { minutesToIsoWindow, normalizeResetTimestamp } from '../../shared/quota-model'
+import { minutesToIsoWindow, normalizeQuotaPercent, normalizeResetTimestamp } from '../../shared/quota-model'
 import type { QuotaProbeContext } from '../types'
 
 const TAIL_READ_BYTES = 64 * 1024
@@ -33,7 +33,7 @@ function parseWindowMeter(
   if (rec === undefined) return undefined
   const rawPct = rec['used_percent'] ?? rec['usedPercent']
   const usedPercent = typeof rawPct === 'number' && Number.isFinite(rawPct)
-    ? Math.max(0, Math.min(1000, rawPct))
+    ? normalizeQuotaPercent(rawPct, 1000)
     : undefined
   const rawMins = rec['window_minutes'] ?? rec['windowMinutes']
   const windowFromMins = typeof rawMins === 'number' && Number.isFinite(rawMins)

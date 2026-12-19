@@ -693,7 +693,7 @@ const scenarios = {
           poolId: 'codex',
           label: 'Codex',
           meters: [
-            { meterId: 'primary', usedPercent: 67, window: 'PT5H', resetsAt: '2026-12-14T18:00:00Z' },
+            { meterId: 'primary', usedPercent: 67.00000000000001, window: 'PT5H', resetsAt: 1797271200 },
           ],
         }],
       },

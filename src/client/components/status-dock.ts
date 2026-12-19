@@ -21,7 +21,7 @@ import { formatProblemTag } from '../../shared/error-catalog'
 import { summarizeQuotaAlert } from '../../shared/quota-model'
 import type { DshStateDotState, DshUiPrimitives } from '../host-compat/ui-primitives'
 import type { SlotProps } from '../index'
-import { renderQuotaRing, useQuotaResetRefresh } from './quota-panel'
+import { formatCompactQuotaMeterLabel, renderQuotaRing, useQuotaResetRefresh } from './quota-panel'
 
 export interface DockReactLike {
   createElement(type: unknown, props?: Record<string, unknown> | null, ...children: unknown[]): unknown
@@ -62,10 +62,34 @@ function planDotState(status: string | undefined): DshStateDotState {
   return 'idle'
 }
 
+const DISMISS_WINDOW_JUMP_MS = 30 * 60_000
+
+interface DismissedQuotaAlert {
+  readonly baseKey: string
+  readonly untilMs?: number
+}
+
 interface DockUiState {
   readonly planCollapsed: boolean
-  readonly dismissedQuotaKey?: string
+  readonly dismissedQuota?: DismissedQuotaAlert
   readonly tick?: number
+}
+
+function isQuotaDismissed(
+  dismissed: DismissedQuotaAlert | undefined,
+  baseKey: string,
+  resetsAt: string | undefined,
+  nowMs = Date.now(),
+): boolean {
+  if (dismissed === undefined || dismissed.baseKey !== baseKey) return false
+  if (dismissed.untilMs !== undefined) {
+    if (nowMs >= dismissed.untilMs) return false
+    const incomingResetMs = resetsAt === undefined ? Number.NaN : Date.parse(resetsAt)
+    if (Number.isFinite(incomingResetMs) && incomingResetMs - dismissed.untilMs > DISMISS_WINDOW_JUMP_MS) {
+      return false
+    }
+  }
+  return true
 }
 
 export function createStatusDock(
@@ -91,7 +115,10 @@ export function createStatusDock(
     if (snap.route === undefined || store === undefined) return null
 
     const t = props.t ?? props.tLocale ?? defaultTranslate
-    const tr = (key: string, fallback: string) => t?.(key) ?? fallback
+    const tr = (key: string, fallback: string) => {
+      const raw = t?.(key)
+      return raw === undefined || raw === key ? fallback : raw
+    }
     const trp = (key: string, fallback: string, params: Record<string, string | number>) => {
       const raw = t?.(key, params)
       return raw === undefined || raw === key ? interpolateParams(fallback, params) : interpolateParams(raw, params)
@@ -108,10 +135,11 @@ export function createStatusDock(
     const hasError = problem !== undefined || snap.model.status === 'error'
 
     const quotaAlert = summarizeQuotaAlert(session?.quota)
-    const quotaKey = (quotaAlert.level === 'warning' || quotaAlert.level === 'exhausted') && quotaAlert.headline !== undefined
-      ? `${quotaAlert.level}:${quotaAlert.headline.poolId}:${quotaAlert.headline.meterId}:${quotaAlert.headline.resetsAt ?? ''}`
+    const quotaBaseKey = (quotaAlert.level === 'warning' || quotaAlert.level === 'exhausted') && quotaAlert.headline !== undefined
+      ? `${quotaAlert.level}:${quotaAlert.headline.poolId}:${quotaAlert.headline.meterId}`
       : undefined
-    const showQuotaAlert = quotaKey !== undefined && uiState?.[0].dismissedQuotaKey !== quotaKey
+    const showQuotaAlert = quotaBaseKey !== undefined
+      && !isQuotaDismissed(uiState?.[0].dismissedQuota, quotaBaseKey, quotaAlert.headline?.resetsAt)
 
     if (!hasError && !paused && notice === undefined && !cancelling && !showQuotaAlert && !showPlan) {
       return null
@@ -163,21 +191,22 @@ export function createStatusDock(
       actions.push(renderActionButton('diag', 'diagnostics', tr('acpCopyDiagnostics', 'Copy diagnostics'), () => { void store.copyDiagnostics() }, 'ghost'))
     } else if (paused) {
       tone = 'warn'
-      summaryText = tr('acpDockPaused', '{label} session is paused').replace('{label}', snap.route.label)
+      summaryText = trp('acpDockPaused', '{label} session is paused', { label: snap.route.label })
       actions.push(renderActionButton('resume', 'resume', tr('acpActionResume', 'Resume'), () => { void store.runAction('resume') }, 'outline'))
     } else if (notice !== undefined) {
       tone = notice.reason === 'permission_downgraded' || notice.reason === 'context_reset' ? 'warn' : 'info'
       summaryText = notice.message
       actions.push(renderActionButton('dismiss', 'dismiss', tr('acpActionDismiss', 'Dismiss'), () => { void store.runAction('dismiss_notice') }, 'ghost'))
     } else if (cancelling) {
-      summaryText = tr('acpDockCancelling', 'Cancelling {label} turn…').replace('{label}', snap.route.label)
+      summaryText = trp('acpDockCancelling', 'Cancelling {label} turn…', { label: snap.route.label })
     } else if (showQuotaAlert && quotaAlert.headline !== undefined) {
       const headline = quotaAlert.headline
+      const localizedMeter = formatCompactQuotaMeterLabel(headline, t)
       const multiPool = (session?.quota?.pools.length ?? 0) > 1
       const meterDisplay = multiPool && headline.poolLabel !== undefined
-        && !headline.meterLabel.toLowerCase().includes(headline.poolLabel.toLowerCase())
-        ? `${headline.poolLabel} · ${headline.meterLabel}`
-        : headline.meterLabel
+        && !localizedMeter.toLowerCase().includes(headline.poolLabel.toLowerCase())
+        ? `${headline.poolLabel} · ${localizedMeter}`
+        : localizedMeter
       if (quotaAlert.level === 'exhausted') {
         tone = 'error'
         summaryText = trp('acpDockQuotaExhausted', '{label} quota limit reached ({meter})', {
@@ -204,10 +233,18 @@ export function createStatusDock(
           detailText = trp('acpQuotaResetsInTitle', 'Resets in {time}', { time: headline.resetsIn })
         }
       }
-      if (uiState !== undefined && quotaKey !== undefined) {
+      if (uiState !== undefined && quotaBaseKey !== undefined) {
         const [, setUi] = uiState
+        const parsedResetMs = headline.resetsAt === undefined ? Number.NaN : Date.parse(headline.resetsAt)
+        const untilMs = Number.isFinite(parsedResetMs) ? parsedResetMs : undefined
         actions.push(renderActionButton('dismiss-quota', 'dismiss_quota', tr('acpActionDismiss', 'Dismiss'), () => {
-          setUi(prev => ({ ...prev, dismissedQuotaKey: quotaKey }))
+          setUi(prev => ({
+            ...prev,
+            dismissedQuota: {
+              baseKey: quotaBaseKey,
+              ...(untilMs === undefined ? {} : { untilMs }),
+            },
+          }))
         }, 'ghost'))
       }
     }

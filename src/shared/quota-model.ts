@@ -398,6 +398,8 @@ export interface QuotaAlertSummary {
     readonly poolLabel?: string
     readonly meterId: string
     readonly meterLabel: string
+    readonly label?: string
+    readonly window?: string
     readonly usedPercent?: number
     readonly remainingPercent?: number
     readonly resetsIn?: string
@@ -472,6 +474,8 @@ export function summarizeQuotaAlert(
           ...(pool.label === undefined ? {} : { poolLabel: pool.label }),
           meterId: meter.meterId,
           meterLabel: formatMeterLabel(meter),
+          ...(meter.label === undefined ? {} : { label: meter.label }),
+          ...(meter.window === undefined ? {} : { window: meter.window }),
           ...(pct === undefined ? {} : { usedPercent: pct }),
           ...(remainingPercent === undefined ? {} : { remainingPercent }),
           ...(resetsIn === undefined ? {} : { resetsIn }),
@@ -495,9 +499,11 @@ export function summarizeQuotaAlert(
 
 /**
  * Merge an incoming quota snapshot with an existing cached one:
- * - Full snapshots (`protocol` or `probe`) replace previous state directly.
- * - Incremental `_meta` updates never clobber or downgrade an authoritative
- *   `protocol` snapshot.
+ * - Authoritative `protocol` snapshots replace previous state directly, and are
+ *   never clobbered or downgraded by fallback `probe` or incremental `_meta` updates.
+ * - Full `probe` snapshots replace older `_meta` / `probe` state, but never
+ *   regress backwards in `updatedAt` (e.g. an older disk JSONL tail vs fresher
+ *   live `_meta` telemetry) or wipe out populated `_meta` pools with an empty note.
  * - Against prior `_meta` or `probe` snapshots, incremental `_meta` updates
  *   merge meters by `(poolId, meterId)` so 5h, 7d, and credits meters coexist.
  */
@@ -505,11 +511,23 @@ export function mergeQuotaSnapshots(
   previous: AcpQuotaSnapshot | undefined,
   incoming: AcpQuotaSnapshot,
 ): AcpQuotaSnapshot {
-  if (previous === undefined || incoming.source !== 'meta') {
+  if (previous === undefined) {
+    return incoming
+  }
+  if (incoming.source === 'protocol' || incoming.source === undefined) {
     return incoming
   }
   if (previous.source === 'protocol') {
     return previous
+  }
+  if (incoming.source === 'probe') {
+    if (incoming.updatedAt < previous.updatedAt) {
+      return previous
+    }
+    if (previous.source === 'meta' && previous.pools.length > 0 && incoming.pools.length === 0) {
+      return previous
+    }
+    return incoming
   }
   const poolMap = new Map<string, AcpQuotaPool>()
   for (const pool of previous.pools) {
@@ -532,6 +550,7 @@ export function mergeQuotaSnapshots(
   }
   return {
     ...incoming,
+    updatedAt: Math.max(previous.updatedAt, incoming.updatedAt),
     ...(previous.source === 'probe' ? { source: 'probe' as const } : {}),
     pools: [...poolMap.values()],
   }

@@ -18,6 +18,7 @@ import {
   classifyQuotaMeterStatus,
   describeQuotaWindow,
   effectiveRemainingPercent,
+  formatMeterLabel,
   formatQuotaAmount,
   formatRelativeReset,
   formatSessionCost,
@@ -95,6 +96,28 @@ export function formatQuotaWindowTitle(
     case 'model_weekly': return trp('acpQuotaWindowModelWeekly', '{model} weekly limit', { model: desc.model })
     case 'primary': return tr('acpQuotaWindowPrimary', 'Primary limit')
     case 'secondary': return tr('acpQuotaWindowSecondary', 'Secondary limit')
+  }
+}
+
+/**
+ * Localized compact window/meter chip label (e.g. `5h`, `7d`, `Sonnet 7d`,
+ * or localized `额外用量` / `附加额度` when non-duration word labels are used).
+ */
+export function formatCompactQuotaMeterLabel(
+  meter: Pick<AcpQuotaMeter, 'meterId' | 'label' | 'window'>,
+  t?: QuotaTranslate,
+): string {
+  if (meter.label !== undefined && meter.label.trim() !== '') {
+    return meter.label.trim()
+  }
+  const { tr } = makeTranslators(t)
+  const desc = describeQuotaWindow(meter)
+  switch (desc.kind) {
+    case 'credits': return tr('acpQuotaWindowCredits', 'Credits')
+    case 'extra': return tr('acpQuotaWindowExtra', 'Extra usage')
+    case 'primary': return tr('acpQuotaWindowPrimary', 'Primary')
+    case 'secondary': return tr('acpQuotaWindowSecondary', 'Secondary')
+    default: return formatMeterLabel(meter)
   }
 }
 

@@ -402,10 +402,49 @@ describe('AcpStatusDock, AcpHeaderPill, and simultaneous model+effort selection'
     expect(JSON.stringify(dock88)).toContain('12% left')
     expect(JSON.stringify(dock88)).toContain('acp-quota-ring-fill')
 
-    // Clicking Dismiss hides the warning for that quota window.
+    // Clicking Dismiss hides the warning for that quota window — even when subsequent turns report 1s resetsAt jitter.
     const actionsDiv = dock88.children[2] as FakeElement
     const dismissBtn = actionsDiv.children[0] as FakeElement
     ;(dismissBtn.props['onClick'] as () => void)()
+    expect(Dock({ sessionId: 's1', store })).toBeNull()
+
+    const jitteredReset = new Date(Date.parse(futureReset) + 2_000).toISOString()
+    snapshot = {
+      ...snapshot,
+      sessionState: {
+        ...(snapshot['sessionState'] as Record<string, unknown>),
+        quota: {
+          updatedAt: Date.now(),
+          pools: [{
+            poolId: 'codex',
+            label: 'Codex',
+            meters: [{ meterId: 'primary', usedPercent: 89, window: 'PT5H', resetsAt: jitteredReset }],
+          }],
+        },
+      },
+    }
+    expect(Dock({ sessionId: 's1', store })).toBeNull()
+
+    // Rolling into a brand-new 5h window (+5h resetsAt) re-surfaces the warning cleanly.
+    const nextWindowReset = new Date(Date.parse(futureReset) + 5 * 3600_000).toISOString()
+    snapshot = {
+      ...snapshot,
+      sessionState: {
+        ...(snapshot['sessionState'] as Record<string, unknown>),
+        quota: {
+          updatedAt: Date.now(),
+          pools: [{
+            poolId: 'codex',
+            label: 'Codex',
+            meters: [{ meterId: 'primary', usedPercent: 89, window: 'PT5H', resetsAt: nextWindowReset }],
+          }],
+        },
+      },
+    }
+    expect((Dock({ sessionId: 's1', store }) as FakeElement).props['data-acp-dock-tone']).toBe('warn')
+    // Dismiss again before testing escalation to 100% exhausted.
+    const nextDismissBtn = ((Dock({ sessionId: 's1', store }) as FakeElement).children[2] as FakeElement).children[0] as FakeElement
+    ;(nextDismissBtn.props['onClick'] as () => void)()
     expect(Dock({ sessionId: 's1', store })).toBeNull()
 
     // Escalating to 100% exhausted (0% left) re-opens the dock in error tone with Refresh usage.
@@ -602,7 +641,53 @@ describe('AcpStatusDock, AcpHeaderPill, and simultaneous model+effort selection'
     expect(new Set(meterKeys).size).toBe(2)
   })
 
-  it('keeps en/zh locale dictionaries in full key parity', () => {
+  it('keeps en/zh locale dictionaries in full key parity and localizes dock/pill fallbacks cleanly', () => {
     expect(Object.keys(en).sort()).toEqual(Object.keys(zh).sort())
+
+    // When a host translator echoes raw keys back, Dock falls back to readable English copy;
+    // when using zh translations, word-based meter IDs like `overage` render localized labels.
+    const stateful = createStatefulReact()
+    const echoTranslator = (key: string) => key
+    const zhDict = zh as unknown as Record<string, unknown>
+    const zhTranslator = (key: string) => (typeof zhDict[key] === 'string' ? zhDict[key] : key)
+    const makeStore = (status: 'warning' | 'exhausted') => ({
+      subscribe: () => () => {},
+      getSnapshot: () => ({
+        route: { backend: 'claude-code', label: 'Claude Code' },
+        settings: {},
+        model: { status: 'ready', error: null },
+        sessionState: {
+          connectionPhase: 'session_ready',
+          turnPhase: 'idle',
+          activeTools: 0,
+          paused: false,
+          quota: {
+            updatedAt: Date.now(),
+            pools: [{
+              poolId: 'claude',
+              label: 'Claude',
+              meters: [{ meterId: 'overage', status }],
+            }],
+          },
+        },
+      }) as never,
+      load: async () => ({ ok: true }),
+      runAction: async () => ({ ok: true }),
+      copyDiagnostics: async () => '',
+    })
+
+    const FallbackDock = createStatusDock(stateful.react, echoTranslator, fakePrimitives)
+    const fallbackSerialized = JSON.stringify(FallbackDock({ sessionId: 's1', store: makeStore('exhausted') }))
+    expect(fallbackSerialized).toContain('Use /acp-model to switch models')
+    expect(fallbackSerialized).not.toContain('acpDockQuotaSwitchDetail')
+
+    const ZhDock = createStatusDock(stateful.react, zhTranslator, fakePrimitives)
+    const zhSerialized = JSON.stringify(ZhDock({ sessionId: 's1', store: makeStore('warning') }))
+    expect(zhSerialized).toContain('（额外用量）')
+    expect(zhSerialized).not.toContain('Extra usage')
+
+    const ZhPill = createHeaderPill(stateful.react, zhTranslator, fakePrimitives)
+    const zhPillTrigger = ((ZhPill({ sessionId: 's1', store: makeStore('warning') }) as FakeElement).props['anchor'] as FakeElement).children[0] as FakeElement
+    expect(JSON.stringify(zhPillTrigger)).toContain('接近上限')
   })
 })

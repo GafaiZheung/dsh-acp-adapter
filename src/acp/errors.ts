@@ -1,3 +1,5 @@
+import { normalizeResetTimestamp } from '../shared/quota-model'
+
 export const ACP_ERROR_CODES = [
   'ACP_BINARY_NOT_FOUND',
   'ACP_INVALID_CWD',
@@ -184,9 +186,12 @@ export function mapJsonRpcError(
 
   if (code === -32003) {
     const rec = typeof data === 'object' && data !== null ? data as Record<string, unknown> : undefined
-    const pool = typeof rec?.['poolId'] === 'string' ? rec['poolId'] : undefined
-    const meter = typeof rec?.['meterId'] === 'string' ? rec['meterId'] : undefined
-    const resetsAt = typeof rec?.['resetsAt'] === 'string' ? rec['resetsAt'] : undefined
+    const pool = typeof rec?.['poolId'] === 'string' && rec['poolId'].trim() !== '' ? rec['poolId'].trim() : undefined
+    const meter = typeof rec?.['meterId'] === 'string' && rec['meterId'].trim() !== '' ? rec['meterId'].trim() : undefined
+    const rawResets = rec?.['resetsAt'] ?? rec?.['resets_at']
+    const resetsAt = typeof rawResets === 'string' && rawResets.trim() !== '' && !/^\d+(?:\.\d+)?$/u.test(rawResets.trim())
+      ? (normalizeResetTimestamp(rawResets) !== undefined ? rawResets.trim() : undefined)
+      : normalizeResetTimestamp(rawResets)
     const detailParts = [
       pool && meter ? `${pool}/${meter}` : (pool ?? meter),
       resetsAt ? `resets at ${resetsAt}` : undefined,

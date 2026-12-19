@@ -12,12 +12,13 @@
  */
 import type { ComposerActionKind, ComposerSessionState, ComposerSettings } from '../../composer-contract'
 import {
+  QUOTA_PILL_WARN_PERCENT,
   formatSessionCost,
   summarizeQuotaAlert,
 } from '../../shared/quota-model'
 import type { DshMenuEntry, DshStateDotState, DshUiPrimitives } from '../host-compat/ui-primitives'
 import type { SlotProps } from '../index'
-import { renderQuotaPanel, renderQuotaRing, useQuotaResetRefresh } from './quota-panel'
+import { formatCompactQuotaMeterLabel, renderQuotaPanel, renderQuotaRing, useQuotaResetRefresh } from './quota-panel'
 import type { DockReactLike } from './status-dock'
 
 export interface HeaderStoreLike {
@@ -125,25 +126,39 @@ export function createHeaderPill(
     ].filter(Boolean).join(' · ')
 
     const headlineLeftPercent = quotaAlert.headline?.remainingPercent
-    const headlineTooltip = quotaAlert.headline !== undefined
-      ? (headlineLeftPercent !== undefined
-        ? `${quotaAlert.headline.meterLabel}: ${trp('acpQuotaPercentLeft', '{percent}% left', { percent: headlineLeftPercent })}`
-        : quotaAlert.headline.meterLabel)
+      ?? (quotaAlert.highestPercent !== undefined && quotaAlert.highestPercent >= QUOTA_PILL_WARN_PERCENT
+        ? Math.max(0, Math.min(100, 100 - quotaAlert.highestPercent))
+        : undefined)
+    const headlineMeterLabel = quotaAlert.headline === undefined
+      ? undefined
+      : formatCompactQuotaMeterLabel(quotaAlert.headline, t)
+    const headlineTooltip = headlineMeterLabel !== undefined
+      ? (quotaAlert.headline?.remainingPercent !== undefined
+        ? `${headlineMeterLabel}: ${trp('acpQuotaPercentLeft', '{percent}% left', { percent: quotaAlert.headline.remainingPercent })}`
+        : headlineMeterLabel)
       : costText
     const tooltipLabel = [snap.route.label, phaseLabel, headlineTooltip].filter(Boolean).join(' · ')
 
-    const pillQuotaBadge = quotaAlert.pillWarning && headlineLeftPercent !== undefined
+    const pillBadgeText = headlineLeftPercent !== undefined
+      ? trp('acpPillQuotaLeft', '{percent}% left', { percent: headlineLeftPercent })
+      : quotaAlert.level === 'exhausted'
+        ? tr('acpQuotaStatusExhausted', 'Limit reached')
+        : quotaAlert.level === 'warning'
+          ? tr('acpQuotaStatusNearLimit', 'Near limit')
+          : undefined
+    const pillRingPercent = headlineLeftPercent ?? (quotaAlert.level === 'exhausted' ? 0 : 15)
+    const pillQuotaBadge = quotaAlert.pillWarning && pillBadgeText !== undefined
       ? h('span', {
         className: 'acp-header-quota-badge',
         'data-acp-quota-level': quotaAlert.level,
       },
         renderQuotaRing(React, {
-          remainingPercent: headlineLeftPercent,
+          remainingPercent: pillRingPercent,
           tone: quotaAlert.level === 'exhausted' ? 'exhausted' : 'warning',
           size: 13,
           className: 'acp-header-quota-ring',
         }),
-        trp('acpPillQuotaLeft', '{percent}% left', { percent: headlineLeftPercent }),
+        pillBadgeText,
       )
       : null
 

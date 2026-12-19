@@ -759,4 +759,162 @@ describe('backend dialect quota extraction, local probes, and Host /acp-usage in
     await Promise.resolve()
     expect(settledCalls).toEqual([{ forceQuotaRefresh: true }])
   })
+
+  it('maps Antigravity RESOURCE_EXHAUSTED in-band errors to ACP_QUOTA_EXCEEDED, aborts in-flight probes on reconfigure, and skips checkBackends quota probe when unauthenticated', async () => {
+    const { antigravityDialect } = await import('../../src/backends/builtins/antigravity')
+    const turnErr = antigravityDialect.detectTurnError?.('⚠ RESOURCE_EXHAUSTED (code 429): Gemini quota exhausted')
+    expect(turnErr?.code).toBe('ACP_QUOTA_EXCEEDED')
+    expect(turnErr?.retryable).toBe(true)
+
+    // Trailing CLI log lines after JSON object do not break Antigravity usage parsing.
+    const withTrailingLog = parseAntigravityUsageJson(
+      `{"groups":[{"name":"Gemini","buckets":[{"id":"g","remaining_fraction":0.25}]}]}\n[agy] telemetry flushed`,
+    )
+    expect(withTrailingLog?.pools[0]?.meters[0]?.usedPercent).toBe(75)
+
+    // An in-flight probe started under configA is aborted on reconfigure(configB) and never poisons quotaStatuses.
+    let probeAborted = false
+    let releaseStaleProbe!: () => void
+    let markProbeStarted!: () => void
+    const probeStarted = new Promise<void>(resolve => { markProbeStarted = resolve })
+    const staleProbeGate = new Promise<void>(resolve => { releaseStaleProbe = resolve })
+    let usageSpawnCount = 0
+    let liveAcpCount = 0
+    let liveAcpDuringUsageProbe = -1
+    let authState: 'unauthenticated' | 'authenticated' = 'unauthenticated'
+    let gateUsageProbe = true
+
+    const fakeCtx = {
+      logger: { debug: () => {}, warn: () => {}, error: () => {} },
+      effect: (fn: () => () => void) => fn(),
+      inject: (_deps: unknown, cb: (c: unknown) => void) => cb(fakeCtx),
+      get: (name: string) => {
+        if (name === 'subprocess') {
+          return {
+            resolveExecutable: async () => '/usr/local/bin/agy',
+            spawn: (spec: { argv: readonly string[]; signal?: AbortSignal }) => {
+              const stdin = new PassThrough()
+              const stdout = new PassThrough()
+              if (spec.argv.includes('usage')) {
+                usageSpawnCount += 1
+                liveAcpDuringUsageProbe = liveAcpCount
+                spec.signal?.addEventListener('abort', () => { probeAborted = true }, { once: true })
+                const done = (async () => {
+                  markProbeStarted()
+                  if (gateUsageProbe) await staleProbeGate
+                  stdout.write(JSON.stringify({
+                    groups: [{ name: 'Gemini', buckets: [{ id: 'g', remaining_fraction: 0.2 }] }],
+                  }))
+                  stdout.end()
+                  return { exitCode: 0, signal: null }
+                })()
+                return {
+                  stdin,
+                  stdout,
+                  collected: {},
+                  done,
+                  terminate: () => { probeAborted = true },
+                  waitForExit: async () => { await done; return true },
+                }
+              }
+              // `agy acp` initialize handshake during checkBackends.
+              liveAcpCount += 1
+              let closed = false
+              let resolveExit!: () => void
+              const exited = new Promise<void>(resolve => { resolveExit = resolve })
+              const finishAcp = () => {
+                if (closed) return
+                closed = true
+                liveAcpCount -= 1
+                stdout.end()
+                resolveExit()
+              }
+              let buf = ''
+              stdin.on('data', (chunk: Buffer | string) => {
+                buf += chunk.toString()
+                const lines = buf.split('\n')
+                buf = lines.pop() ?? ''
+                for (const line of lines) {
+                  if (!line.trim()) continue
+                  const msg = JSON.parse(line) as { id?: unknown; method?: string }
+                  if (msg.method === 'initialize') {
+                    stdout.write(`${JSON.stringify({
+                      jsonrpc: '2.0',
+                      id: msg.id,
+                      result: {
+                        protocolVersion: 2,
+                        agentInfo: { name: 'antigravity', version: '1.5.30' },
+                        capabilities: { auth: { status: {} } },
+                      },
+                    })}\n`)
+                  } else if (msg.method === 'auth/status') {
+                    stdout.write(`${JSON.stringify({
+                      jsonrpc: '2.0',
+                      id: msg.id,
+                      result: { state: authState },
+                    })}\n`)
+                  }
+                }
+              })
+              stdin.on('finish', finishAcp)
+              stdin.on('end', finishAcp)
+              const done = exited.then(() => ({ exitCode: 0, signal: null }))
+              return {
+                stdin,
+                stdout,
+                collected: {},
+                done,
+                terminate: finishAcp,
+                waitForExit: async () => { await exited; return true },
+              }
+            },
+          }
+        }
+        return undefined
+      },
+    } as unknown as Context
+
+    const confA = resolveConfig({
+      includeBuiltins: false,
+      registerPresets: false,
+      backends: {
+        antigravity: { command: 'agy', args: ['acp'], label: 'Antigravity', dialect: 'antigravity', env: { AGY_PROFILE: 'a' } },
+      },
+    })
+    const bridge = new AcpBridgeService(fakeCtx, confA)
+    await bridge.start()
+
+    const inFlightRefresh = bridge.refreshQuota('antigravity', { force: true })
+    await probeStarted
+    expect(usageSpawnCount).toBe(1)
+
+    const confB = resolveConfig({
+      includeBuiltins: false,
+      registerPresets: false,
+      backends: {
+        antigravity: { command: 'agy', args: ['acp'], label: 'Antigravity', dialect: 'antigravity', env: { AGY_PROFILE: 'b' } },
+      },
+    })
+    await bridge.reconfigure(confB)
+    expect(probeAborted).toBe(true)
+    releaseStaleProbe()
+    await inFlightRefresh
+    expect(bridge.quotaFor('antigravity')).toBeUndefined()
+
+    // checkBackends skips spawning `agy usage --json` when auth/status reports unauthenticated.
+    gateUsageProbe = false
+    await bridge.checkBackends('antigravity', new AbortController().signal)
+    expect(bridge.statusSnapshot().backends[0]?.auth?.state).toBe('unauthenticated')
+    expect(bridge.quotaFor('antigravity')).toBeUndefined()
+    expect(usageSpawnCount).toBe(1)
+    expect(liveAcpCount).toBe(0)
+
+    // When authenticated, checkBackends closes the initialize `agy acp` process BEFORE spawning `agy usage --json`.
+    authState = 'authenticated'
+    await bridge.checkBackends('antigravity', new AbortController().signal)
+    expect(usageSpawnCount).toBe(2)
+    expect(liveAcpDuringUsageProbe).toBe(0)
+    expect(bridge.quotaFor('antigravity')?.pools[0]?.meters[0]?.usedPercent).toBe(80)
+    await bridge.dispose()
+  })
 })
