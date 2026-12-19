@@ -68,9 +68,13 @@ const state = {
   cancelResolvers: [],
   permissionSeq: 0,
   reverseSeq: 0,
-  model: MODE === 'antigravity-orchestrator' ? 'model:gemini-4-neon' : 'small',
-  mode: MODE === 'antigravity-orchestrator' ? 'auto' : 'ask',
-  effort: MODE === 'antigravity-orchestrator' ? 'high' : 'low',
+  model: MODE === 'antigravity-orchestrator' || MODE === 'antigravity-orchestrator-controls' ? 'model:gemini-4-neon' : 'small',
+  mode: MODE === 'antigravity-orchestrator' || MODE === 'antigravity-orchestrator-controls' ? 'auto' : 'ask',
+  effort: MODE === 'antigravity-orchestrator' || MODE === 'antigravity-orchestrator-controls' ? 'high' : 'low',
+  plannerModel: 'gemini-4-neon',
+  plannerEffort: 'high',
+  executorModel: 'gemini-4-hydrogen',
+  executorEffort: 'medium',
   title: undefined,
   exiting: false,
   bgTerminals: new Map(),
@@ -214,6 +218,93 @@ const effortOptions = {
 }
 
 function configOptions() {
+  if (MODE === 'antigravity-orchestrator-controls') {
+    const options = [
+      {
+        id: 'model',
+        name: 'Model',
+        category: 'model',
+        type: 'select',
+        currentValue: state.model,
+        options: [
+          { value: 'model:gemini-4-neon', name: 'Gemini 4 Neon' },
+          { value: 'gemini-pro-orchestrator', name: 'Orchestrator' },
+        ],
+      },
+      {
+        id: 'mode',
+        name: 'Mode',
+        category: 'mode',
+        type: 'select',
+        currentValue: state.mode,
+        options: [
+          { value: 'default', name: 'Default' },
+          { value: 'auto', name: 'Auto' },
+        ],
+      },
+    ]
+    if (state.model === 'gemini-pro-orchestrator') {
+      const plannerEfforts = state.plannerModel === 'gemini-4-carbon'
+        ? [{ value: 'medium', name: 'Medium' }, { value: 'max', name: 'Max' }]
+        : [{ value: 'low', name: 'Low' }, { value: 'high', name: 'High' }]
+      const executorEfforts = state.executorModel === 'gemini-4-neon'
+        ? [{ value: 'low', name: 'Low' }, { value: 'xhigh', name: 'Extra High' }]
+        : [{ value: 'low', name: 'Low' }, { value: 'medium', name: 'Medium' }]
+      options.push(
+        {
+          id: 'orchestrator_planner_model',
+          name: 'Planner Model',
+          category: 'planner_model',
+          type: 'select',
+          currentValue: state.plannerModel,
+          options: [
+            { value: 'gemini-4-neon', name: 'Gemini 4 Neon' },
+            { value: 'gemini-4-carbon', name: 'Gemini 4 Carbon' },
+          ],
+        },
+        {
+          id: 'orchestrator_planner_effort',
+          name: 'Planner Thinking Level',
+          category: 'planner_effort',
+          type: 'select',
+          currentValue: state.plannerEffort,
+          options: plannerEfforts,
+        },
+        {
+          id: 'orchestrator_executor_model',
+          name: 'Executor Model',
+          category: 'executor_model',
+          type: 'select',
+          currentValue: state.executorModel,
+          options: [
+            { value: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen' },
+            { value: 'gemini-4-neon', name: 'Gemini 4 Neon' },
+          ],
+        },
+        {
+          id: 'orchestrator_executor_effort',
+          name: 'Executor Thinking Level',
+          category: 'executor_effort',
+          type: 'select',
+          currentValue: state.executorEffort,
+          options: executorEfforts,
+        },
+      )
+    } else {
+      const efforts = effortOptions[state.model]
+      if (efforts !== undefined) {
+        options.push({
+          id: 'thought_level',
+          name: 'Thinking Level',
+          category: 'thought_level',
+          type: 'select',
+          currentValue: state.effort,
+          options: efforts,
+        })
+      }
+    }
+    return options
+  }
   if (MODE === 'antigravity-orchestrator') {
     const options = [
       {
@@ -296,6 +387,99 @@ const scenarios = {
     h.text('waiting for interrupt')
     await h.waitCancelled()
     h.finish('cancelled')
+  },
+  async 'agy-steps-and-bg-task'(h) {
+    h.toolCall('call_steps_1', 'update_steps', {
+      kind: 'other',
+      rawInput: {
+        steps: [
+          { title: 'Inspect workspace', status: 'done' },
+          { title: 'Start background task', status: 'in_progress' },
+          { title: 'Verify logs', status: 'pending' },
+        ],
+      },
+    })
+    h.toolUpdate('call_steps_1', 'completed', {
+      content: toolContentText('- [x] Inspect workspace\n- [/] Start background task\n- [ ] Verify logs'),
+    })
+    const isDaemon = process.env.FAKE_AGY_DAEMON === '1'
+    const logPath = process.env.FAKE_AGY_LOG_PATH || ''
+    const logLine = logPath ? `\nTask logs are available at: file://${logPath}` : ''
+    h.toolCall('call_bg_cmd', 'run_command', {
+      kind: 'execute',
+      rawInput: {
+        CommandLine: isDaemon ? 'npm run dev' : 'pnpm test',
+        toolSummary: isDaemon ? 'Dev server' : 'Test runner',
+        IsDaemon: isDaemon,
+      },
+    })
+    h.toolUpdate('call_bg_cmd', 'completed', {
+      content: toolContentText(
+        `Tool is running as a background task with task id: conv-1/task-42${logLine}\nLog output:\nbooting...\n\nYOU MUST TAKE ONE OF THE FOLLOWING TWO ACTIONS:\n1. Wait for notification.`,
+      ),
+    })
+    if (process.env.FAKE_AGY_HOLD_MS) {
+      await h.delay(Number(process.env.FAKE_AGY_HOLD_MS))
+    }
+    const manageAction = process.env.FAKE_AGY_MANAGE_ACTION
+    if (manageAction === 'status') {
+      h.toolCall('call_manage_status', 'manage_task', {
+        kind: 'other',
+        rawInput: { Action: 'status', TaskId: 'conv-1/task-42' },
+      })
+      h.toolUpdate('call_manage_status', 'completed', {
+        content: toolContentText('Task: conv-1/task-42\nStatus: running\nLast progress: listening on :3000'),
+      })
+    } else if (manageAction === 'kill') {
+      h.toolCall('call_manage_kill', 'manage_task', {
+        kind: 'other',
+        rawInput: { Action: 'kill', TaskId: 'conv-1/task-42' },
+      })
+      h.toolUpdate('call_manage_kill', 'completed', {
+        content: toolContentText('Task "conv-1/task-42" cancelled.'),
+      })
+    } else if (manageAction === 'list-empty') {
+      h.toolCall('call_manage_list', 'manage_task', {
+        kind: 'other',
+        rawInput: { Action: 'list' },
+      })
+      h.toolUpdate('call_manage_list', 'completed', {
+        content: toolContentText('No background tasks are currently running.'),
+      })
+    }
+    if (process.env.FAKE_AGY_FINISH_STEPS === '1') {
+      h.toolCall('call_steps_2', 'update_steps', {
+        kind: 'other',
+        rawInput: {
+          steps: [
+            { title: 'Inspect workspace', status: 'done' },
+            { title: 'Start background task', status: 'done' },
+            { title: 'Verify logs', status: 'skipped' },
+          ],
+        },
+      })
+      h.toolUpdate('call_steps_2', 'completed', {
+        content: toolContentText('- [x] Inspect workspace\n- [x] Start background task\n- [-] Verify logs'),
+      })
+    }
+    h.text('background workflow ready')
+    h.finish(isCancelled() ? 'cancelled' : 'end_turn')
+  },
+  async 'agy-slash-commands'(h) {
+    sendUpdate({
+      sessionUpdate: 'available_commands_update',
+      availableCommands: [
+        { name: 'grill-me', description: 'Challenge the plan', input: { hint: 'Topic' } },
+        { name: 'plan', description: 'Antigravity plan mode', input: { hint: 'Goal' } },
+        { name: 'compact', description: 'Antigravity compact' },
+        { name: 'model', description: 'Backend model command' },
+        { name: 'commit-commands:commit', description: 'Plugin commit command', input: { hint: 'Message' } },
+      ],
+    })
+    const firstText = h.prompt.find(block => block.type === 'text')?.text ?? ''
+    const nonTextCount = h.prompt.filter(block => block.type !== 'text').length
+    h.text(`received:${firstText}|attachments:${String(nonTextCount)}`)
+    h.finish('end_turn')
   },
   async 'slow-progress'(h) {
     for (let index = 0; index < 9; index += 1) {
@@ -802,7 +986,7 @@ async function handleRequest(id, method, params) {
         protocolVersion: 1,
         agentInfo: MODE.startsWith('catalog-')
           ? { name: '@agentclientprotocol/codex-acp', title: 'Fake Codex ACP', version: '2.12.0' }
-          : MODE === 'agy-inline-404' || MODE === 'antigravity-orchestrator'
+          : MODE === 'agy-inline-404' || MODE === 'antigravity-orchestrator' || MODE === 'antigravity-orchestrator-controls'
             ? { name: 'antigravity', title: 'Antigravity', version: '1.5.17' }
             : { name: 'fake-acp', title: 'Fake ACP', version: '0.0.0' },
         agentCapabilities: caps,
@@ -837,6 +1021,33 @@ async function handleRequest(id, method, params) {
     case 'session/set_config_option':
       if (state.protocolVersion === 2 && params?.type !== 'id' && params?.type !== 'boolean') {
         return respondError(id, -32602, 'v2 session/set_config_option requires type')
+      }
+      if (MODE === 'antigravity-orchestrator-controls') {
+        if (params?.configId === 'model' && ['model:gemini-4-neon', 'gemini-pro-orchestrator'].includes(params.value)) {
+          state.model = params.value
+        } else if (params?.configId === 'mode' && ['default', 'auto'].includes(params.value)) {
+          state.mode = params.value
+        } else if (params?.configId === 'thought_level' && state.model === 'model:gemini-4-neon') {
+          state.effort = params.value
+        } else if (params?.configId === 'orchestrator_planner_model' && ['gemini-4-neon', 'gemini-4-carbon'].includes(params.value)) {
+          state.plannerModel = params.value
+          state.plannerEffort = params.value === 'gemini-4-carbon' ? 'medium' : 'high'
+        } else if (params?.configId === 'orchestrator_planner_effort') {
+          const valid = state.plannerModel === 'gemini-4-carbon' ? ['medium', 'max'] : ['low', 'high']
+          if (!valid.includes(params.value)) return respondError(id, -32602, 'Invalid planner effort')
+          state.plannerEffort = params.value
+        } else if (params?.configId === 'orchestrator_executor_model' && ['gemini-4-hydrogen', 'gemini-4-neon'].includes(params.value)) {
+          state.executorModel = params.value
+          state.executorEffort = params.value === 'gemini-4-neon' ? 'low' : 'medium'
+        } else if (params?.configId === 'orchestrator_executor_effort') {
+          const valid = state.executorModel === 'gemini-4-neon' ? ['low', 'xhigh'] : ['low', 'medium']
+          if (!valid.includes(params.value)) return respondError(id, -32602, 'Invalid executor effort')
+          state.executorEffort = params.value
+        } else {
+          return respondError(id, -32602, `Unknown config option: ${String(params?.configId ?? '')}`)
+        }
+        respond(id, { configOptions: configOptions() })
+        return
       }
       if (MODE === 'antigravity-orchestrator') {
         if (params?.configId === 'model' && ['model:gemini-4-neon', 'gemini-pro-orchestrator', 'gemini-pro-orchestrator-neon'].includes(params.value)) {

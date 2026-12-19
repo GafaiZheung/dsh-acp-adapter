@@ -55,9 +55,9 @@ Host 入口 [`src/index.ts`](../src/index.ts) 声明 `inject = ['llm', 'tools', 
 | 插件配置 | `.volatile()` `Config`（`dsh-settings`）+ `plugins.bundle.config` | 通过 `ctx.configForms.get('acp-bridge')` 在 DSH 插件详情页提供运行限制、常规开关与各后端覆盖项的可视化配置，并在 `loader/volatile-update` 时热生效而不重启插件。 |
 | 侧边栏投影 | `ctx.sessionProjections.register({ wire, summary })` | 从 preset 或 `model/selection` 事件推导 `{ backend, label, icon }`，供客户端渲染侧边栏图标。 |
 | 提示词与工具隔离 | `system-prompt/assemble`、`tools/post-execute`、`agent/pre-step`、`agent/inbox/inserted` | 清空 ACP 会话上的宿主系统提示词与重复工具提醒，放行 `user` 与 DSH 原生 `schedule` 提示，并过滤全局 `dsh-tool-jobs` 完成回注，确保外部 CLI 独立维护自身上下文。 |
-| 后台任务接线 | `agent.ctx.get('jobs', false)?.attachController('acp-bridge')` + `src/jobs.ts` | 将 ACP v2 后台终端（`terminal_update`、`terminal_output_chunk`）与后台任务镜像到会话作用域的 DSH `ctx.jobs` 注册表，直接驱动顶部原生 `JobListAction` 任务栏，支持有限时间取消兜底（`terminal/cancel`、`tool_call/cancel`）并在任务运行期间暂停空闲回收。 |
-| Host–Client RPC | `src/remotes.ts`（`acpComposer`、`acpStatus`） | 通过单一 Typert Host contribution 暴露实时会话流、模型/思考强度/权限模式目录、上下文占用、就绪度检测与会话操作。 |
-| 斜杠命令 | `src/commands.ts` | 注册 `/acp-status`、`/acp-model`、`/acp-effort`、`/acp-permissions`、`/acp-pause`、`/acp-resume`、`/acp-restart`、`/acp-doctor`、`/acp-cmd`、`/acp-interrupt`。 |
+| 后台任务接线 | `agent.ctx.get('jobs', false)?.attachController('acp-bridge')` + `src/jobs.ts` + `src/bridge/task-log-tailer.ts` | 将 ACP v2 后台终端/任务以及经方言观测的 ACP v1 后台任务（`run_command`、`schedule`、`manage_task`、Claude `Bash`）统一镜像到会话作用域的 DSH `ctx.jobs` 注册表，直接驱动 Session 面板原生 **Background jobs** 界面，支持白名单限域的 `task-*.log` 增量日志流、诚实停止语义，并在任务（含 `IsDaemon: true` 守护进程）运行期间暂停空闲回收。 |
+| Host–Client RPC | `src/remotes.ts`（`acpComposer`、`acpStatus`） | 通过单一 Typert Host contribution 暴露实时会话流、模型/思考强度/权限模式/`extraOptions` 目录、上下文占用、就绪度检测与会话操作。 |
+| 斜杠命令 | `src/commands.ts` + `src/backend-commands.ts` | 全局注册 `/acp-status`、`/acp-model`、`/acp-effort`、`/acp-permissions`、`/acp-option`、`/acp-orchestrator`、`/acp-pause`、`/acp-resume`、`/acp-restart`、`/acp-doctor`、`/acp-cmd`、`/acp-interrupt`，并通过 `agent.ctx` 会话级作用域动态注册零冲突的后端专属斜杠命令（冷启动缓存/静态种子预热、重名自动前缀别名与附件透传）。 |
 | 插件存储 | `src/storage.ts` | 在会话 JSONL 日志之外持久化 ACP session ID（`acp_bridge`）与 24 小时目录缓存/后端选项偏好（`acp_bridge_cache`）。 |
 
 ## 分层模块映射
@@ -83,7 +83,7 @@ Host 入口 [`src/index.ts`](../src/index.ts) 声明 `inject = ['llm', 'tools', 
 
 ### 4. 共享纯逻辑与 Web 客户端（`src/shared/`、`src/client/`）
 
-- **`src/shared/`**：Host 与 Client 共享的纯逻辑模块，包括错误目录（`error-catalog.ts`）、`file://` 与工作树文档链接解析/地址构造（`file-links.ts`）、精简双语会话预设文案（`preset-descriptions.ts`）、补充问答字段折叠（`question-model.ts`，覆盖 Codex `user_note`、Antigravity `_other`、OpenCode `_custom`）与工具展示元数据（`tool-presentation.ts`）。
+- **`src/shared/`**：Host 与 Client 共享的纯逻辑模块，包括错误目录（`error-catalog.ts`）、`file://` 与工作树文档链接解析/地址构造（`file-links.ts`）、5 态跨后端步骤/清单归一化（`plan-model.ts`）、精简双语会话预设文案（`preset-descriptions.ts`）、补充问答字段折叠（`question-model.ts`，覆盖 Codex `user_note`、Antigravity `_other`、OpenCode `_custom`）与工具展示元数据（`tool-presentation.ts`）。
 - **`src/client/index.ts`**：通过 `window.__ModuleLoader__` 注册的压缩 IIFE 产物，直接消费宿主 `react` 而不自带 React 副本。负责侧边栏图标（`sidebar.session.row.leading` / `trailing` / `hover`）、Composer 模型/思考强度/权限控件、`AcpStatusDock`、`AcpHeaderPill`、DSH 插件详情页配置表单（`plugin-settings.ts` → `plugins.bundle.config`）、Settings → General 独立后端状态分组卡片（`status.ts` → `settings.general.group`），以及按 `kind` 路由的 `tool.call.toolview`（终端、Diff、代码阅读、搜索、网页、问答与通用降级视图）。
 - **`src/client/host-compat/`**：将所有依赖 DSH 宿主 UI 内部能力的接缝（`model-directory-bridge.ts`、`permission-slot-bridge.ts`、`context-projection-bridge.ts`、面向 ACP 对话与右侧边栏 Markdown 预览 `file://` 跳转的 `file-link-bridge.ts`、`preset-i18n-bridge.ts`、`ui-primitives.ts`、`error-boundary.ts`）隔离在能力探测与 `ErrorBoundary` 之后，保证宿主演进时平滑降级。
 

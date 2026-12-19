@@ -9,6 +9,9 @@
  * Zero Node dependencies (browser-safe).
  */
 
+import type { CanonicalPlanStep } from './plan-model'
+import { extractPlanStepsFromTool, summarizePlanSteps } from './plan-model'
+
 export type NormalizedAcpToolKind =
   | 'execute'
   | 'edit'
@@ -20,6 +23,7 @@ export type NormalizedAcpToolKind =
   | 'question'
   | 'think'
   | 'switch_mode'
+  | 'plan'
   | 'other'
 
 export type DshToolCallKind =
@@ -74,6 +78,20 @@ export interface AcpToolWebMeta {
   readonly statusCode?: number
 }
 
+export interface AcpToolPlanMeta {
+  readonly completed: number
+  readonly total: number
+  readonly skipped?: number
+  readonly failed?: number
+  readonly steps: readonly CanonicalPlanStep[]
+}
+
+export interface AcpToolTaskMeta {
+  readonly action: string
+  readonly taskId?: string
+  readonly isBackgroundLaunch?: boolean
+}
+
 /** Durable structured presentation details attached to `tool/result.meta.acp`. */
 export interface AcpToolDetails {
   readonly title: string
@@ -85,6 +103,8 @@ export interface AcpToolDetails {
   readonly read?: AcpToolReadMeta
   readonly search?: AcpToolSearchMeta
   readonly web?: AcpToolWebMeta
+  readonly plan?: AcpToolPlanMeta
+  readonly task?: AcpToolTaskMeta
 }
 
 const KNOWN_ACP_KINDS = new Set<string>([
@@ -98,6 +118,7 @@ const KNOWN_ACP_KINDS = new Set<string>([
   'question',
   'think',
   'switch_mode',
+  'plan',
   'other',
 ])
 
@@ -242,9 +263,18 @@ export function inferToolKind(input: {
   if (explicit !== undefined && explicit !== 'other') return explicit
   if (input.hasDiffs === true) return 'edit'
 
+  if (input.title !== undefined && /(?:^|[:./])(?:update_steps|todo_?write|update_plan)$/i.test(input.title.trim())) {
+    return 'plan'
+  }
+
   const parsed = safeParseJsonRecord(input.rawInput)
   if (parsed !== undefined) {
-    if (asString(parsed['command']) !== undefined || asString(parsed['cmd']) !== undefined || Array.isArray(parsed['argv'])) {
+    if (
+      asString(parsed['command']) !== undefined
+      || asString(parsed['cmd']) !== undefined
+      || asString(parsed['CommandLine']) !== undefined
+      || Array.isArray(parsed['argv'])
+    ) {
       return 'execute'
     }
     if (
@@ -359,17 +389,69 @@ export function extractToolLocations(
   return result.length > 0 ? result : undefined
 }
 
+const BG_TASK_LAUNCH_RE = /Tool is running as a background task with task id:\s*([^\s\r\n]+)/i
+const MANAGE_TASK_TITLE_RE = /(?:^|[:./])manage_task$/i
+
+function extractTaskMetadata(
+  title: string,
+  parsedIn: Record<string, unknown> | undefined,
+  text: string | undefined,
+): AcpToolTaskMeta | undefined {
+  if (MANAGE_TASK_TITLE_RE.test(title.trim())) {
+    const action = asString(parsedIn?.['Action']) ?? asString(parsedIn?.['action']) ?? 'manage'
+    const taskId = asString(parsedIn?.['TaskId']) ?? asString(parsedIn?.['taskId'])
+    return {
+      action: action.toLowerCase(),
+      ...(taskId === undefined ? {} : { taskId }),
+    }
+  }
+  if (text !== undefined) {
+    const match = BG_TASK_LAUNCH_RE.exec(text)
+    if (match?.[1] !== undefined) {
+      return {
+        action: 'background',
+        taskId: match[1].trim(),
+        isBackgroundLaunch: true,
+      }
+    }
+  }
+  return undefined
+}
+
 /** Extract structured metadata matching the normalized kind from parsed `rawInput` & `rawOutput`. */
 export function extractKindMetadata(input: {
   readonly kind: NormalizedAcpToolKind
   readonly title: string
   readonly rawInput?: unknown
   readonly rawOutput?: unknown
+  readonly text?: string
   readonly locations?: readonly AcpToolLocation[]
   readonly diffs?: readonly AcpToolFileDiff[]
-}): Pick<AcpToolDetails, 'terminal' | 'read' | 'search' | 'web' | 'diffs'> {
+}): Pick<AcpToolDetails, 'terminal' | 'read' | 'search' | 'web' | 'diffs' | 'plan' | 'task'> {
   const parsedIn = safeParseJsonRecord(input.rawInput)
   const parsedOut = safeParseJsonRecord(input.rawOutput)
+  const task = extractTaskMetadata(input.title, parsedIn, input.text)
+
+  if (input.kind === 'plan') {
+    const steps = extractPlanStepsFromTool({
+      title: input.title,
+      rawInput: input.rawInput,
+      ...(input.text === undefined ? {} : { text: input.text }),
+    })
+    if (steps !== undefined && steps.length > 0) {
+      const summary = summarizePlanSteps(steps)
+      return {
+        plan: {
+          completed: summary.completed,
+          total: summary.total,
+          ...(summary.skipped === 0 ? {} : { skipped: summary.skipped }),
+          ...(summary.failed === 0 ? {} : { failed: summary.failed }),
+          steps: summary.steps,
+        },
+        ...(task === undefined ? {} : { task }),
+      }
+    }
+  }
 
   if (input.kind === 'execute') {
     const argv = Array.isArray(parsedIn?.['argv'])
@@ -377,10 +459,11 @@ export function extractKindMetadata(input: {
       : undefined
     const command = asString(parsedIn?.['command'])
       ?? asString(parsedIn?.['cmd'])
+      ?? asString(parsedIn?.['CommandLine'])
       ?? (argv && argv.trim() !== '' ? argv : undefined)
       ?? stripCommandPrefix(input.title)
     const cwd = asString(parsedIn?.['cwd']) ?? asString(parsedIn?.['workdir'])
-    const description = asString(parsedIn?.['description'])
+    const description = asString(parsedIn?.['description']) ?? asString(parsedIn?.['toolSummary'])
     const exitCode = asNumber(parsedOut?.['exitCode']) ?? asNumber(parsedOut?.['exit_code']) ?? asNumber(parsedOut?.['code'])
     const signal = asString(parsedOut?.['signal'])
     if (command !== undefined || cwd !== undefined || exitCode !== undefined || signal !== undefined) {
@@ -392,6 +475,7 @@ export function extractKindMetadata(input: {
           ...(exitCode === undefined ? {} : { exitCode }),
           ...(signal === undefined ? {} : { signal }),
         },
+        ...(task === undefined ? {} : { task }),
       }
     }
   }
@@ -479,7 +563,7 @@ export function extractKindMetadata(input: {
     }
   }
 
-  return {}
+  return task === undefined ? {} : { task }
 }
 
 function stripCommandPrefix(title: string): string | undefined {

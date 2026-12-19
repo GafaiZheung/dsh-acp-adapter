@@ -17,6 +17,8 @@
  */
 import type { ComposerActionKind, ComposerSessionState, ComposerSettings } from '../../composer-contract'
 import { formatProblemTag } from '../../shared/error-catalog'
+import { normalizePlanStepStatus, summarizePlanSteps } from '../../shared/plan-model'
+import type { CanonicalPlanStep } from '../../shared/plan-model'
 import type { DshStateDotState, DshUiPrimitives } from '../host-compat/ui-primitives'
 import type { SlotProps } from '../index'
 
@@ -48,9 +50,10 @@ const noSubscribe = () => () => {}
 const emptySnapshot = (): ReturnType<DockStoreLike['getSnapshot']> => ({ model: { status: 'idle', error: null } })
 
 function planDotState(status: string | undefined): DshStateDotState {
-  if (status === 'completed') return 'done'
-  if (status === 'in_progress') return 'ongoing'
-  if (status === 'failed') return 'error'
+  const normalized = normalizePlanStepStatus(status)
+  if (normalized === 'completed') return 'done'
+  if (normalized === 'in_progress') return 'ongoing'
+  if (normalized === 'failed') return 'error'
   return 'idle'
 }
 
@@ -75,9 +78,16 @@ export function createStatusDock(
     const session = snap.sessionState
     const rawNotice = session?.notice
     const notice = rawNotice?.reason === 'idle_recycle' ? undefined : rawNotice
-    const plan = session?.plan ?? []
-    const hasIncompletePlan = plan.some(step => step.status !== 'completed')
-    const showPlan = plan.length > 0 && ((session?.turnPhase !== undefined && session.turnPhase !== 'idle') || hasIncompletePlan)
+    const rawPlan = session?.plan ?? []
+    const plan: readonly CanonicalPlanStep[] = rawPlan.map(step => ({
+      content: step.content,
+      status: normalizePlanStepStatus(step.status),
+      ...(step.priority === undefined ? {} : { priority: step.priority }),
+    }))
+    const planSummary = summarizePlanSteps(plan)
+    // Auto-hide once every step is completed/skipped (no failed steps), matching
+    // native `agy` TUI and DSH TodoPanel ergonomics.
+    const showPlan = planSummary.total > 0 && !planSummary.allFinished
     const cancelling = session?.turnPhase === 'cancelling'
     const hasError = problem !== undefined || snap.model.status === 'error'
 
@@ -143,10 +153,22 @@ export function createStatusDock(
 
     let planLine: string | undefined
     if (showPlan) {
-      const completed = plan.filter(step => step.status === 'completed').length
-      const current = plan.find(step => step.status === 'in_progress') ?? plan.find(step => step.status !== 'completed') ?? plan[0]
-      const progress = `${tr('acpDockPlan', 'Plan')} ${String(completed)}/${String(plan.length)}`
-      planLine = current === undefined ? progress : `${progress} · ${current.content}`
+      const activeSteps = plan.filter(step => step.status === 'in_progress')
+      const current = activeSteps[0]
+        ?? plan.find(step => step.status === 'failed')
+        ?? plan.find(step => step.status !== 'completed' && step.status !== 'skipped')
+        ?? plan[0]
+      const extraCounts: string[] = []
+      if (planSummary.failed > 0) extraCounts.push(`${String(planSummary.failed)} ${tr('acpDockPlanFailed', 'failed')}`)
+      if (planSummary.skipped > 0) extraCounts.push(`${String(planSummary.skipped)} ${tr('acpDockPlanSkipped', 'skipped')}`)
+      const baseProgress = `${tr('acpDockPlan', 'Plan')} ${String(planSummary.completed)}/${String(planSummary.total)}`
+      const progress = extraCounts.length > 0 ? `${baseProgress} (${extraCounts.join(', ')})` : baseProgress
+      const currentLabel = current === undefined
+        ? undefined
+        : activeSteps.length > 1
+          ? `${current.content} (+${String(activeSteps.length - 1)})`
+          : current.content
+      planLine = currentLabel === undefined ? progress : `${progress} · ${currentLabel}`
       if (summaryText === '') summaryText = planLine
       else detailText = detailText === undefined ? planLine : `${detailText} · ${planLine}`
     }

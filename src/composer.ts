@@ -14,6 +14,7 @@ import type {
   ComposerActionResult,
   ComposerChange,
   ComposerDiagnosticsResult,
+  ComposerExtraOption,
   ComposerOption,
   ComposerSessionState,
   ComposerSettings,
@@ -23,6 +24,14 @@ import type { StructuredProblem } from './shared/error-catalog'
 import { inspectLinkedWorktree } from './worktree'
 
 const option: z.ZodType<ComposerOption> = z.object({
+  currentValue: z.string(),
+  mutable: z.literal(false).optional(),
+  options: z.array(z.object({ value: z.string(), name: z.string(), description: z.string().nullish() })),
+})
+const extraOption: z.ZodType<ComposerExtraOption> = z.object({
+  id: z.string(),
+  name: z.string(),
+  category: z.string().optional(),
   currentValue: z.string(),
   mutable: z.literal(false).optional(),
   options: z.array(z.object({ value: z.string(), name: z.string(), description: z.string().nullish() })),
@@ -56,6 +65,7 @@ const sessionStateSchema: z.ZodType<ComposerSessionState> = z.object({
     model: z.string().optional(),
     mode: z.string().optional(),
     thought_level: z.string().optional(),
+    configOptions: z.record(z.string(), z.string()).optional(),
   }).optional(),
   availableCommands: z.array(z.object({
     name: z.string(),
@@ -77,12 +87,16 @@ const schemas = {
   agent: z.string().min(1),
   backend: z.string().min(1),
   fresh: z.boolean(),
-  change: z.strictObject({ category: z.enum(['model', 'mode', 'thought_level']), value: z.string().max(4096) }),
+  change: z.union([
+    z.strictObject({ category: z.enum(['model', 'mode', 'thought_level']), value: z.string().max(4096) }),
+    z.strictObject({ category: z.literal('extra'), configId: z.string().min(1).max(256), value: z.string().max(4096) }),
+  ]),
   action: z.enum(['restart', 'restart_fresh', 'pause', 'resume', 'dismiss_notice', 'refresh_catalog']),
   settings: z.object({
     model: option.optional(),
     mode: option.optional(),
     thought_level: option.optional(),
+    extraOptions: z.array(extraOption).optional(),
     modelStatus: z.enum(['ready', 'loading', 'unavailable', 'error']).optional(),
     modeStatus: z.enum(['ready', 'loading', 'unavailable', 'error']).optional(),
     source: z.enum(['cache', 'discovery', 'session']).optional(),
@@ -105,9 +119,11 @@ export const composerRemote = composerRemoteWith((kind, typeSymbol) => ({
 
 function settingsOf(options: readonly AcpSessionOption[], source: ComposerSettings['source']): ComposerSettings {
   const settings: ComposerSettings = { source }
+  const consumedIds = new Set<string>()
   for (const category of ['model', 'mode', 'thought_level'] as const) {
     const found = options.find(candidate => candidate.category === category)
     if (found !== undefined) {
+      consumedIds.add(found.id)
       settings[category] = {
         currentValue: found.currentValue,
         options: [...found.options],
@@ -115,6 +131,19 @@ function settingsOf(options: readonly AcpSessionOption[], source: ComposerSettin
       }
     }
   }
+  const extras: ComposerExtraOption[] = []
+  for (const candidate of options) {
+    if (consumedIds.has(candidate.id) || candidate.options.length === 0) continue
+    extras.push({
+      id: candidate.id,
+      name: candidate.name,
+      ...(candidate.category === undefined ? {} : { category: candidate.category }),
+      currentValue: candidate.currentValue,
+      options: [...candidate.options],
+      ...(candidate.mutable === false ? { mutable: false } : {}),
+    })
+  }
+  if (extras.length > 0) settings.extraOptions = extras
   settings.modelStatus = settings.model !== undefined ? 'ready' : 'unavailable'
   settings.modeStatus = settings.mode !== undefined ? 'ready' : 'unavailable'
   return settings
@@ -285,6 +314,18 @@ export class AcpComposerService extends TypertRemoteService {
       const binding = await this.bridge.bindingForCommand(agent)
       if (binding.promptOpen) throw new Error('Stop or wait for the current ACP turn before changing settings')
       const lifetime = AbortSignal.any([signal, maintenanceSignal])
+      if (change.category === 'extra') {
+        if (typeof (binding as { selectConfigOption?: unknown }).selectConfigOption === 'function') {
+          await binding.selectConfigOption(change.configId, change.value, lifetime)
+          this.assertBackend(agent, backend)
+          const updated = binding.confirmedOptions
+          if (updated !== undefined) return settingsOf(updated, 'session')
+        }
+        const client = await binding.ensureClient(lifetime)
+        this.assertBackend(agent, backend)
+        await client.selectOptionById(change.configId, change.value, lifetime)
+        return settingsOf(client.options, 'session')
+      }
       if (typeof (binding as { selectOption?: unknown }).selectOption === 'function') {
         await binding.selectOption(change.category, change.value, lifetime)
         this.assertBackend(agent, backend)
