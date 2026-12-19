@@ -3,6 +3,7 @@ import type { BackendSetup } from '../../backend-guidance'
 import { extractTodoWriteSteps } from '../../shared/plan-model'
 import { codexCompanionRule } from '../../shared/question-model'
 import type { BackendDescriptor, BackendDialect } from '../types'
+import { extractCodexUsageMeta, probeCodexLocalQuota } from './codex-quota'
 
 const CODEX_SETUP: BackendSetup = {
   install: ['npm install -g @agentclientprotocol/codex-acp'],
@@ -32,6 +33,12 @@ export const codexDialect: BackendDialect = {
   companionFieldRule: codexCompanionRule,
   extractPlanFromToolCall(input) {
     return extractTodoWriteSteps(input)
+  },
+  extractQuotaFromUsageMeta(meta) {
+    return extractCodexUsageMeta(meta)
+  },
+  probeQuota(context) {
+    return probeCodexLocalQuota(context)
   },
 }
 

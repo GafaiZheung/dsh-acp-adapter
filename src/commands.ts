@@ -6,6 +6,7 @@ import type { AcpBridgeService } from './bridge'
 import { acpPromptBlocks } from './attachments'
 import { ANTIGRAVITY_ORCHESTRATOR_EFFORT_UNAVAILABLE, isAntigravityOrchestratorModel } from './backends/builtins/antigravity'
 import type { QuestionsFace } from './questions'
+import { formatQuotaMeterLine, formatSessionCost } from './shared/quota-model'
 import { inspectLinkedWorktree } from './worktree'
 
 interface Invocation {
@@ -114,6 +115,9 @@ export function registerAcpCommands(ctx: Context, bridge: AcpBridgeService): voi
     await bridge.checkBackends(argument, signal)
     return bridge.formatStatus()
   }, { hint: 'Optional: refresh, check, check <backend>, or help' })
+  register('acp-usage', 'Show ACP plan quota, rolling rate-limit windows, and session cost', async ({ agent, rawInput, signal }) => {
+    return bridge.formatUsage({ agent, rawInput, signal })
+  }, { hint: 'Optional: refresh, all, <backend>, or help' })
   register('acp-model', 'Choose the model for this ACP session', setting('model'), { hint: 'Optional model ID' })
   register('acp-permissions', 'Choose the ACP backend permission mode', setting('mode'), { hint: 'Optional mode ID' })
   register('acp-effort', 'Choose the reasoning effort level for this ACP session', setting('thought_level'), { hint: 'Optional effort level ID' })
@@ -329,6 +333,17 @@ export function registerAcpCommands(ctx: Context, bridge: AcpBridgeService): voi
       if (snap.processId !== undefined) lines.push(`  pid: ${String(snap.processId)}`)
       if (Object.keys(snap.selectedOptions).length > 0) {
         lines.push(`  selectedOptions: ${JSON.stringify(snap.selectedOptions)}`)
+      }
+      const costText = formatSessionCost(snap.sessionCost)
+      if (costText !== undefined) {
+        lines.push(`  sessionCost: ${costText}`)
+      }
+      if (snap.quota !== undefined && snap.quota.pools.length > 0) {
+        const multiPool = snap.quota.pools.length > 1
+        const summary = snap.quota.pools
+          .flatMap(pool => pool.meters.map(meter => formatQuotaMeterLine(pool, meter, { multiPool })))
+          .join(' · ')
+        lines.push(`  quota: ${summary}`)
       }
       if (snap.fsm.notice !== undefined) {
         lines.push(`  notice: [${snap.fsm.notice.reason}] ${snap.fsm.notice.message}`)

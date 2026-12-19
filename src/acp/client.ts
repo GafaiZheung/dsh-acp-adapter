@@ -26,6 +26,7 @@ import { boundedRawInput, ToolCallTracker, truncateUtf8 } from './tool-tracker'
 import { AcpTransport } from './transport'
 import { resolveBackendDialect } from '../backends/registry'
 import type { BackendDialect } from '../backends/types'
+import { mergeQuotaSnapshots, normalizeQuotaPercent, normalizeResetTimestamp } from '../shared/quota-model'
 import type {
   AcpAuthStatus,
   AcpAvailableCommand,
@@ -40,6 +41,10 @@ import type {
   AcpProcessSpawner,
   AcpPromptBlock,
   AcpProtocolVersion,
+  AcpQuotaMeter,
+  AcpQuotaPool,
+  AcpQuotaSnapshot,
+  AcpSessionCost,
   AcpSessionInfo,
   AcpSessionListItem,
   BackendSpec,
@@ -51,6 +56,7 @@ import {
   parseWith,
   promptResultSchema,
   promptResultV2Schema,
+  quotaStatusResponseSchema,
   requestPermissionCommandSubjectV2Schema,
   requestPermissionParamsV1Schema,
   requestPermissionParamsV2Schema,
@@ -103,6 +109,10 @@ export interface CreateAcpClientOptions {
   readonly onSessionTitle?: (update: { sessionId: string; title: string }) => void
   /** Authentication state from initialize, `auth/status`, or status updates. */
   readonly onAuthStatus?: (status: AcpAuthStatus) => void
+  /** Account quota snapshot from `quota/status`, `quota/status_update`, or `usage_update._meta`. */
+  readonly onQuotaStatus?: (status: AcpQuotaSnapshot) => void
+  /** Cumulative session cost from `usage_update.cost`. */
+  readonly onSessionCost?: (cost: AcpSessionCost) => void
   /** Backend-pushed `available_commands_update`. */
   readonly onAvailableCommands?: (commands: readonly AcpAvailableCommand[]) => void
   /** Attempt experimental ACP v2 negotiation before falling back to v1. */
@@ -167,11 +177,14 @@ export class StdioAcpClient implements AcpClient {
   private readonly askQuestion: CreateAcpClientOptions['askQuestion']
   private readonly onSessionTitle: CreateAcpClientOptions['onSessionTitle']
   private readonly onAuthStatus: CreateAcpClientOptions['onAuthStatus']
+  private readonly onQuotaStatus: CreateAcpClientOptions['onQuotaStatus']
+  private readonly onSessionCost: CreateAcpClientOptions['onSessionCost']
   private readonly onAvailableCommands: CreateAcpClientOptions['onAvailableCommands']
   private readonly onBackgroundEvent: CreateAcpClientOptions['onBackgroundEvent']
   private resolvedDialect: BackendDialect
   private negotiatedProtocolVersion: AcpProtocolVersion = 1
   private reportedContext?: { sessionId: string; usage: AcpContextUsage }
+  private reportedCost?: { sessionId: string; cost: AcpSessionCost }
   private state: ClientState = 'new'
   private transport: AcpTransport | undefined
   private peer: JsonRpcPeer | undefined
@@ -186,6 +199,7 @@ export class StdioAcpClient implements AcpClient {
     additionalDirectories: false,
   }
   private authStatusValue: AcpAuthStatus | undefined
+  private quotaStatusValue: AcpQuotaSnapshot | undefined
   private titleSeen = false
   private titleSyncStarted = false
   private titleSyncTimer: ReturnType<typeof setTimeout> | undefined
@@ -208,6 +222,8 @@ export class StdioAcpClient implements AcpClient {
     this.askQuestion = options.askQuestion
     this.onSessionTitle = options.onSessionTitle
     this.onAuthStatus = options.onAuthStatus
+    this.onQuotaStatus = options.onQuotaStatus
+    this.onSessionCost = options.onSessionCost
     this.onAvailableCommands = options.onAvailableCommands
     this.onBackgroundEvent = options.onBackgroundEvent
     this.experimentalAcpV2 = options.experimentalAcpV2 ?? options.backend.experimentalAcpV2 ?? false
@@ -250,6 +266,30 @@ export class StdioAcpClient implements AcpClient {
       onConfigOptions: configOptions => this.optionManager.updateSessionConfig({ configOptions }),
       onContextUsage: (sessionId, usage) => {
         if (this.sessionId === undefined || this.sessionId === sessionId) this.reportedContext = { sessionId, usage }
+      },
+      onSessionCost: (sessionId, cost) => {
+        if (this.sessionId === undefined || this.sessionId === sessionId) {
+          this.reportedCost = { sessionId, cost }
+          try {
+            this.onSessionCost?.(cost)
+          } catch (error) {
+            this.logger?.debug(`${this.label}: session cost callback failed: ${errorMessage(error)}`)
+          }
+        }
+      },
+      onUsageMeta: (_sessionId, meta) => {
+        try {
+          const extracted = this.resolvedDialect.extractQuotaFromUsageMeta?.(meta)
+          if (extracted !== undefined) {
+            const merged = mergeQuotaSnapshots(this.quotaStatusValue, extracted)
+            if (merged !== this.quotaStatusValue) {
+              this.acceptQuotaSnapshot(merged, 'meta')
+            }
+          }
+        } catch (error) {
+          // Advisory _meta telemetry must never fail the JSON-RPC peer or active turn.
+          this.logger?.debug(`${this.label}: usage_update._meta quota extraction failed: ${errorMessage(error)}`)
+        }
       },
       onMode: mode => this.optionManager.setModeFromUpdate(mode),
       onSessionInfo: (sessionId, title) => {
@@ -314,6 +354,16 @@ export class StdioAcpClient implements AcpClient {
   /** Last observed authentication status, when the agent reports it. */
   get authStatus(): AcpAuthStatus | undefined {
     return this.authStatusValue
+  }
+
+  /** Last observed account quota snapshot, when the agent reports it. */
+  get quotaStatus(): AcpQuotaSnapshot | undefined {
+    return this.quotaStatusValue
+  }
+
+  /** Cumulative session cost reported via `usage_update.cost`. */
+  get sessionCost(): AcpSessionCost | undefined {
+    return this.reportedCost?.sessionId === this.sessionId ? this.reportedCost?.cost : undefined
   }
 
   /** Capability facts derived from `initialize`. */
@@ -861,6 +911,9 @@ export class StdioAcpClient implements AcpClient {
     const authStatusCapability = negotiated === 2
       ? supportsCapability(v2Caps.auth?.status) || supportsCapability(agentCapabilities.auth?.status)
       : agentCapabilities.auth?.status !== undefined
+    const quotaCapability = negotiated === 2
+      ? supportsCapability(v2Caps.quota) || supportsCapability(agentCapabilities.quota)
+      : supportsCapability(agentCapabilities.quota) || supportsCapability(v2Caps.quota)
     const rawPromptCaps = negotiated === 2
       ? (v2SessionCaps?.prompt ?? agentCapabilities.promptCapabilities)
       : agentCapabilities.promptCapabilities
@@ -877,6 +930,7 @@ export class StdioAcpClient implements AcpClient {
         title: this.capabilities.title,
         ...(this.capabilities.options ? { options: true } : {}),
         authStatus: authStatusCapability,
+        ...(quotaCapability ? { quota: true } : {}),
         additionalDirectories: this.capabilities.additionalDirectories,
       },
       ...(rawPromptCaps === undefined || rawPromptCaps === null ? {} : { promptCapabilities: {
@@ -940,7 +994,100 @@ export class StdioAcpClient implements AcpClient {
         this.logger?.debug(`${this.label}: auth/status query failed: ${errorMessage(error)}`)
       }
     }
+    if (quotaCapability) {
+      try {
+        const quota = parseWith(quotaStatusResponseSchema, await measureSetup('initialize',
+          () => peer.request('quota/status', {}, {
+            timeoutMs: this.timeouts.sessionSetupTimeoutMs,
+            signal,
+            label: 'quota/status',
+          }), this.traceSetup), `${this.label} quota/status`)
+        this.acceptQuotaStatus(quota, 'initialize')
+      } catch (error) {
+        // Quota state is advisory; unauthenticated or unsupported backends never block initialize.
+        this.logger?.debug(`${this.label}: quota/status query failed: ${errorMessage(error)}`)
+      }
+    }
     return 'ok'
+  }
+
+  /** Poll `quota/status` on demand when `capabilities.quota` was advertised during initialize. */
+  async queryQuotaStatus(signal: AbortSignal): Promise<AcpQuotaSnapshot | undefined> {
+    if (this.initializeResult?.capabilities.quota !== true || this.peer === undefined) {
+      return this.quotaStatusValue
+    }
+    const peer = this.peer
+    try {
+      const raw = await peer.request('quota/status', {}, {
+        timeoutMs: this.timeouts.sessionSetupTimeoutMs,
+        signal,
+        label: 'quota/status',
+      })
+      const parsed = parseWith(quotaStatusResponseSchema, raw, `${this.label} quota/status`)
+      this.acceptQuotaStatus(parsed, 'query')
+    } catch (error) {
+      this.logger?.debug(`${this.label}: quota/status refresh failed: ${errorMessage(error)}`)
+    }
+    return this.quotaStatusValue
+  }
+
+  private acceptQuotaStatus(value: unknown, source: 'initialize' | 'query' | 'update'): void {
+    const candidate = typeof value === 'object' && value !== null && 'quota' in value
+      ? (value as { quota: unknown }).quota
+      : value
+    const parsed = quotaStatusResponseSchema.safeParse(candidate)
+    if (!parsed.success) return
+    const trimOpt = (s: string | null | undefined): string | undefined => {
+      const trimmed = s?.trim()
+      return trimmed === undefined || trimmed === '' ? undefined : trimmed
+    }
+    const pools: AcpQuotaPool[] = parsed.data.pools.map((pool) => {
+      const meters: AcpQuotaMeter[] = pool.meters.map((meter) => {
+        const label = trimOpt(meter.label)
+        const unit = trimOpt(meter.unit)
+        const window = trimOpt(meter.window)
+        const resetsAt = meter.resetsAt == null ? undefined : normalizeResetTimestamp(meter.resetsAt)
+        const status = trimOpt(meter.status)
+        return {
+          meterId: meter.meterId.trim(),
+          ...(label === undefined ? {} : { label }),
+          ...(meter.usedPercent == null ? {} : { usedPercent: normalizeQuotaPercent(meter.usedPercent, 1000) }),
+          ...(meter.used == null ? {} : { used: meter.used }),
+          ...(meter.limit == null ? {} : { limit: meter.limit }),
+          ...(meter.remaining == null ? {} : { remaining: meter.remaining }),
+          ...(unit === undefined ? {} : { unit }),
+          ...(window === undefined ? {} : { window }),
+          ...(resetsAt === undefined ? {} : { resetsAt }),
+          ...(status === undefined ? {} : { status }),
+        }
+      })
+      const poolLabel = trimOpt(pool.label)
+      const description = trimOpt(pool.description)
+      const state = trimOpt(pool.state)
+      return {
+        poolId: pool.poolId.trim(),
+        ...(poolLabel === undefined ? {} : { label: poolLabel }),
+        ...(description === undefined ? {} : { description }),
+        ...(state === undefined ? {} : { state }),
+        meters,
+      }
+    })
+    this.acceptQuotaSnapshot({
+      pools,
+      updatedAt: Date.now(),
+      source: 'protocol',
+    }, source)
+  }
+
+  private acceptQuotaSnapshot(snapshot: AcpQuotaSnapshot, logSource = 'meta'): void {
+    this.quotaStatusValue = snapshot
+    if (this.initializeResult !== undefined) this.initializeResult.quotaStatus = snapshot
+    this.logger?.debug(`${this.label}: quota status (${logSource}): ${String(snapshot.pools.length)} pool(s)`)
+    try {
+      this.onQuotaStatus?.(snapshot)
+    } catch (error) {
+      this.logger?.debug(`${this.label}: quota status callback failed: ${errorMessage(error)}`)
+    }
   }
 
   private acceptAuthStatus(value: unknown, source: 'initialize' | 'update'): void {
@@ -1085,7 +1232,13 @@ export class StdioAcpClient implements AcpClient {
     } catch (error) {
       const acpError = isAcpError(error) ? error : new AcpError('ACP_PROTOCOL_ERROR', `${this.label}: malformed prompt response: ${errorMessage(error)}`)
       ctx.tracker.settleAll('failed', acpError.message)
-      ctx.queue.push({ type: 'error', code: acpError.code, message: acpError.message })
+      ctx.queue.push({
+        type: 'error',
+        code: acpError.code,
+        message: acpError.message,
+        ...(acpError.hint === undefined ? {} : { hint: acpError.hint }),
+        retryable: acpError.recoverable,
+      })
       this.finishPrompt(ctx)
     }
   }
@@ -1124,7 +1277,13 @@ export class StdioAcpClient implements AcpClient {
     } catch (error) {
       const acpError = isAcpError(error) ? error : new AcpError('ACP_PROTOCOL_ERROR', `${this.label}: malformed prompt response: ${errorMessage(error)}`)
       ctx.tracker.settleAll('failed', acpError.message)
-      ctx.queue.push({ type: 'error', code: acpError.code, message: acpError.message })
+      ctx.queue.push({
+        type: 'error',
+        code: acpError.code,
+        message: acpError.message,
+        ...(acpError.hint === undefined ? {} : { hint: acpError.hint }),
+        retryable: acpError.recoverable,
+      })
       this.finishPrompt(ctx)
     }
   }
@@ -1223,7 +1382,13 @@ export class StdioAcpClient implements AcpClient {
     const acpError = ctx.timeoutError ?? this.mapRpcError(error, 'prompt')
     try {
       ctx.tracker.settleAll(isAbortError(error) ? 'cancelled' : 'failed', acpError.message)
-      ctx.queue.push({ type: 'error', code: acpError.code, message: acpError.message })
+      ctx.queue.push({
+        type: 'error',
+        code: acpError.code,
+        message: acpError.message,
+        ...(acpError.hint === undefined ? {} : { hint: acpError.hint }),
+        retryable: acpError.recoverable,
+      })
     } finally {
       this.finishPrompt(ctx)
     }
@@ -1339,6 +1504,10 @@ export class StdioAcpClient implements AcpClient {
       case 'auth/status_update':
       case '_auth/status_update':
         this.acceptAuthStatus(params, 'update')
+        return
+      case 'quota/status_update':
+      case '_quota/status_update':
+        this.acceptQuotaStatus(params, 'update')
         return
       case '$/cancel_request': {
         if (typeof params !== 'object' || params === null || !('requestId' in params)) return
@@ -1511,11 +1680,14 @@ export class StdioAcpClient implements AcpClient {
         message: error.message,
         ...(stderrTail === '' ? {} : { stderrTail }),
       })
+      const effectiveHint = base.code === 'ACP_QUOTA_EXCEEDED' && base.hint !== undefined
+        ? base.hint
+        : classified?.hint
       const failure = classified === undefined
         ? base
         : new AcpError(
             base.code,
-            classified.hint !== undefined && !base.message.includes(classified.hint)
+            classified.hint !== undefined && base.code !== 'ACP_QUOTA_EXCEEDED' && !base.message.includes(classified.hint)
               ? `${base.message} — ${classified.hint}`
               : base.message,
             {
@@ -1523,7 +1695,7 @@ export class StdioAcpClient implements AcpClient {
               ...(base.jsonRpcCode === undefined ? {} : { jsonRpcCode: base.jsonRpcCode }),
               ...(base.stderrTail === undefined ? {} : { stderrTail: base.stderrTail }),
               ...(base.data === undefined ? {} : { data: base.data }),
-              ...(classified.hint === undefined ? {} : { hint: classified.hint }),
+              ...(effectiveHint === undefined ? {} : { hint: effectiveHint }),
               cause: error,
             },
           )

@@ -85,6 +85,10 @@ export function assertOutboundParamsValidV2(messages: readonly RecordedMessage[]
         expect(raw['params']).toMatchObject({ sessionId: expect.any(String), toolCallId: expect.any(String) })
         continue
       }
+      if (method === 'quota/status') {
+        expect(raw['params']).toEqual({})
+        continue
+      }
       const defName = definitionNameForMethod(method, schemaV2)
       const validator = validatorForDefinition(defName, schemaV2, 'v2')
       const result = validator.validate(raw['params'])
@@ -119,6 +123,10 @@ export function assertOutboundParamsValid(messages: readonly RecordedMessage[], 
       const hasId = 'id' in raw
       const expectsRequest = method !== 'session/cancel'
       expect(hasId).toBe(expectsRequest)
+      if (method === 'quota/status') {
+        expect(raw['params']).toEqual({})
+        continue
+      }
       assertParamsValid(method, raw['params'])
       continue
     }

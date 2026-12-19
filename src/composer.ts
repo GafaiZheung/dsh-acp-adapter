@@ -39,7 +39,7 @@ const extraOption: z.ZodType<ComposerExtraOption> = z.object({
 const problemSchema = z.object({
   id: z.string(),
   code: z.string(),
-  category: z.enum(['binary_missing', 'auth_required', 'session_limit', 'paused', 'timeout', 'protocol', 'agent_error']).optional(),
+  category: z.enum(['binary_missing', 'auth_required', 'quota_exceeded', 'session_limit', 'paused', 'timeout', 'protocol', 'agent_error']).optional(),
   phase: z.string().optional(),
   rpcCode: z.number().int().optional(),
   message: z.string().optional(),
@@ -47,6 +47,31 @@ const problemSchema = z.object({
   installCommand: z.string().optional(),
   loginCommand: z.string().optional(),
   retryable: z.boolean().optional(),
+})
+const quotaMeterSchema = z.object({
+  meterId: z.string(),
+  label: z.string().optional(),
+  usedPercent: z.number().optional(),
+  used: z.number().optional(),
+  limit: z.number().optional(),
+  remaining: z.number().optional(),
+  unit: z.string().optional(),
+  window: z.string().optional(),
+  resetsAt: z.string().optional(),
+  status: z.string().optional(),
+})
+const quotaPoolSchema = z.object({
+  poolId: z.string(),
+  label: z.string().optional(),
+  description: z.string().optional(),
+  state: z.string().optional(),
+  meters: z.array(quotaMeterSchema),
+})
+const quotaSnapshotSchema = z.object({
+  pools: z.array(quotaPoolSchema),
+  updatedAt: z.number(),
+  source: z.enum(['protocol', 'meta', 'probe']).optional(),
+  note: z.string().optional(),
 })
 const sessionStateSchema: z.ZodType<ComposerSessionState> = z.object({
   sessionId: z.string(),
@@ -82,6 +107,11 @@ const sessionStateSchema: z.ZodType<ComposerSessionState> = z.object({
     used: z.number().int().nonnegative(),
     size: z.number().int().positive(),
   }).nullable().optional(),
+  sessionCost: z.object({
+    amount: z.number().finite().nonnegative(),
+    currency: z.string(),
+  }).nullable().optional(),
+  quota: quotaSnapshotSchema.nullable().optional(),
 })
 const schemas = {
   agent: z.string().min(1),
@@ -91,7 +121,7 @@ const schemas = {
     z.strictObject({ category: z.enum(['model', 'mode', 'thought_level']), value: z.string().max(4096) }),
     z.strictObject({ category: z.literal('extra'), configId: z.string().min(1).max(256), value: z.string().max(4096) }),
   ]),
-  action: z.enum(['restart', 'restart_fresh', 'pause', 'resume', 'dismiss_notice', 'refresh_catalog']),
+  action: z.enum(['restart', 'restart_fresh', 'pause', 'resume', 'dismiss_notice', 'refresh_catalog', 'refresh_quota']),
   settings: z.object({
     model: option.optional(),
     mode: option.optional(),
@@ -457,6 +487,10 @@ export class AcpComposerService extends TypertRemoteService {
         await this.bridge.cacheStore?.deleteCatalog(key)
         return { ok: true, state: this.snapshotOf(agent, backend) }
       }
+      case 'refresh_quota': {
+        await this.bridge.refreshQuota?.(backend, { force: true, cwd: binding.cwd, signal })
+        return { ok: true, state: this.snapshotOf(agent, backend) }
+      }
     }
   }
 
@@ -489,8 +523,11 @@ export class AcpComposerService extends TypertRemoteService {
         ...(snap.activeToolTitles === undefined ? {} : { activeToolTitles: [...snap.activeToolTitles] }),
         ...(snap.plan === undefined ? {} : { plan: [...snap.plan] }),
         ...(snap.contextUsage === undefined ? {} : { contextUsage: snap.contextUsage }),
+        ...(snap.sessionCost === undefined ? {} : { sessionCost: snap.sessionCost }),
+        ...(snap.quota === undefined ? {} : { quota: snap.quota }),
       }
     }
+    const cachedQuota = this.bridge.quotaFor?.(backend)
     return {
       sessionId: String(agent.session.id),
       backend,
@@ -499,6 +536,7 @@ export class AcpComposerService extends TypertRemoteService {
       turnPhase: 'idle',
       activeTools: 0,
       paused: false,
+      ...(cachedQuota === undefined ? {} : { quota: cachedQuota }),
     }
   }
 }

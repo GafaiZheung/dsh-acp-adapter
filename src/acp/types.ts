@@ -1,5 +1,13 @@
 import type { Readable, Writable } from 'node:stream'
 import type {
+  AcpQuotaMeter,
+  AcpQuotaMeterStatus,
+  AcpQuotaPool,
+  AcpQuotaSnapshot,
+  AcpQuotaSource,
+  AcpSessionCost,
+} from '../shared/quota-model'
+import type {
   AcpToolDetails,
   AcpToolFileDiff,
   AcpToolLocation,
@@ -13,6 +21,12 @@ import type {
 } from '../shared/tool-presentation'
 
 export type {
+  AcpQuotaMeter,
+  AcpQuotaMeterStatus,
+  AcpQuotaPool,
+  AcpQuotaSnapshot,
+  AcpQuotaSource,
+  AcpSessionCost,
   AcpToolDetails,
   AcpToolFileDiff,
   AcpToolLocation,
@@ -182,10 +196,12 @@ export interface AcpInitializeResult {
     title?: boolean
     options?: boolean
     authStatus?: boolean
+    quota?: boolean
     additionalDirectories?: boolean
   }
   authMethods?: readonly AcpAuthMethod[]
   authStatus?: AcpAuthStatus
+  quotaStatus?: AcpQuotaSnapshot
   agentInfo?: { name: string; title?: string; version: string }
   promptCapabilities?: { image: boolean; embeddedContext: boolean }
 }
@@ -225,6 +241,15 @@ export interface AcpClient {
 
   /** Last authentication status observed on this connection, when the agent advertises it. */
   readonly authStatus?: AcpAuthStatus
+
+  /** Last account quota snapshot observed on this connection, when the agent advertises it. */
+  readonly quotaStatus?: AcpQuotaSnapshot
+
+  /** Cumulative session cost reported via `usage_update.cost`, when advertised. */
+  readonly sessionCost?: AcpSessionCost
+
+  /** Poll `quota/status` on demand when `capabilities.quota` is advertised. */
+  queryQuotaStatus?(signal: AbortSignal): Promise<AcpQuotaSnapshot | undefined>
 
   /** Latest initialize handshake. */
   readonly handshake?: AcpInitializeResult

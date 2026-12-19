@@ -26,7 +26,8 @@ This document is the canonical setup, authentication, PATH discovery, and error-
 | **Settings → General → ACP backends** | Shows executable resolution and sign-in status for every enabled backend; **Check** spawns the CLI for `initialize` and reads `auth.status` when advertised. |
 | `/acp-status` | Runs in any session; prints cached readiness, install, sign-in, and verify commands. |
 | `/acp-status refresh` | Re-resolves backend executables without spawning CLIs. |
-| `/acp-status check [backend]` | Explicitly initializes one or all backends and reads advertised auth state. |
+| `/acp-status check [backend]` | Explicitly initializes one or all backends and reads advertised auth/quota state. |
+| `/acp-usage [refresh\|all\|<backend>]` | Displays plan quota windows, reset countdowns, context occupancy, and cumulative session cost. |
 | `/acp-doctor [refresh\|check]` | Combines backend status with the active session's FSM state, cwd/worktree info, selected options, and recent redacted diagnostics. |
 | Preset & model descriptions | Show install commands or `not installed` / `startup failed` before a turn fails. |
 
@@ -269,6 +270,7 @@ Requirements:
 | `ACP_WORKTREE_MISSING` | Recorded DSH worktree directory was deleted or cleaned up on archive | Use DSH Forge's missing-worktree card to restore the worktree or continue in the main repository. |
 | `ACP_START_TIMEOUT` | `initialize` handshake timed out | Upgrade the CLI, inspect stderr in logs, or increase `startupTimeoutMs`. |
 | `ACP_AUTH_REQUIRED` | Backend requires authentication | Run the command in `authHint`, or set the backend API key in `backends.<id>.env`. |
+| `ACP_QUOTA_EXCEEDED` | Plan allowance or rate limit exhausted (`-32003`) | Inspect `/acp-usage` for the reset time, wait for window rollover, or switch models with `/acp-model`. |
 | `ACP_INCOMPATIBLE_PROTOCOL` | Backend did not negotiate ACP v1 | Use an ACP v1 adapter/version; this plugin locks `protocolVersion: 1`. |
 | `ACP_PROTOCOL_ERROR` | Malformed NDJSON or JSON-RPC frame | Common when wrapping a CLI with `npx` (download output pollutes stdout); install a fixed binary. |
 | `ACP_RESUME_UNAVAILABLE` | Backend rejected `session/resume` and `session/load` | Next turn opens a fresh ACP context while keeping DSH session history intact. |

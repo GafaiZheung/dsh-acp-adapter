@@ -19,7 +19,7 @@ ACP Bridge（`dsh-acp-adapter`）将遵循 [Agent Client Protocol（ACP）](http
 - **原生模型、思考强度、权限与扩展 `configOptions` 控制**：在 Composer 与头部胶囊中展示后端确认的模型、思考强度、权限模式及厂商声明的扩展 `configOptions`（重启或新建同后端会话时按依赖级联重放），并支持 `/acp-model`、`/acp-effort`、`/acp-permissions`、`/acp-option` 与 `/acp-orchestrator`。
 - **后端专属斜杠命令零冲突直通**：将当前 ACP 后端的斜杠命令（如 Antigravity 的 `/grill-me`、`/boost`、`/teamwork` 及工作区 Skills）通过 `agent.ctx` 会话级作用域注入该会话的 `/` 菜单，不污染普通 DSH 会话，且与 DSH 内置命令重名时自动映射前缀别名（如 `/agy-plan`、`/agy-compact`、`/claude-compact`），触发时仍向后端发送原始命令。
 - **Kind 感知原生工具视图与 5 态步骤/后台任务接入**：按 ACP `kind` 将镜像工具路由至 DSH 原生终端、Diff、代码阅读、搜索、网页、问答、`todo_write` 以及紧凑步骤/`manage_task` 视图（带 `ErrorBoundary`），并将 ACP v2 与 ACP v1（`agy` 后台 `run_command`/`manage_task`、Claude `Bash`）后台任务统一接入 DSH Session 面板原生 **Background jobs**（`ctx.jobs`）。
-- **实时状态与诊断交互**：`AcpStatusDock` 自动提示未安装、未登录、暂停状态与 5 态 `plan` / `update_steps` / `TodoWrite` 清单（全完成后自动收起）；`AcpHeaderPill` 提供扩展选项切换、重启 CLI、重置上下文、暂停/恢复与一键复制脱敏诊断。
+- **实时状态、套餐用量与诊断交互**：`AcpStatusDock` 自动提示未安装、未登录、暂停状态、高水位配额预警与 5 态 `plan` / `update_steps` / `TodoWrite` 清单（全完成后自动收起）；`AcpHeaderPill` 展示套餐滑动窗口用量、本会话累计费用，并提供扩展选项切换、重启 CLI、重置上下文、暂停/恢复与一键复制脱敏诊断。
 - **附件、结构化提问与 Worktree**：按握手 `promptCapabilities` 发送图片/文件，将 ACP 表单提问映射为原生 DSH 表单，同步后端会话标题，支持 linked Git worktree 与空闲静默回收。
 
 ## 支持的后端
@@ -77,7 +77,8 @@ pnpm run setup -- install --profile desktop
 
 | 命令 | 用途 |
 |---|---|
-| `/acp-status [refresh\|check [backend]]` | 查看各后端安装与登录状态（`refresh` 重新解析可执行文件；`check` 执行 `initialize` 并读取声明的登录状态）。 |
+| `/acp-status [refresh\|check [backend]]` | 查看各后端安装、登录状态与已缓存套餐用量（`refresh` 重新解析可执行文件；`check` 执行 `initialize` 并读取登录与配额状态）。 |
+| `/acp-usage [refresh\|all\|<backend>]` | 查看当前会话或各后端的套餐窗口百分比、重置倒计时、上下文占用与会话累计费用（`refresh` 强制刷新配额）。 |
 | `/acp-model [id]` | 打开或切换后端模型并持久化。 |
 | `/acp-effort [level]` | 查看或切换后端思考强度（`thought_level`）并持久化。 |
 | `/acp-permissions [mode]` | 查看或切换后端权限模式并持久化。 |

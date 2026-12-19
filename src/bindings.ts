@@ -42,6 +42,8 @@ import type {
   AcpProcessSpawner,
   AcpPromptBlock,
   AcpProtocolVersion,
+  AcpQuotaSnapshot,
+  AcpSessionCost,
   AcpToolUpdateStatus,
   DshApprovalOutcome,
 } from './acp/types'
@@ -116,6 +118,14 @@ export interface BindingOptions {
   readonly onSessionTitle?: (title: string) => void
   /** Backend authentication state from initialize, auth/status, or updates. */
   readonly onAuthStatus?: (status: AcpAuthStatus) => void
+  /** Backend `agentInfo` observed during `initialize` handshake. */
+  readonly onAgentInfo?: (info: { readonly name: string; readonly version: string }) => void
+  /** Backend account quota snapshot from ACP wire or `_meta`. */
+  readonly onQuotaStatus?: (status: AcpQuotaSnapshot) => void
+  /** Read the bridge-cached account quota snapshot for this backend. */
+  readonly getQuotaStatus?: () => AcpQuotaSnapshot | undefined
+  /** Invoked when a prompt turn settles normally or hits quota exhaustion so the bridge can refresh quota. */
+  readonly onTurnSettled?: (info: { readonly forceQuotaRefresh: boolean }) => void
   /** Resolve the Session's current effective working directory (e.g. after worktree checkout). */
   readonly resolveCurrentCwd?: (signal?: AbortSignal) => Promise<string | undefined>
   /** Return recorded worktree metadata when `cwd` resides in a removed DSH worktree. */
@@ -144,6 +154,8 @@ export interface BindingSessionSnapshot {
   readonly activeToolTitles?: readonly string[]
   readonly plan?: readonly BindingPlanStep[]
   readonly contextUsage?: { readonly used: number; readonly size: number }
+  readonly sessionCost?: AcpSessionCost
+  readonly quota?: AcpQuotaSnapshot
 }
 
 interface PendingTool {
@@ -180,6 +192,10 @@ export class AcpSessionBinding {
   private readonly onAvailableCommandsCallback: BindingOptions['onAvailableCommands']
   private readonly onSessionTitle: BindingOptions['onSessionTitle']
   private readonly onAuthStatus: BindingOptions['onAuthStatus']
+  private readonly onAgentInfo: BindingOptions['onAgentInfo']
+  private readonly onQuotaStatus: BindingOptions['onQuotaStatus']
+  private readonly getQuotaStatus: BindingOptions['getQuotaStatus']
+  private readonly onTurnSettled: BindingOptions['onTurnSettled']
   private readonly resolveCurrentCwd: BindingOptions['resolveCurrentCwd']
   private readonly missingWorktree: BindingOptions['missingWorktree']
   private readonly fsm = new SessionFsm()
@@ -190,6 +206,7 @@ export class AcpSessionBinding {
   private lastAvailableCommands: readonly AcpAvailableCommand[] = []
   private receivedLiveCommands = false
   private authStatusValue: AcpAuthStatus | undefined
+  private sessionCostValue: AcpSessionCost | undefined
   private pendingTitle: string | undefined
   private client: StdioAcpClient | undefined
   private openingClient: Promise<StdioAcpClient> | undefined
@@ -276,6 +293,10 @@ export class AcpSessionBinding {
     })
     this.onSessionTitle = options.onSessionTitle
     this.onAuthStatus = options.onAuthStatus
+    this.onAgentInfo = options.onAgentInfo
+    this.onQuotaStatus = options.onQuotaStatus
+    this.getQuotaStatus = options.getQuotaStatus
+    this.onTurnSettled = options.onTurnSettled
     this.resolveCurrentCwd = options.resolveCurrentCwd
     this.missingWorktree = options.missingWorktree
     this.resolvedDialect = resolveBackendDialect({
@@ -375,12 +396,41 @@ export class AcpSessionBinding {
     }
   }
 
+  /** Wake session-state subscribers when bridge-cached backend quota updates. */
+  notifyQuotaUpdated(): void {
+    this.notifyStateChange()
+  }
+
+  /** Whether the live ACP client advertised `capabilities.quota`. */
+  get supportsQuotaStatus(): boolean {
+    return this.client?.connected === true && this.client.handshake?.capabilities.quota === true
+  }
+
+  /** Last negotiated `agentInfo` for this binding, when observed. */
+  get agentInfo(): { readonly name: string; readonly version: string } | undefined {
+    return this.lastAgentInfo
+  }
+
+  /** Poll `quota/status` on the live ACP connection when supported by the backend. */
+  async refreshClientQuota(signal: AbortSignal): Promise<AcpQuotaSnapshot | undefined> {
+    if (this.supportsQuotaStatus && this.client !== undefined) {
+      return this.client.queryQuotaStatus(signal)
+    }
+    return undefined
+  }
+
+  get sessionCost(): AcpSessionCost | undefined {
+    return this.client?.sessionCost ?? this.sessionCostValue
+  }
+
   get selectedOptionsSnapshot(): AcpSelectedOptions {
     return { ...this.selectedOptions }
   }
 
   sessionSnapshot(): BindingSessionSnapshot {
     const usage = this.contextUsage
+    const cost = this.sessionCost
+    const quota = this.getQuotaStatus?.() ?? this.client?.quotaStatus
     return {
       sessionId: String(this.sessionId),
       backend: this.backend.id,
@@ -397,6 +447,8 @@ export class AcpSessionBinding {
       ...(this.activeToolTitles.size === 0 ? {} : { activeToolTitles: [...this.activeToolTitles.values()].slice(0, 8) }),
       ...(this.lastPlanEntries.length === 0 ? {} : { plan: this.lastPlanEntries }),
       ...(usage === undefined ? {} : { contextUsage: usage }),
+      ...(cost === undefined ? {} : { sessionCost: cost }),
+      ...(quota === undefined ? {} : { quota }),
     }
   }
 
@@ -679,7 +731,11 @@ export class AcpSessionBinding {
           }
           case 'error': {
             for (const closed of closeOpen()) yield closed
-            yield { type: 'finish', reason: { kind: 'error', failure: { code: event.code, message: event.message } } }
+            const hint = event.hint?.trim()
+            const failureMessage = hint !== undefined && hint !== '' && !event.message.includes(hint)
+              ? `${event.message} — ${hint}`
+              : event.message
+            yield { type: 'finish', reason: { kind: 'error', failure: { code: event.code, message: failureMessage } } }
             return
           }
           case 'permission':
@@ -765,6 +821,7 @@ export class AcpSessionBinding {
     await this.shutdownClient()
     if (fresh) {
       this.acpSessionId = undefined
+      this.sessionCostValue = undefined
       this.observedToolPaths.clear()
       this.lastPlanEntries = []
       this.lastResetReason = 'manual_fresh_restart'
@@ -957,6 +1014,7 @@ export class AcpSessionBinding {
     if (this.disposed) return
     this.currentCwd = nextCwd
     this.acpSessionId = undefined
+    this.sessionCostValue = undefined
     this.observedToolPaths.clear()
     this.lastPlanEntries = []
     if (hadHistory) {
@@ -1190,6 +1248,7 @@ export class AcpSessionBinding {
     this.diagnosticId = diagnosticId
     this.fsm.transitionConnection('connecting')
     const tryV2 = this.experimentalAcpV2Enabled() && this.preferV1ForBackend?.() !== true
+    let lastNotifiedQuota: AcpQuotaSnapshot | undefined
     const client = createAcpClient({
       backend: toBackendSpec(this.backend, { experimentalAcpV2: tryV2 }),
       experimentalAcpV2: tryV2,
@@ -1208,6 +1267,18 @@ export class AcpSessionBinding {
           this.authStatusValue = status
           this.onAuthStatus?.(status)
         },
+      },
+      onQuotaStatus: status => {
+        lastNotifiedQuota = status
+        if (this.onQuotaStatus !== undefined) {
+          this.onQuotaStatus(status)
+        } else {
+          this.notifyStateChange()
+        }
+      },
+      onSessionCost: cost => {
+        this.sessionCostValue = cost
+        this.notifyStateChange()
       },
       onAvailableCommands: commands => {
         this.receivedLiveCommands = true
@@ -1235,6 +1306,7 @@ export class AcpSessionBinding {
       })
       if (capabilities.agentInfo !== undefined) {
         this.lastAgentInfo = { name: capabilities.agentInfo.name, version: capabilities.agentInfo.version }
+        this.onAgentInfo?.(this.lastAgentInfo)
       }
       this.onImageCapability?.(capabilities.promptCapabilities?.image === true)
       if (capabilities.promptCapabilities !== undefined) {
@@ -1243,6 +1315,10 @@ export class AcpSessionBinding {
       if (capabilities.authStatus !== undefined) {
         this.authStatusValue = capabilities.authStatus
         this.onAuthStatus?.(capabilities.authStatus)
+      }
+      if (capabilities.quotaStatus !== undefined && capabilities.quotaStatus !== lastNotifiedQuota) {
+        lastNotifiedQuota = capabilities.quotaStatus
+        this.onQuotaStatus?.(capabilities.quotaStatus)
       }
       signal.throwIfAborted()
       this.assertAvailable()
@@ -1444,6 +1520,7 @@ export class AcpSessionBinding {
       signal,
     })
     this.acpSessionId = info.acpSessionId
+    this.sessionCostValue = undefined
     await this.persistRecord({ acpSessionId: info.acpSessionId, lastUsedAt: Date.now() })
   }
 
@@ -1543,7 +1620,7 @@ export class AcpSessionBinding {
                 this.settleAllV1Tasks('killed', 'ACP turn cancelled')
                 this.scheduleCancelRecycle()
               }
-              this.markPromptSettled(event.stopReason === 'end_turn')
+              this.markPromptSettled(event.stopReason === 'end_turn', { stopReason: event.stopReason })
             } else if (event.type === 'error') {
               this.diagnostics?.record({
                 backend: this.backend.id,
@@ -1552,7 +1629,7 @@ export class AcpSessionBinding {
                 code: event.code,
                 message: event.message,
               })
-              this.markPromptSettled()
+              this.markPromptSettled(false, { errorCode: event.code })
             }
             break
         }
@@ -1565,17 +1642,23 @@ export class AcpSessionBinding {
         this.scheduleCancelRecycle()
         return
       }
+      const code = isAcpError(error) ? error.code : 'ACP_ERROR'
       this.diagnostics?.record({
         backend: this.backend.id,
         sessionId: String(this.sessionId),
         kind: 'error',
         ...(isAcpError(error) && error.phase !== undefined ? { phase: error.phase } : { phase: 'prompt' }),
-        code: isAcpError(error) ? error.code : 'ACP_ERROR',
+        code,
         message: errorMessage(error),
       })
-      queue.push({ type: 'error', code: isAcpError(error) ? error.code : 'ACP_ERROR', message: errorMessage(error) })
+      queue.push({
+        type: 'error',
+        code,
+        message: errorMessage(error),
+        ...(isAcpError(error) && error.hint !== undefined ? { hint: error.hint } : {}),
+      })
       queue.close()
-      this.markPromptSettled()
+      this.markPromptSettled(false, { errorCode: code })
       return
     }
     this.markPromptSettled()
@@ -1780,8 +1863,15 @@ export class AcpSessionBinding {
     }
   }
 
-  private markPromptSettled(endedNormally = false): void {
+  private markPromptSettled(
+    endedNormally = false,
+    meta?: { readonly stopReason?: string; readonly errorCode?: string },
+  ): void {
     if (this.promptSettled) return
+    const forceQuotaRefresh = meta?.errorCode === 'ACP_QUOTA_EXCEEDED'
+    const shouldRefreshQuota = !this.disposed
+      && !this.cancelled
+      && (endedNormally || meta?.stopReason === 'max_tokens' || forceQuotaRefresh)
     this.promptSettled = true
     this.promptEndedNormally = endedNormally
     this.activeToolTitles.clear()
@@ -1789,6 +1879,11 @@ export class AcpSessionBinding {
     this.streamQueue?.close()
     this.settlePendingTools(new BridgeError('ACP_TOOL_FAILED', 'ACP prompt settled before the tool returned a result'))
     this.notifyStateChange()
+    if (shouldRefreshQuota) {
+      queueMicrotask(() => {
+        if (!this.disposed) this.onTurnSettled?.({ forceQuotaRefresh })
+      })
+    }
     if (this.pendingCwdChange !== undefined) {
       const target = this.pendingCwdChange
       this.pendingCwdChange = undefined

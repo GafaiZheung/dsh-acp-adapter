@@ -312,7 +312,7 @@ describe('T9 perm-only-allow-always', () => {
       },
     })
     expect(promptText(events)).toContain('permission:cancelled')
-    expect(client.stderrTail()).toContain('perm-option:cancelled')
+    await vi.waitFor(() => expect(client.stderrTail()).toContain('perm-option:cancelled'))
     assertOutboundParamsValid(spawner.messages, ['initialize', 'session/new', 'session/prompt'])
     const responses = spawner.messages.filter(message => message.raw['result'] !== undefined)
     for (const response of responses) {
@@ -488,7 +488,7 @@ describe('T16 unadvertised-rpc-and-flood', () => {
     const events = await consumePrompt(client, acpSessionId, { text: '/scenario unadvertised-rpc-and-flood' })
     const elapsed = Date.now() - start
     expect(elapsed).toBeLessThan(10_000)
-    expect(client.stderrTail()).toContain('fs-response:-32601')
+    await vi.waitFor(() => expect(client.stderrTail()).toContain('fs-response:-32601'))
     const toolUpdate = events.find(event => event.type === 'tool-update')
     expect(toolUpdate).toMatchObject({ callId: 'call_flood', status: 'completed' })
     const textEvents = events.filter(event => event.type === 'text')
@@ -527,7 +527,7 @@ describe('lifecycle', () => {
     // The fake server's T16 scenario already proves the -32601 path end to end.
     const events = await consumePrompt(client, acpSessionId, { text: '/scenario unadvertised-rpc-and-flood' })
     expect(events.at(-1)).toMatchObject({ type: 'done' })
-    expect(client.stderrTail()).toContain('fs-response:-32601')
+    await vi.waitFor(() => expect(client.stderrTail()).toContain('fs-response:-32601'))
   })
 
   it('rejects spawn of a missing executable with ACP_BINARY_NOT_FOUND', async () => {
@@ -755,8 +755,78 @@ describe('Experimental ACP v2 protocol negotiation and background jobs', () => {
     )
     expect(client.protocolVersion).toBe(1)
     expect(initialize.protocolVersion).toBe('1')
-    expect(client.stderrTail()).toContain('FAKE_ACP:EVENT:v1-init-elicitation:true')
+    await vi.waitFor(() => expect(client.stderrTail()).toContain('FAKE_ACP:EVENT:v1-init-elicitation:true'))
     const events = await consumePrompt(client, acpSessionId, { text: '/scenario question' })
     expect(promptText(events)).toContain('answer=accept:review')
+  })
+
+  it('queries quota/status on initialize when advertised and tracks quota/status_update + usage_update.cost', async () => {
+    const quotaUpdates: Array<{ pools: readonly { poolId: string; meters: readonly { usedPercent?: number }[] }[] }> = []
+    const costUpdates: Array<{ amount: number; currency: string }> = []
+    const { client, initialize, acpSessionId, spawner } = await open(
+      { FAKE_ACP_CAPS: JSON.stringify({ quota: {} }) },
+      {
+        backendId: 'codex',
+        onQuotaStatus: status => { quotaUpdates.push(status) },
+        onSessionCost: cost => { costUpdates.push(cost) },
+      },
+    )
+    expect(initialize.capabilities.quota).toBe(true)
+    expect(initialize.quotaStatus?.pools[0]?.meters[0]?.usedPercent).toBe(25)
+    expect(client.quotaStatus?.pools[0]?.meters[0]?.usedPercent).toBe(25)
+
+    const events = await consumePrompt(client, acpSessionId, { text: '/scenario quota-and-cost' })
+    expect(promptText(events)).toContain('quota-and-cost-ok')
+    expect(client.contextUsage).toEqual({ used: 18_500, size: 200_000 })
+    expect(client.sessionCost).toEqual({ amount: 0.32, currency: 'USD' })
+    expect(costUpdates).toEqual([{ amount: 0.32, currency: 'USD' }])
+    expect(client.quotaStatus?.pools[0]?.meters[0]?.usedPercent).toBe(67)
+    expect(client.quotaStatus?.pools[0]?.meters[0]?.resetsAt).toBe(new Date(1797271200 * 1000).toISOString())
+    expect(quotaUpdates.at(-1)?.pools[0]?.meters[0]?.usedPercent).toBe(67)
+
+    assertOutboundParamsValid(spawner.messages, [
+      'initialize',
+      'quota/status',
+      'session/new',
+      'session/prompt',
+    ])
+
+    // Subsequent usage_update._meta must not clobber or downgrade authoritative protocol quota.
+    const updatesBeforeMeta = quotaUpdates.length
+    const metaEvents = await consumePrompt(client, acpSessionId, { text: '/scenario quota-meta-ignored-when-protocol' })
+    expect(promptText(metaEvents)).toContain('meta-sent')
+    expect(client.quotaStatus?.source).toBe('protocol')
+    expect(client.quotaStatus?.pools[0]?.meters[0]?.usedPercent).toBe(67)
+    expect(quotaUpdates).toHaveLength(updatesBeforeMeta)
+  })
+
+  it('preserves ACP_QUOTA_EXCEEDED resetsAt hint even on backends with generic rate-limit classifyError rules', async () => {
+    const { client, acpSessionId } = await open(undefined, { backendId: 'claude-code' })
+    const events = await consumePrompt(client, acpSessionId, { text: '/scenario quota-exceeded' })
+    const errorEvent = events.find((e): e is Extract<AcpEvent, { type: 'error' }> => e.type === 'error')
+    expect(errorEvent).toMatchObject({
+      type: 'error',
+      code: 'ACP_QUOTA_EXCEEDED',
+      retryable: true,
+    })
+    expect(errorEvent?.hint).toContain('2026-12-14T18:00:00Z')
+  })
+
+  it('isolates out-of-range _meta timestamps and throwing quota/cost callbacks without failing the turn', async () => {
+    const { client, acpSessionId } = await open(undefined, {
+      backendId: 'codex',
+      onQuotaStatus: () => { throw new Error('quota observer boom') },
+      onSessionCost: () => { throw new Error('cost observer boom') },
+    })
+    const events = await consumePrompt(client, acpSessionId, { text: '/scenario quota-meta-out-of-range-ts' })
+    expect(promptText(events)).toContain('out-of-range-ok')
+    expect(events.some(e => e.type === 'error')).toBe(false)
+    expect(client.sessionCost).toEqual({ amount: 0.05, currency: 'USD' })
+    expect(client.quotaStatus?.pools[0]?.meters[0]).toMatchObject({
+      meterId: 'primary',
+      usedPercent: 40,
+      window: 'PT5H',
+    })
+    expect(client.quotaStatus?.pools[0]?.meters[0]?.resetsAt).toBeUndefined()
   })
 })

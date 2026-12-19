@@ -7,7 +7,14 @@
  */
 import type { BackendSetup } from '../backend-guidance'
 import type { AcpSessionOption } from '../acp/interaction'
-import type { AcpAvailableCommand, AcpToolUpdateStatus, ResumeStrategy } from '../acp/types'
+import type {
+  AcpAvailableCommand,
+  AcpLogger,
+  AcpProcessSpawner,
+  AcpQuotaSnapshot,
+  AcpToolUpdateStatus,
+  ResumeStrategy,
+} from '../acp/types'
 import type { CanonicalPlanStep } from '../shared/plan-model'
 import type { CompanionFieldRule } from '../shared/question-model'
 import type { AcpToolDetails } from '../shared/tool-presentation'
@@ -42,6 +49,19 @@ export interface AssistantTextNormalizer {
   push(chunk: string): string
   /** Flush any buffered trailing fragment at the end of a text block. */
   flush(): string
+}
+
+/** Context supplied to an optional bounded out-of-band backend quota probe. */
+export interface QuotaProbeContext {
+  readonly backendId: string
+  readonly command: string
+  readonly resolvedPath?: string
+  readonly version?: string
+  readonly env: Readonly<Record<string, string>>
+  readonly cwd: string
+  readonly spawner: AcpProcessSpawner
+  readonly signal: AbortSignal
+  readonly logger?: AcpLogger
 }
 
 /** Pure background-task lifecycle directive emitted by a dialect for ACP v1 tool calls. */
@@ -146,6 +166,17 @@ export interface BackendDialect {
    * Antigravity `file://` and worktree document links into DSH-clickable links).
    */
   createAssistantTextNormalizer?(context: AssistantTextNormalizerContext): AssistantTextNormalizer | undefined
+  /**
+   * Optional parser extracting normalized quota pools/meters from vendor-specific
+   * `usage_update._meta` payloads (e.g. Claude `_meta["_claude/rateLimit"]`).
+   */
+  extractQuotaFromUsageMeta?(meta: Readonly<Record<string, unknown>>): AcpQuotaSnapshot | undefined
+  /**
+   * Optional bounded local or official-CLI quota probe invoked when the backend
+   * does not advertise ACP `quota/status`. Must never access system Keychains or
+   * call undocumented remote OAuth endpoints.
+   */
+  probeQuota?(context: QuotaProbeContext): Promise<AcpQuotaSnapshot | undefined>
 }
 
 export interface PlatformProbeCandidates {

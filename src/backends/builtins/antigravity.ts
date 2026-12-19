@@ -8,6 +8,7 @@ import { antigravityCompanionRule } from '../../shared/question-model'
 import { safeParseJsonRecord } from '../../shared/tool-presentation'
 import type { BackendDescriptor, BackendDialect, DialectBackgroundDirective } from '../types'
 import { createAntigravityLinkNormalizer } from './antigravity-links'
+import { probeAntigravityQuota } from './antigravity-quota'
 
 const ANTIGRAVITY_SETUP: BackendSetup = {
   install: ['curl -fsSL https://antigravity.google/cli/install.sh | bash'],
@@ -428,7 +429,11 @@ export const antigravityDialect: BackendDialect = {
     const classification = antigravityDialect.classifyError?.({ message: trimmed })
     const hint = classification?.hint
     return {
-      code: status === 'UNAUTHENTICATED' ? 'ACP_AUTH_REQUIRED' : 'ACP_AGENT_ERROR',
+      code: status === 'UNAUTHENTICATED'
+        ? 'ACP_AUTH_REQUIRED'
+        : status === 'RESOURCE_EXHAUSTED'
+          ? 'ACP_QUOTA_EXCEEDED'
+          : 'ACP_AGENT_ERROR',
       message: hint !== undefined ? `${trimmed} — ${hint}` : trimmed,
       ...(hint === undefined ? {} : { hint }),
       ...(classification?.retryable === undefined ? {} : { retryable: classification.retryable }),
@@ -436,6 +441,9 @@ export const antigravityDialect: BackendDialect = {
   },
   createAssistantTextNormalizer(context) {
     return createAntigravityLinkNormalizer(context)
+  },
+  probeQuota(context) {
+    return probeAntigravityQuota(context)
   },
 }
 

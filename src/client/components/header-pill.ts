@@ -3,13 +3,22 @@
  *
  * Uses DSH's baseline `@deepseek-ai/dsh-client-ui-primitives` (`Menu`, `Button`,
  * `StateDot`, `Tooltip`, and native icons) so the trigger and translucent menu
- * match DSH's session header chrome in both light and dark themes. Falls back
- * to a token-styled native `<details>` popover in minimal environments without
+ * match DSH's session header chrome in both light and dark themes. When account
+ * quota or session cost is available, renders the structured Usage section
+ * (grouped pools, `% left` + circular progress rings, reset countdown) inside
+ * DSH's native `Menu` surface above native `Button` action rows. Falls back to
+ * a token-styled native `<details>` popover in minimal environments without
  * host primitives. Completely hidden on non-ACP sessions.
  */
 import type { ComposerActionKind, ComposerChange, ComposerSessionState, ComposerSettings } from '../../composer-contract'
+import {
+  QUOTA_PILL_WARN_PERCENT,
+  formatSessionCost,
+  summarizeQuotaAlert,
+} from '../../shared/quota-model'
 import type { DshMenuEntry, DshStateDotState, DshUiPrimitives } from '../host-compat/ui-primitives'
 import type { SlotProps } from '../index'
+import { formatCompactQuotaMeterLabel, renderQuotaPanel, renderQuotaRing, useQuotaResetRefresh } from './quota-panel'
 import type { DockReactLike } from './status-dock'
 
 export interface HeaderStoreLike {
@@ -34,11 +43,16 @@ export interface HeaderPillProps extends SlotProps {
 const noSubscribe = () => () => {}
 const emptySnapshot = (): ReturnType<HeaderStoreLike['getSnapshot']> => ({})
 
-function dotStateFor(phase: string): DshStateDotState {
-  if (phase === 'session_ready') return 'done'
+function interpolateParams(template: string, params: Record<string, string | number>): string {
+  return template.replace(/\{(\w+)\}/gu, (_m, key: string) => String(params[key] ?? `{${key}}`))
+}
+
+function dotStateFor(phase: string, quotaLevel: 'none' | 'ok' | 'warning' | 'exhausted', pillWarning: boolean): DshStateDotState {
   if (phase === 'connecting' || phase === 'handshaked') return 'ongoing'
   if (phase === 'paused') return 'warning'
-  if (phase === 'error') return 'error'
+  if (phase === 'error' || quotaLevel === 'exhausted') return 'error'
+  if (pillWarning) return 'warning'
+  if (phase === 'session_ready') return 'done'
   return 'idle'
 }
 
@@ -52,29 +66,53 @@ function fallbackDotColor(state: DshStateDotState): string {
   }
 }
 
+interface PillUiState {
+  readonly open: boolean
+  readonly tick?: number
+}
+
 export function createHeaderPill(
   React: DockReactLike,
   defaultTranslate?: (key: string, params?: Record<string, string | number>) => string,
   primitives?: DshUiPrimitives,
 ) {
   const h = React.createElement
+  const hasUseState = typeof React.useState === 'function'
   const useNativeMenu = primitives?.Menu !== undefined
     && primitives.Button !== undefined
-    && typeof React.useState === 'function'
+    && hasUseState
 
   return function AcpHeaderPill(props: HeaderPillProps): unknown {
     const store = props.store
     const snap = React.useSyncExternalStore(store?.subscribe ?? noSubscribe, store?.getSnapshot ?? emptySnapshot)
-    const openState = useNativeMenu ? React.useState!(false) : undefined
+    const uiState = hasUseState ? React.useState!<PillUiState>({ open: false }) : undefined
+    const setUiState = uiState?.[1]
+    useQuotaResetRefresh(
+      React,
+      snap.sessionState?.quota,
+      setUiState === undefined ? undefined : () => { setUiState(prev => ({ ...prev, tick: (prev.tick ?? 0) + 1 })) },
+    )
     if (snap.route === undefined || store === undefined) return null
 
     const t = props.t ?? props.tLocale ?? defaultTranslate
-    const tr = (key: string, fallback: string) => t?.(key) ?? fallback
+    const tr = (key: string, fallback: string) => {
+      const raw = t?.(key)
+      return raw === undefined || raw === key ? fallback : raw
+    }
+    const trp = (key: string, fallback: string, params: Record<string, string | number>) => {
+      const raw = t?.(key, params)
+      return raw === undefined || raw === key ? interpolateParams(fallback, params) : interpolateParams(raw, params)
+    }
+
     const session = snap.sessionState
     const paused = snap.settings?.paused === true || session?.paused === true
     const hasError = snap.settings?.problem !== undefined || snap.model?.status === 'error'
     const phase = paused ? 'paused' : hasError ? 'error' : session?.connectionPhase ?? 'detached'
-    const dotState = dotStateFor(phase)
+
+    const quota = session?.quota ?? undefined
+    const quotaAlert = summarizeQuotaAlert(quota)
+    const costText = formatSessionCost(session?.sessionCost)
+    const dotState = dotStateFor(phase, quotaAlert.level, quotaAlert.pillWarning)
 
     const phaseLabel = phase === 'session_ready' ? tr('acpPhaseReady', 'Ready')
       : phase === 'connecting' || phase === 'handshaked' ? tr('acpPhaseConnecting', 'Connecting')
@@ -87,7 +125,43 @@ export function createHeaderPill(
       session?.processId === undefined ? undefined : `PID ${String(session.processId)}`,
       session?.acpSessionId === undefined ? undefined : session.acpSessionId.slice(0, 8),
     ].filter(Boolean).join(' · ')
-    const tooltipLabel = `${snap.route.label} · ${phaseLabel}`
+
+    const headlineLeftPercent = quotaAlert.headline?.remainingPercent
+      ?? (quotaAlert.highestPercent !== undefined && quotaAlert.highestPercent >= QUOTA_PILL_WARN_PERCENT
+        ? Math.max(0, Math.min(100, 100 - quotaAlert.highestPercent))
+        : undefined)
+    const headlineMeterLabel = quotaAlert.headline === undefined
+      ? undefined
+      : formatCompactQuotaMeterLabel(quotaAlert.headline, t)
+    const headlineTooltip = headlineMeterLabel !== undefined
+      ? (quotaAlert.headline?.remainingPercent !== undefined
+        ? `${headlineMeterLabel}: ${trp('acpQuotaPercentLeft', '{percent}% left', { percent: quotaAlert.headline.remainingPercent })}`
+        : headlineMeterLabel)
+      : costText
+    const tooltipLabel = [snap.route.label, phaseLabel, headlineTooltip].filter(Boolean).join(' · ')
+
+    const pillBadgeText = headlineLeftPercent !== undefined
+      ? trp('acpPillQuotaLeft', '{percent}% left', { percent: headlineLeftPercent })
+      : quotaAlert.level === 'exhausted'
+        ? tr('acpQuotaStatusExhausted', 'Limit reached')
+        : quotaAlert.level === 'warning'
+          ? tr('acpQuotaStatusNearLimit', 'Near limit')
+          : undefined
+    const pillRingPercent = headlineLeftPercent ?? (quotaAlert.level === 'exhausted' ? 0 : 15)
+    const pillQuotaBadge = quotaAlert.pillWarning && pillBadgeText !== undefined
+      ? h('span', {
+        className: 'acp-header-quota-badge',
+        'data-acp-quota-level': quotaAlert.level,
+      },
+        renderQuotaRing(React, {
+          remainingPercent: pillRingPercent,
+          tone: quotaAlert.level === 'exhausted' ? 'exhausted' : 'warning',
+          size: 13,
+          className: 'acp-header-quota-ring',
+        }),
+        pillBadgeText,
+      )
+      : null
 
     const extraOptions = (snap.settings?.extraOptions ?? []).filter(opt => opt.options.length > 0 && opt.mutable !== false)
     const optionLocked = paused || (session?.turnPhase !== undefined && session.turnPhase !== 'idle')
@@ -125,6 +199,7 @@ export function createHeaderPill(
         case 'pause':
         case 'restart':
         case 'restart_fresh':
+        case 'refresh_quota':
           void store.runAction(id)
           break
         case 'refresh':
@@ -136,28 +211,28 @@ export function createHeaderPill(
       }
     }
 
-    if (useNativeMenu && openState !== undefined) {
-      const [open, setOpen] = openState
+    const quotaPanel = renderQuotaPanel(React, {
+      quota,
+      sessionCost: session?.sessionCost,
+      t,
+      primitives,
+      compact: true,
+      showHeader: true,
+      onRefresh: () => { void store.runAction('refresh_quota') },
+      dataTarget: snap.route.backend,
+    })
+
+    if (useNativeMenu && uiState !== undefined) {
+      const [{ open }, setUi] = uiState
+      const setOpen = (next: boolean | ((prev: boolean) => boolean)) => {
+        setUi(prev => ({ ...prev, open: typeof next === 'function' ? next(prev.open) : next }))
+      }
       const Menu = primitives.Menu
       const Button = primitives.Button
       const StateDot = primitives.StateDot
       const Tooltip = primitives.Tooltip
       const ChevronDown = primitives.IconChevronDownOutlineRegular
-      const iconOf = (Icon: unknown) => (Icon === undefined ? undefined : h(Icon, { size: 14 }))
-
-      const items: DshMenuEntry[] = [
-        { type: 'label', id: 'status', text: statusMeta },
-        ...extraMenuEntries,
-        { type: 'separator', id: 'sep-status' },
-        paused
-          ? { id: 'resume', label: tr('acpActionResume', 'Resume'), icon: iconOf(primitives.IconPlayOutlineRegular) }
-          : { id: 'pause', label: tr('acpActionPause', 'Pause'), icon: iconOf(primitives.IconPauseOutlineRegular) },
-        { id: 'restart', label: tr('acpActionRestart', 'Restart CLI'), icon: iconOf(primitives.IconRefreshOutlineRegular) },
-        { id: 'restart_fresh', label: tr('acpActionRestartFresh', 'New ACP context'), icon: iconOf(primitives.IconNewChatOutlineRegular) },
-        { id: 'refresh', label: tr('acpActionRefresh', 'Refresh options'), icon: iconOf(primitives.IconRefreshOutlineRegular) },
-        { type: 'separator', id: 'sep-diag' },
-        { id: 'diagnostics', label: tr('acpCopyDiagnostics', 'Copy diagnostics'), icon: iconOf(primitives.IconCopyOutlineRegular) },
-      ]
+      const iconOf = (Icon: unknown) => (Icon === undefined ? undefined : h(Icon, { size: 14, 'aria-hidden': true }))
 
       const dot = StateDot !== undefined
         ? h(StateDot, { state: dotState, size: dotState === 'ongoing' ? 12 : 10 })
@@ -176,12 +251,102 @@ export function createHeaderPill(
       },
         dot,
         h('span', { className: 'acp-header-label' }, snap.route.label),
+        pillQuotaBadge,
         ChevronDown !== undefined ? h(ChevronDown, { size: 12, className: 'acp-header-chevron', 'aria-hidden': true }) : null,
       )
 
       const anchor = Tooltip !== undefined
         ? h(Tooltip, { label: tooltipLabel, side: 'bottom', portal: true, disabled: open }, trigger)
         : trigger
+
+      if (quotaPanel !== null) {
+        const renderMenuAction = (id: string, label: string, Icon: unknown) => h(Button, {
+          key: id,
+          size: 'sm',
+          variant: 'ghost',
+          role: 'menuitem',
+          className: 'acp-header-menu-action',
+          'data-acp-menu-action': id,
+          onClick: () => {
+            setOpen(false)
+            runMenuAction(id)
+          },
+        },
+          iconOf(Icon),
+          h('span', { className: 'acp-header-menu-action-label' }, label),
+        )
+
+        return h(Menu, {
+          open,
+          onClose: () => { setOpen(false) },
+          portal: true,
+          autoFocus: true,
+          align: 'end',
+          side: 'bottom',
+          className: 'acp-header-menu-anchor',
+          listClassName: 'acp-header-menu-list acp-header-menu-list-rich',
+          anchor,
+        },
+          h('div', { className: 'acp-header-menu-status' }, statusMeta),
+          ...extraOptions.flatMap((opt) => {
+            const currentChoice = opt.options.find(c => c.value === opt.currentValue)
+            return [
+              h('div', { key: `sep-extra-${opt.id}`, className: 'acp-header-menu-sep', role: 'separator' }),
+              h('div', { key: `label-extra-${opt.id}`, className: 'acp-header-menu-status' }, `${opt.name}: ${currentChoice?.name ?? opt.currentValue}`),
+              h('div', { key: `group-extra-${opt.id}`, className: 'acp-header-menu-actions' },
+                ...opt.options.map((choice) => {
+                  const selected = choice.value === opt.currentValue
+                  return h(Button, {
+                    key: `extra-${opt.id}-${choice.value}`,
+                    size: 'sm',
+                    variant: 'ghost',
+                    role: 'menuitem',
+                    disabled: optionLocked || selected,
+                    className: 'acp-header-menu-action',
+                    'data-acp-extra-option': `${opt.id}:${choice.value}`,
+                    onClick: () => {
+                      setOpen(false)
+                      void store.select?.({ category: 'extra', configId: opt.id, value: choice.value })
+                    },
+                  },
+                    h('span', { className: 'acp-header-menu-action-label' }, selected ? `✓ ${choice.name}` : choice.name),
+                  )
+                }),
+              ),
+            ]
+          }),
+          h('div', { className: 'acp-header-menu-sep', role: 'separator' }),
+          quotaPanel,
+          h('div', { className: 'acp-header-menu-sep', role: 'separator' }),
+          h('div', { className: 'acp-header-menu-actions' },
+            paused
+              ? renderMenuAction('resume', tr('acpActionResume', 'Resume'), primitives.IconPlayOutlineRegular)
+              : renderMenuAction('pause', tr('acpActionPause', 'Pause'), primitives.IconPauseOutlineRegular),
+            renderMenuAction('restart', tr('acpActionRestart', 'Restart CLI'), primitives.IconRefreshOutlineRegular),
+            renderMenuAction('restart_fresh', tr('acpActionRestartFresh', 'New ACP context'), primitives.IconNewChatOutlineRegular),
+            renderMenuAction('refresh', tr('acpActionRefresh', 'Refresh options'), primitives.IconRefreshOutlineRegular),
+          ),
+          h('div', { className: 'acp-header-menu-sep', role: 'separator' }),
+          h('div', { className: 'acp-header-menu-actions' },
+            renderMenuAction('diagnostics', tr('acpCopyDiagnostics', 'Copy diagnostics'), primitives.IconCopyOutlineRegular),
+          ),
+        )
+      }
+
+      const items: DshMenuEntry[] = [
+        { type: 'label', id: 'status', text: statusMeta },
+        ...extraMenuEntries,
+        { type: 'separator', id: 'sep-status' },
+        paused
+          ? { id: 'resume', label: tr('acpActionResume', 'Resume'), icon: iconOf(primitives.IconPlayOutlineRegular) }
+          : { id: 'pause', label: tr('acpActionPause', 'Pause'), icon: iconOf(primitives.IconPauseOutlineRegular) },
+        { id: 'restart', label: tr('acpActionRestart', 'Restart CLI'), icon: iconOf(primitives.IconRefreshOutlineRegular) },
+        { id: 'restart_fresh', label: tr('acpActionRestartFresh', 'New ACP context'), icon: iconOf(primitives.IconNewChatOutlineRegular) },
+        { id: 'refresh', label: tr('acpActionRefresh', 'Refresh options'), icon: iconOf(primitives.IconRefreshOutlineRegular) },
+        { id: 'refresh_quota', label: tr('acpActionRefreshQuota', 'Refresh usage'), icon: iconOf(primitives.IconRefreshOutlineRegular) },
+        { type: 'separator', id: 'sep-diag' },
+        { id: 'diagnostics', label: tr('acpCopyDiagnostics', 'Copy diagnostics'), icon: iconOf(primitives.IconCopyOutlineRegular) },
+      ]
 
       return h(Menu, {
         open,
@@ -215,9 +380,13 @@ export function createHeaderPill(
       h('summary', { className: 'acp-header-pill-summary', title: tooltipLabel },
         h('span', { className: 'acp-header-dot', style: { background: fallbackDotColor(dotState) }, 'aria-hidden': true }),
         h('span', { className: 'acp-header-label' }, snap.route.label),
+        pillQuotaBadge,
       ),
       h('div', { className: 'acp-header-menu', role: 'menu' },
         h('div', { className: 'acp-header-menu-meta' }, statusMeta),
+        quotaPanel === null ? null : h('div', { className: 'acp-header-menu-sep', role: 'separator' }),
+        quotaPanel,
+        quotaPanel === null ? null : h('div', { className: 'acp-header-menu-sep', role: 'separator' }),
         ...extraOptions.flatMap(opt => [
           h('div', { key: `meta-${opt.id}`, className: 'acp-header-menu-meta' }, opt.name),
           ...opt.options.map(choice => {
@@ -240,6 +409,9 @@ export function createHeaderPill(
         h('button', { key: 'restart', type: 'button', role: 'menuitem', className: 'acp-header-menu-item', onClick: closeOnClick(() => runMenuAction('restart')) }, tr('acpActionRestart', 'Restart CLI')),
         h('button', { key: 'fresh', type: 'button', role: 'menuitem', className: 'acp-header-menu-item', onClick: closeOnClick(() => runMenuAction('restart_fresh')) }, tr('acpActionRestartFresh', 'New ACP context')),
         h('button', { key: 'refresh', type: 'button', role: 'menuitem', className: 'acp-header-menu-item', onClick: closeOnClick(() => runMenuAction('refresh')) }, tr('acpActionRefresh', 'Refresh options')),
+        quotaPanel === null
+          ? h('button', { key: 'refresh_quota', type: 'button', role: 'menuitem', className: 'acp-header-menu-item', onClick: closeOnClick(() => runMenuAction('refresh_quota')) }, tr('acpActionRefreshQuota', 'Refresh usage'))
+          : null,
         h('button', { key: 'diag', type: 'button', role: 'menuitem', className: 'acp-header-menu-item', onClick: closeOnClick(() => runMenuAction('diagnostics')) }, tr('acpCopyDiagnostics', 'Copy diagnostics')),
       ),
     )

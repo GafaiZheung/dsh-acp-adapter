@@ -9,6 +9,7 @@
 export type ProblemCategory =
   | 'binary_missing'
   | 'auth_required'
+  | 'quota_exceeded'
   | 'session_limit'
   | 'paused'
   | 'timeout'
@@ -34,6 +35,8 @@ export function categorizeErrorCode(code: string): ProblemCategory {
       return 'binary_missing'
     case 'ACP_AUTH_REQUIRED':
       return 'auth_required'
+    case 'ACP_QUOTA_EXCEEDED':
+      return 'quota_exceeded'
     case 'ACP_SESSION_LIMIT':
       return 'session_limit'
     case 'ACP_PAUSED':
@@ -55,6 +58,7 @@ export function isRetryableProblemCode(code: string): boolean {
   switch (code) {
     case 'ACP_BINARY_NOT_FOUND':
     case 'ACP_AUTH_REQUIRED':
+    case 'ACP_QUOTA_EXCEEDED':
     case 'ACP_SESSION_LIMIT':
     case 'ACP_START_TIMEOUT':
     case 'ACP_TIMEOUT':

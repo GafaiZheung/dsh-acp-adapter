@@ -27,6 +27,14 @@ const snapshot: BackendStatusSnapshot = {
     env: ['OPENAI_API_KEY'],
     verify: ['codex login status'],
     docs: 'https://github.com/agentclientprotocol/codex-acp',
+    quota: {
+      updatedAt: 1,
+      pools: [{
+        poolId: 'codex',
+        label: 'Codex',
+        meters: [{ meterId: 'primary', usedPercent: 55, window: 'PT5H' }],
+      }],
+    },
   }],
 }
 
@@ -75,5 +83,41 @@ describe('ACP backend status settings group', () => {
     expect(text).toContain('acpStatusDescription')
     expect(text).toContain('Codex CLI')
     expect(text).toContain('npm install -g @agentclientprotocol/codex-acp')
+    expect(text).toContain('Codex')
+    expect(text).toContain('5h limit')
+    expect(text).toContain('45% left')
+    expect(text).toContain('acp-quota-ring-fill')
+  })
+
+  it('uses DSH Button, StateDot, and Tag primitives when supplied', async () => {
+    const list = vi.fn(async () => ({ ok: true as const, value: snapshot }))
+    const refresh = vi.fn(async () => ({ ok: true as const, value: snapshot }))
+    const check = vi.fn(async () => ({ ok: true as const, value: snapshot }))
+    let registration: { options: Record<string, unknown>; component: (props: Record<string, unknown>) => Element | null } | undefined
+    const ctx = {
+      remote: { acpStatus: { list, refresh, check } },
+      locale: { bind: () => (key: string) => key },
+      slots: {
+        inject: (_name: string, register: () => unknown) => { register(); return () => {} },
+        register: (options: Record<string, unknown>, component: (props: Record<string, unknown>) => Element | null) => {
+          registration = { options, component }
+          return () => {}
+        },
+      },
+      effect: (body: () => () => void) => body(),
+    }
+    registerStatusControls(ctx as never, fakeReact, 'acpBridge', undefined, {
+      Button: 'DshButton',
+      StateDot: 'DshStateDot',
+      Tag: 'DshTag',
+    })
+    await vi.waitFor(() => expect(list).toHaveBeenCalledTimes(1))
+    const status = (registration?.options['inject'] as () => { status: unknown })().status
+    const rendered = registration?.component({ status })
+    const serialized = JSON.stringify(rendered)
+    expect(serialized).toContain('DshButton')
+    expect(serialized).toContain('DshStateDot')
+    expect(serialized).toContain('DshTag')
+    expect(serialized).toContain('45% left')
   })
 })

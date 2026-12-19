@@ -19,7 +19,7 @@ ACP Bridge (`dsh-acp-adapter`) connects external [Agent Client Protocol (ACP)](h
 - **Backend models, effort, permissions, and extra config options:** Displays backend-confirmed models, thinking effort, permission modes, and vendor-advertised extra `configOptions` (with cascading persistent replay across restarts and new sessions) plus `/acp-model`, `/acp-effort`, `/acp-permissions`, `/acp-option`, and `/acp-orchestrator`.
 - **Conflict-free backend slash commands:** Registers the active ACP backend's slash commands (such as Antigravity's `/grill-me`, `/boost`, `/teamwork`, and workspace skills) into that session's `/` menu on `agent.ctx` without polluting non-ACP sessions or colliding with DSH built-ins (colliding names like `/plan`, `/compact`, `/goal`, and `/model` auto-alias to `/agy-plan`, `/claude-compact`, etc. while sending the backend's original command).
 - **Kind-aware native tool views & 5-state steps:** Routes mirrored ACP tool calls by `kind` to DSH native terminal, diff, read, search, web, question, `todo_write`, and compact 5-state step / `manage_task` views behind an `ErrorBoundary`, and mirrors both ACP v2 and ACP v1 (`agy` `run_command`/`manage_task`, Claude `Bash`) background tasks into DSH's Session panel **Background jobs** (`ctx.jobs`).
-- **Live status and diagnostics:** `AcpStatusDock` surfaces missing CLIs, auth prompts, paused sessions, and 5-state ACP `plan` / `update_steps` / `TodoWrite` checklists (auto-hiding once completed); `AcpHeaderPill` provides extra `configOptions` selectors, restart, fresh-context reset, pause/resume, and redacted diagnostic copy.
+- **Live status, plan usage, and diagnostics:** `AcpStatusDock` surfaces missing CLIs, auth prompts, paused sessions, high-usage quota warnings, and 5-state ACP `plan` / `update_steps` / `TodoWrite` checklists (auto-hiding once completed); `AcpHeaderPill` displays plan quota windows, cumulative session cost, extra `configOptions` selectors, restart/reset controls, pause/resume, and redacted diagnostic copy.
 - **Attachments, structured questions, and worktrees:** Sends images/files according to negotiated `promptCapabilities`, maps ACP form elicitations to native DSH forms, synchronizes backend session titles, and supports linked Git worktrees and quiet idle recycling.
 
 ## Supported backends
@@ -77,7 +77,8 @@ Open **Settings → General → ACP backends** (or run `/acp-status` in any sess
 
 | Command | Purpose |
 |---|---|
-| `/acp-status [refresh\|check [backend]]` | Inspect backend executable and sign-in readiness (`refresh` re-resolves binaries; `check` runs `initialize` and reads advertised auth status). |
+| `/acp-status [refresh\|check [backend]]` | Inspect backend executable, sign-in readiness, and cached plan quota (`refresh` re-resolves binaries; `check` runs `initialize` and probes auth/quota). |
+| `/acp-usage [refresh\|all\|<backend>]` | Show plan quota windows, reset countdowns, context occupancy, and cumulative session cost (`refresh` force-polls quota). |
 | `/acp-model [id]` | Open or switch the backend model and persist the choice. |
 | `/acp-effort [level]` | Inspect or switch backend reasoning effort (`thought_level`) and persist it. |
 | `/acp-permissions [mode]` | Inspect or switch the backend permission mode and persist it. |

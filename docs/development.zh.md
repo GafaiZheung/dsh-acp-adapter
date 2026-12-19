@@ -56,7 +56,7 @@ pnpm test
 
 内置后端统一通过 `src/backends/` 下的 SPI 接入，避免厂商差异散落到 `src/acp/` 或 `src/bridge.ts`：
 
-1. 新建 `src/backends/builtins/<id>.ts`，导出 `<name>Descriptor`（`BackendDescriptor`）与 `<name>Dialect`（`BackendDialect`），填写 `setup`（`install`、`login`、`env`、`verify`、`docs`、`note`）以及必要的 `probeCandidates`、`companionFieldRule`、`normalizeSessionOptions`、`classifyError` 或 `quirks`。
+1. 新建 `src/backends/builtins/<id>.ts`，导出 `<name>Descriptor`（`BackendDescriptor`）与 `<name>Dialect`（`BackendDialect`），填写 `setup`（`install`、`login`、`env`、`verify`、`docs`、`note`）以及必要的 `probeCandidates`、`companionFieldRule`、`normalizeSessionOptions`、`classifyError`、`extractQuotaFromUsageMeta`、`probeQuota` 或 `quirks`。
 2. 在 `src/backends/builtins/index.ts` 导出并注册该 descriptor 与 dialect。
 3. 如需新图标键，在 `src/client/assets/provider-icons.json` 补充浅色与深色 SVG，并在 `src/acp/presets.ts` 更新 `ICON_KEYS`。
 4. 更新 `scripts/setup.mjs` 中的 `BUILTINS`，使 `pnpm run doctor` 支持检查该 CLI。

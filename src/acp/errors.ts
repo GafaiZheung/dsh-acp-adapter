@@ -1,9 +1,12 @@
+import { normalizeResetTimestamp } from '../shared/quota-model'
+
 export const ACP_ERROR_CODES = [
   'ACP_BINARY_NOT_FOUND',
   'ACP_INVALID_CWD',
   'ACP_START_TIMEOUT',
   'ACP_INCOMPATIBLE_PROTOCOL',
   'ACP_AUTH_REQUIRED',
+  'ACP_QUOTA_EXCEEDED',
   'ACP_RESUME_UNAVAILABLE',
   'ACP_PROTOCOL_ERROR',
   'ACP_LINE_TOO_LARGE',
@@ -177,6 +180,34 @@ export function mapJsonRpcError(
         jsonRpcCode: code,
         stderrTail: context.stderrTail,
         data,
+      },
+    )
+  }
+
+  if (code === -32003) {
+    const rec = typeof data === 'object' && data !== null ? data as Record<string, unknown> : undefined
+    const pool = typeof rec?.['poolId'] === 'string' && rec['poolId'].trim() !== '' ? rec['poolId'].trim() : undefined
+    const meter = typeof rec?.['meterId'] === 'string' && rec['meterId'].trim() !== '' ? rec['meterId'].trim() : undefined
+    const rawResets = rec?.['resetsAt'] ?? rec?.['resets_at']
+    const resetsAt = typeof rawResets === 'string' && rawResets.trim() !== '' && !/^\d+(?:\.\d+)?$/u.test(rawResets.trim())
+      ? (normalizeResetTimestamp(rawResets) !== undefined ? rawResets.trim() : undefined)
+      : normalizeResetTimestamp(rawResets)
+    const detailParts = [
+      pool && meter ? `${pool}/${meter}` : (pool ?? meter),
+      resetsAt ? `resets at ${resetsAt}` : undefined,
+    ].filter(Boolean)
+    const suffix = detailParts.length > 0 ? ` (${detailParts.join(', ')})` : ''
+    return new AcpError(
+      'ACP_QUOTA_EXCEEDED',
+      `${context.label} quota or rate limit exceeded: ${safeMessage}${suffix}`,
+      {
+        recoverable: true,
+        jsonRpcCode: code,
+        stderrTail: context.stderrTail,
+        data,
+        hint: resetsAt
+          ? `Wait until ${resetsAt} or switch models with /acp-model.`
+          : 'Wait for the quota window to reset or switch models with /acp-model.',
       },
     )
   }

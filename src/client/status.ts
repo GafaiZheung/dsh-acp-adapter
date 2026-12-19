@@ -2,13 +2,17 @@
  * Browser half of the ACP backend status surface.
  *
  * Registers one Settings → General group card (`settings.general.group`) that
- * shows the cached executable / sign-in state for every configured backend.
- * "Refresh" re-resolves executables; "Check" starts each backend through
- * initialize (explicit user action) and reads the optional ACP auth status.
+ * shows the cached executable, sign-in state, and plan quota panels for every
+ * configured backend using DSH's native UI primitives (`Button`, `StateDot`,
+ * `Tag`) when available. "Refresh" re-resolves executables; "Check" starts
+ * each backend through initialize (explicit user action) and reads optional
+ * ACP auth and quota status.
  */
 import { summarizeStatus } from '../backend-guidance'
 import type { BackendStatusSnapshot } from '../backend-guidance'
 import { statusNamespace, statusRemoteWith } from '../status-contract'
+import { renderQuotaPanel } from './components/quota-panel'
+import type { DshStateDotState, DshUiPrimitives } from './host-compat/ui-primitives'
 import type { ClientContextLike, TranslateSeat } from './index'
 
 interface Observable<T> {
@@ -139,18 +143,30 @@ function authLabel(state: string, t?: TranslateSeat): string | undefined {
   }
 }
 
+function readinessDotState(state: string): DshStateDotState {
+  if (state === 'ready') return 'done'
+  if (state === 'missing') return 'warning'
+  if (state === 'error') return 'error'
+  return 'idle'
+}
+
 function tone(state: string): string {
-  if (state === 'ready') return '#2f9e63'
-  if (state === 'missing' || state === 'unauthenticated') return '#c2410c'
-  if (state === 'error') return '#b91c1c'
-  return '#64748b'
+  if (state === 'ready') return 'var(--dsw-alias-state-success-primary, #2f9e63)'
+  if (state === 'missing' || state === 'unauthenticated') return 'var(--dsw-alias-state-warn-primary, #c2410c)'
+  if (state === 'error') return 'var(--dsw-alias-state-error-primary, #b91c1c)'
+  return 'var(--dsw-alias-label-tertiary, #64748b)'
 }
 
 function commands(lines: readonly string[], limit = 2): string {
   return lines.slice(0, limit).map(line => line.replace(/`/g, '')).join(' · ')
 }
 
-function StatusRow(React: ReactFace, store: StatusStore, locale: string) {
+function StatusRow(React: ReactFace, store: StatusStore, locale: string, primitives?: DshUiPrimitives) {
+  const h = React.createElement
+  const Button = primitives?.Button
+  const StateDot = primitives?.StateDot
+  const Tag = primitives?.Tag
+
   return function StatusRowComponent(props: StatusRowProps): unknown {
     const tBound = props.t
     const source = props.status ?? store
@@ -183,73 +199,119 @@ function StatusRow(React: ReactFace, store: StatusStore, locale: string) {
           : backend.readiness.status === 'ready' && backend.auth === undefined
             ? (tBound?.('acpStatusRunCheck') ?? 'Run Check to read sign-in state')
             : undefined
-      return React.createElement(
-        'div',
-        { key: backend.id, style: { display: 'grid', gap: '2px', padding: '4px 0' } },
-        React.createElement(
-          'div',
-          { style: { display: 'flex', alignItems: 'center', gap: '6px', fontSize: '13px', lineHeight: '18px' } },
-          React.createElement('span', {
-            'aria-hidden': true,
-            style: { color: tone(backend.readiness.status), fontWeight: 700, width: '12px' },
-          }, backend.readiness.status === 'ready' ? '✓' : backend.readiness.status === 'missing' ? '✗' : backend.readiness.status === 'error' ? '!' : '?'),
-          React.createElement('strong', { style: { fontWeight: 600 } }, backend.label),
-          React.createElement('span', { style: { color: 'var(--dsw-alias-label-secondary)' } }, statusLabel(backend.readiness.status, tBound)),
-          backend.auth === undefined ? null : React.createElement('span', {
+
+      const quotaPanel = backend.quota === undefined
+        ? null
+        : renderQuotaPanel(React, {
+          quota: backend.quota,
+          t: tBound,
+          primitives,
+          showHeader: true,
+          dataTarget: backend.id,
+        })
+
+      const leadMarker = StateDot !== undefined
+        ? h(StateDot, { state: readinessDotState(backend.readiness.status), size: 10 })
+        : h('span', {
+          'aria-hidden': true,
+          style: { color: tone(backend.readiness.status), fontWeight: 700, width: '12px' },
+        }, backend.readiness.status === 'ready' ? '✓' : backend.readiness.status === 'missing' ? '✗' : backend.readiness.status === 'error' ? '!' : '?')
+
+      const readinessBadge = Tag !== undefined
+        ? h(Tag, { tone: 'neutral' }, statusLabel(backend.readiness.status, tBound))
+        : h('span', { style: { color: 'var(--dsw-alias-label-secondary)' } }, statusLabel(backend.readiness.status, tBound))
+
+      const authBadge = backend.auth === undefined
+        ? null
+        : Tag !== undefined
+          ? h(Tag, { tone: 'neutral' }, authLabel(backend.auth.state, tBound) ?? backend.auth.state)
+          : h('span', {
             style: { color: tone(backend.auth.state === 'unauthenticated' ? 'unauthenticated' : 'ready'), fontSize: '12px' },
-          }, authLabel(backend.auth.state, tBound) ?? backend.auth.state),
+          }, authLabel(backend.auth.state, tBound) ?? backend.auth.state)
+
+      return h(
+        'div',
+        { key: backend.id, className: 'acp-status-backend', style: { display: 'grid', gap: '4px', padding: '6px 0' } },
+        h(
+          'div',
+          { style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '6px', fontSize: '13px', lineHeight: '18px' } },
+          leadMarker,
+          h('strong', { style: { fontWeight: 600 } }, backend.label),
+          readinessBadge,
+          authBadge,
         ),
-        React.createElement('div', {
+        h('div', {
           style: { color: 'var(--dsw-alias-label-secondary)', fontSize: '12px', lineHeight: '18px', overflowWrap: 'anywhere' },
         }, backend.readiness.resolvedPath === undefined ? backend.command : `${backend.command} → ${backend.readiness.resolvedPath}`),
-        line === undefined ? null : React.createElement('div', {
+        quotaPanel === null
+          ? null
+          : h('div', { className: 'acp-status-quota-card', 'data-acp-status-quota': backend.id }, quotaPanel),
+        line === undefined ? null : h('div', {
           style: { color: 'var(--dsw-alias-label-secondary)', fontSize: '12px', lineHeight: '18px', overflowWrap: 'anywhere' },
         }, line),
       )
     })
 
-    return React.createElement(
+    const checkBtn = Button !== undefined
+      ? h(Button, {
+        size: 'sm',
+        variant: 'outline',
+        disabled: busy,
+        onClick: () => { void store.check() },
+      }, busy ? (tBound?.('acpStatusChecking') ?? 'Checking…') : (tBound?.('acpStatusCheck') ?? 'Check'))
+      : h(
+        'button',
+        {
+          type: 'button',
+          disabled: busy,
+          onClick: () => { void store.check() },
+          style: {
+            flex: 'none', border: '0.5px solid var(--dsw-alias-border-l2)', borderRadius: '6px', background: 'transparent',
+            color: 'inherit', cursor: busy ? 'default' : 'pointer', fontSize: '12px', padding: '4px 8px',
+          },
+        },
+        busy ? (tBound?.('acpStatusChecking') ?? 'Checking…') : (tBound?.('acpStatusCheck') ?? 'Check'),
+      )
+
+    const refreshBtn = Button !== undefined
+      ? h(Button, {
+        size: 'sm',
+        variant: 'ghost',
+        disabled: busy,
+        onClick: () => { void store.refresh() },
+      }, tBound?.('acpStatusRefresh') ?? 'Refresh executables')
+      : h('button', {
+        type: 'button',
+        disabled: busy,
+        onClick: () => { void store.refresh() },
+        style: { border: 0, background: 'transparent', color: 'inherit', cursor: busy ? 'default' : 'pointer', padding: 0, textDecoration: 'underline' },
+      }, tBound?.('acpStatusRefresh') ?? 'Refresh executables')
+
+    return h(
       'div',
       {
         style: { display: 'grid', gap: '8px', width: '100%', minWidth: 0, padding: '14px 0', color: 'var(--dsw-alias-label-primary)' },
         'data-acp-status': locale,
       },
-      React.createElement(
+      h(
         'div',
         { style: { display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: '12px' } },
-        React.createElement(
+        h(
           'div',
           { style: { display: 'grid', gap: '2px' } },
-          React.createElement('div', { style: { fontSize: '14px', lineHeight: '20px', fontWeight: 600 } }, summaryText),
-          React.createElement('div', { style: { color: 'var(--dsw-alias-label-secondary)', fontSize: '12px', lineHeight: '18px' } }, description),
+          h('div', { style: { fontSize: '14px', lineHeight: '20px', fontWeight: 600 } }, summaryText),
+          h('div', { style: { color: 'var(--dsw-alias-label-secondary)', fontSize: '12px', lineHeight: '18px' } }, description),
         ),
-        React.createElement(
-          'button',
-          {
-            type: 'button',
-            disabled: busy,
-            onClick: () => { void store.check() },
-            style: {
-              flex: 'none', border: '0.5px solid var(--dsw-alias-border-l2)', borderRadius: '6px', background: 'transparent',
-              color: 'inherit', cursor: busy ? 'default' : 'pointer', fontSize: '12px', padding: '4px 8px',
-            },
-          },
-          busy ? (tBound?.('acpStatusChecking') ?? 'Checking…') : (tBound?.('acpStatusCheck') ?? 'Check'),
-        ),
+        checkBtn,
       ),
-      state.error === undefined ? null : React.createElement('div', {
-        style: { color: '#b91c1c', fontSize: '12px', lineHeight: '17px', overflowWrap: 'anywhere' },
+      state.error === undefined ? null : h('div', {
+        style: { color: 'var(--dsw-alias-state-error-primary, #b91c1c)', fontSize: '12px', lineHeight: '17px', overflowWrap: 'anywhere' },
       }, state.error),
-      rows.length === 0 ? null : React.createElement('div', { style: { display: 'grid', gap: '2px' } }, ...rows),
-      React.createElement(
+      rows.length === 0 ? null : h('div', { style: { display: 'grid', gap: '4px' } }, ...rows),
+      h(
         'div',
         { style: { display: 'flex', gap: '12px', fontSize: '12px' } },
-        React.createElement('button', {
-          type: 'button',
-          disabled: busy,
-          onClick: () => { void store.refresh() },
-          style: { border: 0, background: 'transparent', color: 'inherit', cursor: busy ? 'default' : 'pointer', padding: 0, textDecoration: 'underline' },
-        }, tBound?.('acpStatusRefresh') ?? 'Refresh executables'),
+        refreshBtn,
       ),
     )
   }
@@ -265,6 +327,7 @@ export function registerStatusControls(
   React: ReactFace,
   locale: string,
   onSnapshot?: (snapshot: BackendStatusSnapshot) => void,
+  primitives?: DshUiPrimitives,
 ): void {
   const store = new StatusStore(ctx.remote[statusNamespace], onSnapshot)
   ctx.effect?.(() => () => store.dispose(), 'acp-bridge: status store')
@@ -277,5 +340,5 @@ export function registerStatusControls(
     label: () => tGroup?.('acpStatusTitle') ?? 'ACP backends',
     locale,
     inject: () => ({ status: store }),
-  }, StatusRow(React, store, locale)))
+  }, StatusRow(React, store, locale, primitives)))
 }

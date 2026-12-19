@@ -9,6 +9,7 @@
  * - the ACP session is paused (Resume affordance),
  * - an actionable lifecycle notice is active (cancel recycle, cwd reset, permission downgrade; routine idle_recycle stays quiet),
  * - a turn is actively cancelling,
+ * - plan quota crosses a high-usage threshold (>= 85% warning or exhausted),
  * - or the backend published an active multi-step plan.
  *
  * Styled to match DSH's native `TodoPanel` / composer dock card geometry and
@@ -19,13 +20,16 @@ import type { ComposerActionKind, ComposerSessionState, ComposerSettings } from 
 import { formatProblemTag } from '../../shared/error-catalog'
 import { normalizePlanStepStatus, summarizePlanSteps } from '../../shared/plan-model'
 import type { CanonicalPlanStep } from '../../shared/plan-model'
+import { summarizeQuotaAlert } from '../../shared/quota-model'
 import type { DshStateDotState, DshUiPrimitives } from '../host-compat/ui-primitives'
 import type { SlotProps } from '../index'
+import { formatCompactQuotaMeterLabel, renderQuotaRing, useQuotaResetRefresh } from './quota-panel'
 
 export interface DockReactLike {
   createElement(type: unknown, props?: Record<string, unknown> | null, ...children: unknown[]): unknown
   useSyncExternalStore<T>(subscribe: (notify: () => void) => () => void, getSnapshot: () => T): T
   useState?<T>(initial: T | (() => T)): [T, (next: T | ((prev: T) => T)) => void]
+  useEffect?(effect: () => void | (() => void), deps?: readonly unknown[]): void
 }
 
 export interface DockStoreLike {
@@ -49,6 +53,10 @@ export interface StatusDockProps extends SlotProps {
 const noSubscribe = () => () => {}
 const emptySnapshot = (): ReturnType<DockStoreLike['getSnapshot']> => ({ model: { status: 'idle', error: null } })
 
+function interpolateParams(template: string, params: Record<string, string | number>): string {
+  return template.replace(/\{(\w+)\}/gu, (_m, key: string) => String(params[key] ?? `{${key}}`))
+}
+
 function planDotState(status: string | undefined): DshStateDotState {
   const normalized = normalizePlanStepStatus(status)
   if (normalized === 'completed') return 'done'
@@ -57,22 +65,67 @@ function planDotState(status: string | undefined): DshStateDotState {
   return 'idle'
 }
 
+const DISMISS_WINDOW_JUMP_MS = 30 * 60_000
+
+interface DismissedQuotaAlert {
+  readonly baseKey: string
+  readonly untilMs?: number
+}
+
+interface DockUiState {
+  readonly planCollapsed: boolean
+  readonly dismissedQuota?: DismissedQuotaAlert
+  readonly tick?: number
+}
+
+function isQuotaDismissed(
+  dismissed: DismissedQuotaAlert | undefined,
+  baseKey: string,
+  resetsAt: string | undefined,
+  nowMs = Date.now(),
+): boolean {
+  if (dismissed === undefined || dismissed.baseKey !== baseKey) return false
+  if (dismissed.untilMs !== undefined) {
+    if (nowMs >= dismissed.untilMs) return false
+    const incomingResetMs = resetsAt === undefined ? Number.NaN : Date.parse(resetsAt)
+    if (Number.isFinite(incomingResetMs) && incomingResetMs - dismissed.untilMs > DISMISS_WINDOW_JUMP_MS) {
+      return false
+    }
+  }
+  return true
+}
+
 export function createStatusDock(
   React: DockReactLike,
   defaultTranslate?: (key: string, params?: Record<string, string | number>) => string,
   primitives?: DshUiPrimitives,
 ) {
   const h = React.createElement
-  const canTogglePlan = typeof React.useState === 'function'
+  const hasUseState = typeof React.useState === 'function'
 
   return function AcpStatusDock(props: StatusDockProps): unknown {
     const store = props.store
     const snap = React.useSyncExternalStore(store?.subscribe ?? noSubscribe, store?.getSnapshot ?? emptySnapshot)
-    const collapsedState = canTogglePlan ? React.useState!(true) : undefined
+    const uiState = hasUseState
+      ? React.useState!<DockUiState>({ planCollapsed: true })
+      : undefined
+    const setUiState = uiState?.[1]
+    useQuotaResetRefresh(
+      React,
+      snap.sessionState?.quota,
+      setUiState === undefined ? undefined : () => { setUiState(prev => ({ ...prev, tick: (prev.tick ?? 0) + 1 })) },
+    )
     if (snap.route === undefined || store === undefined) return null
 
     const t = props.t ?? props.tLocale ?? defaultTranslate
-    const tr = (key: string, fallback: string) => t?.(key) ?? fallback
+    const tr = (key: string, fallback: string) => {
+      const raw = t?.(key)
+      return raw === undefined || raw === key ? fallback : raw
+    }
+    const trp = (key: string, fallback: string, params: Record<string, string | number>) => {
+      const raw = t?.(key, params)
+      return raw === undefined || raw === key ? interpolateParams(fallback, params) : interpolateParams(raw, params)
+    }
     const problem = snap.settings?.problem
     const paused = snap.settings?.paused === true || snap.sessionState?.paused === true
     const session = snap.sessionState
@@ -91,7 +144,14 @@ export function createStatusDock(
     const cancelling = session?.turnPhase === 'cancelling'
     const hasError = problem !== undefined || snap.model.status === 'error'
 
-    if (!hasError && !paused && notice === undefined && !cancelling && !showPlan) {
+    const quotaAlert = summarizeQuotaAlert(session?.quota)
+    const quotaBaseKey = (quotaAlert.level === 'warning' || quotaAlert.level === 'exhausted') && quotaAlert.headline !== undefined
+      ? `${quotaAlert.level}:${quotaAlert.headline.poolId}:${quotaAlert.headline.meterId}`
+      : undefined
+    const showQuotaAlert = quotaBaseKey !== undefined
+      && !isQuotaDismissed(uiState?.[0].dismissedQuota, quotaBaseKey, quotaAlert.headline?.resetsAt)
+
+    if (!hasError && !paused && notice === undefined && !cancelling && !showQuotaAlert && !showPlan) {
       return null
     }
 
@@ -141,14 +201,62 @@ export function createStatusDock(
       actions.push(renderActionButton('diag', 'diagnostics', tr('acpCopyDiagnostics', 'Copy diagnostics'), () => { void store.copyDiagnostics() }, 'ghost'))
     } else if (paused) {
       tone = 'warn'
-      summaryText = tr('acpDockPaused', '{label} session is paused').replace('{label}', snap.route.label)
+      summaryText = trp('acpDockPaused', '{label} session is paused', { label: snap.route.label })
       actions.push(renderActionButton('resume', 'resume', tr('acpActionResume', 'Resume'), () => { void store.runAction('resume') }, 'outline'))
     } else if (notice !== undefined) {
       tone = notice.reason === 'permission_downgraded' || notice.reason === 'context_reset' ? 'warn' : 'info'
       summaryText = notice.message
       actions.push(renderActionButton('dismiss', 'dismiss', tr('acpActionDismiss', 'Dismiss'), () => { void store.runAction('dismiss_notice') }, 'ghost'))
     } else if (cancelling) {
-      summaryText = tr('acpDockCancelling', 'Cancelling {label} turn…').replace('{label}', snap.route.label)
+      summaryText = trp('acpDockCancelling', 'Cancelling {label} turn…', { label: snap.route.label })
+    } else if (showQuotaAlert && quotaAlert.headline !== undefined) {
+      const headline = quotaAlert.headline
+      const localizedMeter = formatCompactQuotaMeterLabel(headline, t)
+      const multiPool = (session?.quota?.pools.length ?? 0) > 1
+      const meterDisplay = multiPool && headline.poolLabel !== undefined
+        && !localizedMeter.toLowerCase().includes(headline.poolLabel.toLowerCase())
+        ? `${headline.poolLabel} · ${localizedMeter}`
+        : localizedMeter
+      if (quotaAlert.level === 'exhausted') {
+        tone = 'error'
+        summaryText = trp('acpDockQuotaExhausted', '{label} quota limit reached ({meter})', {
+          label: snap.route.label,
+          meter: meterDisplay,
+        })
+        detailText = headline.resetsIn !== undefined
+          ? trp('acpDockQuotaResetDetail', 'Resets in {time} · Use /acp-model to switch models if needed', { time: headline.resetsIn })
+          : tr('acpDockQuotaSwitchDetail', 'Use /acp-model to switch models or wait for the quota window to reset')
+        actions.push(renderActionButton('refresh-quota', 'refresh_quota', tr('acpActionRefreshQuota', 'Refresh usage'), () => { void store.runAction('refresh_quota') }, 'outline'))
+      } else {
+        tone = 'warn'
+        summaryText = headline.remainingPercent !== undefined
+          ? trp('acpDockQuotaWarningLeft', '{label} quota low: {percent}% left ({meter})', {
+            label: snap.route.label,
+            percent: headline.remainingPercent,
+            meter: meterDisplay,
+          })
+          : trp('acpDockQuotaWarningNoPercent', '{label} plan usage nearing limit ({meter})', {
+            label: snap.route.label,
+            meter: meterDisplay,
+          })
+        if (headline.resetsIn !== undefined) {
+          detailText = trp('acpQuotaResetsInTitle', 'Resets in {time}', { time: headline.resetsIn })
+        }
+      }
+      if (uiState !== undefined && quotaBaseKey !== undefined) {
+        const [, setUi] = uiState
+        const parsedResetMs = headline.resetsAt === undefined ? Number.NaN : Date.parse(headline.resetsAt)
+        const untilMs = Number.isFinite(parsedResetMs) ? parsedResetMs : undefined
+        actions.push(renderActionButton('dismiss-quota', 'dismiss_quota', tr('acpActionDismiss', 'Dismiss'), () => {
+          setUi(prev => ({
+            ...prev,
+            dismissedQuota: {
+              baseKey: quotaBaseKey,
+              ...(untilMs === undefined ? {} : { untilMs }),
+            },
+          }))
+        }, 'ghost'))
+      }
     }
 
     let planProgressText: string | undefined
@@ -174,9 +282,9 @@ export function createStatusDock(
       else detailText = detailText === undefined ? planLine : `${detailText} · ${planLine}`
     }
 
-    const planOnly = showPlan && !hasError && !paused && notice === undefined && !cancelling
-    if (planOnly && collapsedState !== undefined) {
-      const [collapsed, setCollapsed] = collapsedState
+    const planOnly = showPlan && !hasError && !paused && notice === undefined && !cancelling && !showQuotaAlert
+    if (planOnly && uiState !== undefined) {
+      const [{ planCollapsed: collapsed }, setUi] = uiState
       const ChecklistIcon = primitives?.IconChecklistOutlineRegular
       const ChevronUp = primitives?.IconChevronUpOutlineRegular
       const ChevronDown = primitives?.IconChevronDownOutlineRegular
@@ -192,7 +300,7 @@ export function createStatusDock(
             type: 'button',
             className: 'acp-dock-plan-header',
             'aria-expanded': !collapsed,
-            onClick: () => { setCollapsed(prev => !prev) },
+            onClick: () => { setUi(prev => ({ ...prev, planCollapsed: !prev.planCollapsed })) },
           },
             ChecklistIcon !== undefined ? h('span', { className: 'acp-dock-lead', 'aria-hidden': true }, h(ChecklistIcon, { size: 15 })) : null,
             h('span', { className: 'acp-dock-plan-title' }, tr('acpDockPlan', 'Plan')),
@@ -213,15 +321,22 @@ export function createStatusDock(
       )
     }
 
-    const leadIcon = tone === 'error' || tone === 'warn'
-      ? (primitives?.IconWarningOutlineRegular !== undefined
-        ? h('span', { className: 'acp-dock-lead', 'aria-hidden': true }, h(primitives.IconWarningOutlineRegular, { size: 15 }))
-        : StateDot !== undefined ? h(StateDot, { state: tone === 'error' ? 'error' : 'warning', size: 10 }) : null)
-      : cancelling && StateDot !== undefined
-        ? h(StateDot, { state: 'ongoing', size: 12 })
-        : primitives?.IconInfoOutlineRegular !== undefined
-          ? h('span', { className: 'acp-dock-lead', 'aria-hidden': true }, h(primitives.IconInfoOutlineRegular, { size: 15 }))
-          : null
+    const isQuotaBanner = !hasError && !paused && notice === undefined && !cancelling && showQuotaAlert && quotaAlert.headline !== undefined
+    const leadIcon = isQuotaBanner
+      ? h('span', { className: 'acp-dock-lead', 'aria-hidden': true }, renderQuotaRing(React, {
+        remainingPercent: quotaAlert.level === 'exhausted' ? 0 : (quotaAlert.headline?.remainingPercent ?? 15),
+        tone: quotaAlert.level === 'exhausted' ? 'exhausted' : 'warning',
+        size: 18,
+      }))
+      : tone === 'error' || tone === 'warn'
+        ? (primitives?.IconWarningOutlineRegular !== undefined
+          ? h('span', { className: 'acp-dock-lead', 'aria-hidden': true }, h(primitives.IconWarningOutlineRegular, { size: 15 }))
+          : StateDot !== undefined ? h(StateDot, { state: tone === 'error' ? 'error' : 'warning', size: 10 }) : null)
+        : cancelling && StateDot !== undefined
+          ? h(StateDot, { state: 'ongoing', size: 12 })
+          : primitives?.IconInfoOutlineRegular !== undefined
+            ? h('span', { className: 'acp-dock-lead', 'aria-hidden': true }, h(primitives.IconInfoOutlineRegular, { size: 15 }))
+            : null
 
     return h('div', {
       className: 'acp-status-dock',
